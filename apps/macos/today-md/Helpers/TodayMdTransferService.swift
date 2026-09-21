@@ -246,13 +246,14 @@ enum TodayMdMarkdownArchiveService {
             withIntermediateDirectories: true,
             attributes: nil
         )
-        try writeNotes(tasks, to: directoryURL, removeStaleFiles: true)
+        try writeNotes(tasks, to: directoryURL, removeStaleFiles: true, includeSyncBaseline: true)
     }
 
     private static func writeNotes(
         _ tasks: [TaskItem],
         to directoryURL: URL,
-        removeStaleFiles: Bool
+        removeStaleFiles: Bool,
+        includeSyncBaseline: Bool = false
     ) throws {
         let fileManager = FileManager.default
 
@@ -261,7 +262,7 @@ enum TodayMdMarkdownArchiveService {
             .map { task in
                 (
                     filename: archiveFilename(for: task),
-                    content: renderMarkdown(for: task)
+                    content: renderMarkdown(for: task, includeSyncBaseline: includeSyncBaseline)
                 )
             }
 
@@ -345,8 +346,8 @@ enum TodayMdMarkdownArchiveService {
         return String(fallback.prefix(60))
     }
 
-    private static func renderMarkdown(for task: TaskItem) -> String {
-        let lines = [
+    private static func renderMarkdown(for task: TaskItem, includeSyncBaseline: Bool) -> String {
+        var lines = [
             "---",
             "task_id: \"\(task.id.uuidString)\"",
             "title: \"\(yamlEscaped(task.title))\"",
@@ -363,6 +364,9 @@ enum TodayMdMarkdownArchiveService {
             task.note?.content ?? ""
         ]
 
+        if includeSyncBaseline {
+            lines.insert("today_md_baseline: \"\(MarkdownTaskContent(task: task).revisionID)\"", at: 1)
+        }
         return lines.joined(separator: "\n")
     }
 

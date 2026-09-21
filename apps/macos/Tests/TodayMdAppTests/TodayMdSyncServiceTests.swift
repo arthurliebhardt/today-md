@@ -491,6 +491,175 @@ final class TodayMdSyncServiceTests: XCTestCase {
         XCTAssertNotNil(service.lastError)
     }
 
+    func testDelayedMarkdownDeletionDoesNotResurrectTaskOnEitherMac() throws {
+        let source = try makeContext(debounceInterval: 100)
+        let receiver = try makeContext(debounceInterval: 100)
+        defer { source.service.disableSync(); receiver.service.disableSync() }
+        let task = createTask(in: source.store, title: "Delete me")
+        try source.service.enableSync(at: source.syncFolderURL)
+        let file = try markdownFile(in: source.syncFolderURL, taskID: task.id)
+        let staleMarkdown = try Data(contentsOf: file)
+
+        source.store.deleteTask(id: task.id)
+        source.service.syncNow()
+        // The provider delivers the JSON snapshot before the file deletion.
+        try staleMarkdown.write(to: file)
+        source.service.syncNow()
+        XCTAssertNil(source.store.task(id: task.id))
+        try receiver.service.enableSync(at: source.syncFolderURL)
+        XCTAssertNil(receiver.store.task(id: task.id))
+
+        _ = createTask(in: receiver.store, title: "Unrelated edit")
+        receiver.service.syncNow()
+        try staleMarkdown.write(to: file)
+        receiver.service.syncNow()
+        XCTAssertNil(receiver.store.task(id: task.id))
+        let saved = try readArchive(at: syncArchiveURL(in: source.syncFolderURL))
+        XCTAssertFalse(saved.lists.flatMap(\.tasks).contains { $0.id == task.id })
+    }
+
+    func testDelayedMarkdownEditSurvivesNewerUnrelatedSnapshot() throws {
+        let context = try makeContext(debounceInterval: 100)
+        defer { context.service.disableSync() }
+        let task = createTask(in: context.store, title: "Original")
+        let other = createTask(in: context.store, title: "Other task")
+        try context.service.enableSync(at: context.syncFolderURL)
+        let file = try markdownFile(in: context.syncFolderURL, taskID: task.id)
+        let externalEdit = try String(contentsOf: file, encoding: .utf8)
+            .replacingOccurrences(of: "title: \"Original\"", with: "title: \"External edit\"")
+        context.store.updateTaskTitle(id: other.id, title: "Later unrelated edit")
+        context.service.syncNow()
+        try externalEdit.write(to: file, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: 1)], ofItemAtPath: file.path)
+
+        context.service.syncNow()
+        XCTAssertEqual(context.service.status, .idle)
+        XCTAssertEqual(context.store.task(id: task.id)?.title, "External edit")
+        XCTAssertEqual(context.store.task(id: other.id)?.title, "Later unrelated edit")
+        context.store.updateTaskTitle(id: other.id, title: "Push imported edit")
+        context.service.syncNow()
+        XCTAssertEqual(context.service.status, .idle)
+        let saved = try readArchive(at: syncArchiveURL(in: context.syncFolderURL))
+        XCTAssertEqual(saved.lists.flatMap(\.tasks).first { $0.id == task.id }?.title, "External edit")
+    }
+
+    func testStaleUneditedMarkdownDoesNotRevertNewerTaskEvenWithNewMtime() throws {
+        let context = try makeContext(debounceInterval: 100)
+        defer { context.service.disableSync() }
+        let task = createTask(in: context.store, title: "Original")
+        try context.service.enableSync(at: context.syncFolderURL)
+        let oldFile = try markdownFile(in: context.syncFolderURL, taskID: task.id)
+        let staleMarkdown = try Data(contentsOf: oldFile)
+        context.store.updateTaskTitle(id: task.id, title: "New title")
+        context.service.syncNow()
+        let currentFile = try markdownFile(in: context.syncFolderURL, taskID: task.id)
+        try staleMarkdown.write(to: currentFile)
+        try FileManager.default.setAttributes([.modificationDate: Date().addingTimeInterval(60)], ofItemAtPath: currentFile.path)
+
+        context.service.syncNow()
+        XCTAssertEqual(context.service.status, .idle)
+        XCTAssertEqual(context.store.task(id: task.id)?.title, "New title")
+    }
+
+    func testConcurrentMarkdownAndJSONEditsConflictAndPreserveBothVersions() throws {
+        let context = try makeContext(debounceInterval: 100)
+        defer { context.service.disableSync() }
+        let task = createTask(in: context.store, title: "Original")
+        try context.service.enableSync(at: context.syncFolderURL)
+        let oldFile = try markdownFile(in: context.syncFolderURL, taskID: task.id)
+        let externalEdit = try String(contentsOf: oldFile, encoding: .utf8)
+            .replacingOccurrences(of: "title: \"Original\"", with: "title: \"External edit\"")
+        context.store.updateTaskTitle(id: task.id, title: "JSON edit")
+        context.service.syncNow()
+        let currentFile = try markdownFile(in: context.syncFolderURL, taskID: task.id)
+        try externalEdit.write(to: currentFile, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: 1)], ofItemAtPath: currentFile.path)
+
+        context.service.syncNow()
+        XCTAssertEqual(context.service.status, .conflict)
+        XCTAssertEqual(context.store.task(id: task.id)?.title, "JSON edit")
+        context.service.resolveConflict(.useRemote)
+        XCTAssertEqual(context.service.status, .idle)
+        XCTAssertEqual(context.store.task(id: task.id)?.title, "External edit")
+        let backups = try FileManager.default.contentsOfDirectory(at: context.syncFolderURL.appendingPathComponent("Conflict Backups"), includingPropertiesForKeys: nil)
+        let titles = try backups.map { try readArchive(at: $0).lists.first?.tasks.first?.title }
+        XCTAssertTrue(titles.contains("JSON edit"))
+        context.service.syncNow()
+        XCTAssertEqual(context.service.status, .idle)
+        let saved = try readArchive(at: syncArchiveURL(in: context.syncFolderURL))
+        XCTAssertEqual(saved.lists.first?.tasks.first?.title, "External edit")
+    }
+
+    func testUseRemoteBacksUpLocalEditsMadeAfterConflictDetection() throws {
+        let context = try makeContext(debounceInterval: 100)
+        defer { context.service.disableSync() }
+        let task = createTask(in: context.store, title: "Original")
+        try context.service.enableSync(at: context.syncFolderURL)
+        let archiveURL = syncArchiveURL(in: context.syncFolderURL)
+        context.store.updateTaskTitle(id: task.id, title: "Local edit")
+        try writeArchive(at: archiveURL, updating: readArchive(at: archiveURL), title: "Cloud edit", revisionID: "remote", updatedByDeviceID: "other")
+        context.service.syncNow()
+        XCTAssertEqual(context.service.status, .conflict)
+        context.store.updateTaskTitle(id: task.id, title: "Latest local edit")
+        context.service.resolveConflict(.useRemote)
+
+        let backups = try FileManager.default.contentsOfDirectory(at: context.syncFolderURL.appendingPathComponent("Conflict Backups"), includingPropertiesForKeys: nil)
+        let backup = try readArchive(at: XCTUnwrap(backups.first))
+        XCTAssertEqual(backup.lists.first?.tasks.first?.title, "Latest local edit")
+        XCTAssertEqual(context.store.task(id: task.id)?.title, "Cloud edit")
+    }
+
+    func testLegacyMarkdownEditOlderThanSnapshotIsPreservedAsConflict() throws {
+        let context = try makeContext(debounceInterval: 100)
+        defer { context.service.disableSync() }
+        let task = createTask(in: context.store, title: "Original")
+        try context.service.enableSync(at: context.syncFolderURL)
+        let file = try markdownFile(in: context.syncFolderURL, taskID: task.id)
+        let legacyEdit = try String(contentsOf: file, encoding: .utf8)
+            .components(separatedBy: "\n")
+            .filter { !$0.hasPrefix("today_md_baseline:") }
+            .joined(separator: "\n")
+            .replacingOccurrences(of: "title: \"Original\"", with: "title: \"Legacy edit\"")
+        try legacyEdit.write(to: file, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: 1)], ofItemAtPath: file.path)
+        context.service.syncNow()
+
+        XCTAssertEqual(context.service.status, .conflict)
+        XCTAssertEqual(context.store.task(id: task.id)?.title, "Original")
+        context.service.resolveConflict(.useRemote)
+        XCTAssertEqual(context.store.task(id: task.id)?.title, "Legacy edit")
+        context.service.syncNow()
+        XCTAssertEqual(context.service.status, .idle)
+    }
+
+    func testUndoDeletionRestoresTaskAcrossSyncAndRestart() throws {
+        let context = try makeContext(debounceInterval: 100)
+        defer { context.service.disableSync() }
+        let task = createTask(in: context.store, title: "Restore me")
+        try context.service.enableSync(at: context.syncFolderURL)
+        let undo = UndoManager()
+        undo.groupsByEvent = false
+        context.store.configureUndoManager(undo)
+        undo.beginUndoGrouping()
+        context.store.deleteTask(id: task.id)
+        undo.endUndoGrouping()
+        context.service.syncNow()
+        XCTAssertNil(context.store.task(id: task.id))
+        undo.undo()
+        context.service.syncNow()
+        XCTAssertEqual(context.service.status, .idle)
+
+        let receiver = try makeContext(debounceInterval: 100)
+        defer { receiver.service.disableSync() }
+        try receiver.service.enableSync(at: context.syncFolderURL)
+        XCTAssertEqual(receiver.store.task(id: task.id)?.title, "Restore me")
+    }
+
+    private func markdownFile(in folder: URL, taskID: UUID) throws -> URL {
+        let files = try FileManager.default.contentsOfDirectory(at: folder.appendingPathComponent("Markdown Archive"), includingPropertiesForKeys: nil)
+        return try XCTUnwrap(files.first { $0.lastPathComponent.contains(taskID.uuidString.lowercased()) })
+    }
+
     private func makeContext(debounceInterval: TimeInterval = 0.05) throws -> TestContext {
         let fileManager = FileManager.default
         let rootURL = fileManager.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)

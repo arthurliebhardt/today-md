@@ -90,6 +90,8 @@ Every task is mirrored automatically as a Markdown file in `~/Library/Applicatio
 
 New Markdown files without task IDs receive stable identities based on their filenames; the next archive export embeds those IDs in the files. Applying changes from folder sync or external Markdown clears earlier task undo/redo history so an undo cannot overwrite the imported changes. Subsequent local edits can still be undone.
 
+Folder sync records deleted task IDs in its JSON snapshot and embeds a content fingerprint in exported Markdown. This prevents delayed files from restoring deleted tasks and detects external edits independently of file timestamps. Changes to the same task in both JSON and Markdown require conflict resolution; ambiguous edits from older exports are also preserved for review. Conflict resolution backs up the current local data and any conflicting cloud snapshot before publishing the chosen version. Use an updated app on every syncing Mac to retain this metadata.
+
 Search is powered by a local SQLite full-text index over task titles, markdown notes, and subtask text.
 
 ## Contributing

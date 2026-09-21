@@ -38,8 +38,9 @@ struct SyncConflict: Identifiable, Equatable {
 }
 
 private struct PendingSyncConflict {
-    let localArchive: TodayMdArchive
-    let remoteArchive: TodayMdArchive
+    let remoteSnapshot: TodayMdObsidianBridge.MergeResult
+
+    var remoteArchive: TodayMdArchive { remoteSnapshot.archive }
 }
 
 private enum VersionVectorRelation {
@@ -286,37 +287,37 @@ final class TodayMdSyncService: ObservableObject {
         do {
             let folderURL = try resolvedFolderURL()
             let didResolve = try withSecurityScopedAccess(to: folderURL) { () -> Bool in
-                let latestRemoteArchive = try loadRemoteArchiveIfPresent(from: folderURL)
-                guard try remoteArchive(latestRemoteArchive, matches: pendingConflict.remoteArchive) else {
-                    guard let latestRemoteArchive else {
+                let latestRemoteSnapshot = try loadRemoteArchiveIfPresent(from: folderURL)
+                guard try remoteSnapshot(latestRemoteSnapshot, matches: pendingConflict.remoteSnapshot) else {
+                    guard let latestRemoteSnapshot else {
                         throw TodayMdSyncError.remoteSnapshotChanged
                     }
-                    enterConflict(
-                        localArchive: localArchiveSnapshot(from: store),
-                        remoteArchive: latestRemoteArchive
-                    )
+                    enterConflict(remoteSnapshot: latestRemoteSnapshot)
                     return false
                 }
 
+                if let snapshot = latestRemoteSnapshot?.conflictingSnapshot {
+                    try writeConflictBackup(for: snapshot, prefix: "cloud-json", in: folderURL)
+                }
                 switch resolution {
                 case .useRemote:
-                    try writeConflictBackup(for: pendingConflict.localArchive, prefix: "local", in: folderURL)
+                    try writeConflictBackup(for: localArchiveSnapshot(from: store), prefix: "local", in: folderURL)
                     store.applyRemoteArchive(pendingConflict.remoteArchive)
-                    updatePersistedState { state in
-                        state.lastSyncedRevision = try? TodayMdObsidianBridge.contentRevisionID(for: pendingConflict.remoteArchive)
-                        state.lastSyncedVersionVector = pendingConflict.remoteArchive.syncVersionVector ?? [:]
-                        state.lastSyncAt = Date()
-                        state.lastError = nil
-                        state.hasUnsyncedLocalChanges = false
-                        state.status = .idle
-                    }
-                    return true
+                    // Publish the chosen version so the JSON/Markdown conflict is
+                    // resolved for the next read and for other Macs as well.
+                    updatePersistedState { $0.hasUnsyncedLocalChanges = true }
+                    return try pushLocalSnapshot(
+                        from: store,
+                        to: folderURL,
+                        expectedRemoteSnapshot: pendingConflict.remoteSnapshot,
+                        mergingVersionVector: pendingConflict.remoteArchive.syncVersionVector ?? [:]
+                    )
                 case .keepLocal:
                     try writeConflictBackup(for: pendingConflict.remoteArchive, prefix: "cloud", in: folderURL)
                     return try pushLocalSnapshot(
                         from: store,
                         to: folderURL,
-                        expectedRemoteArchive: pendingConflict.remoteArchive,
+                        expectedRemoteSnapshot: pendingConflict.remoteSnapshot,
                         mergingVersionVector: pendingConflict.remoteArchive.syncVersionVector ?? [:]
                     )
                 }
@@ -355,8 +356,9 @@ final class TodayMdSyncService: ObservableObject {
         try withSecurityScopedAccess(to: folderURL) {
             try fileManager.createDirectory(at: folderURL, withIntermediateDirectories: true)
 
-            let remoteArchive = try loadRemoteArchiveIfPresent(from: folderURL)
-            if let remoteArchive, remoteArchiveIsNew(remoteArchive) {
+            let remote = try loadRemoteArchiveIfPresent(from: folderURL)
+            if let remote, remoteArchiveIsNew(remote.archive) || remote.conflictingSnapshot != nil {
+                let remoteArchive = remote.archive
                 // Descendants are ordinary later edits. An ancestor or incomparable
                 // vector means another writer replaced or branched from our revision.
                 let versionRelation = Self.compareVersionVector(
@@ -364,9 +366,10 @@ final class TodayMdSyncService: ObservableObject {
                     to: persistedState.lastSyncedVersionVector ?? [:]
                 )
                 if persistedState.hasUnsyncedLocalChanges
+                    || remote.conflictingSnapshot != nil
                     || versionRelation == .before
                     || versionRelation == .concurrent {
-                    enterConflict(localArchive: localArchiveSnapshot(from: store), remoteArchive: remoteArchive)
+                    enterConflict(remoteSnapshot: remote)
                     return
                 }
 
@@ -389,7 +392,7 @@ final class TodayMdSyncService: ObservableObject {
                 _ = try pushLocalSnapshot(
                     from: store,
                     to: folderURL,
-                    expectedRemoteArchive: remoteArchive
+                    expectedRemoteSnapshot: remote
                 )
                 return
             }
@@ -405,23 +408,27 @@ final class TodayMdSyncService: ObservableObject {
     private func pushLocalSnapshot(
         from store: TodayMdStore,
         to folderURL: URL,
-        expectedRemoteArchive: TodayMdArchive?,
+        expectedRemoteSnapshot: TodayMdObsidianBridge.MergeResult?,
         mergingVersionVector: [String: Int] = [:]
     ) throws -> Bool {
         // Cloud-backed folders do not provide a reliable cross-device lock. Re-read
         // immediately before replacing the shared snapshot as an optimistic CAS.
-        let latestRemoteArchive = try loadRemoteArchiveIfPresent(from: folderURL)
-        guard try remoteArchive(latestRemoteArchive, matches: expectedRemoteArchive) else {
-            guard let latestRemoteArchive else {
+        let latestRemoteSnapshot = try loadRemoteArchiveIfPresent(from: folderURL)
+        guard try remoteSnapshot(latestRemoteSnapshot, matches: expectedRemoteSnapshot) else {
+            guard let latestRemoteSnapshot else {
                 throw TodayMdSyncError.remoteSnapshotChanged
             }
-            enterConflict(
-                localArchive: localArchiveSnapshot(from: store),
-                remoteArchive: latestRemoteArchive
-            )
+            enterConflict(remoteSnapshot: latestRemoteSnapshot)
             return false
         }
 
+        let latestRemoteArchive = latestRemoteSnapshot?.archive
+        let localTaskIDs = Set(store.allTasks.map(\.id))
+        // Retain tombstones across later pushes; an explicit local restoration
+        // (such as Undo) removes its ID so that task can be synced again.
+        let deletedTaskIDs = Set(latestRemoteArchive?.syncDeletedTaskIDs ?? [])
+            .union(latestRemoteArchive?.taskIDs ?? [])
+            .subtracting(localTaskIDs)
         let revisionID = UUID().uuidString.lowercased()
         let syncDate = Date()
         var versionVector = Self.mergeVersionVectors(
@@ -434,7 +441,8 @@ final class TodayMdSyncService: ObservableObject {
             syncRevisionID: revisionID,
             syncUpdatedAt: syncDate,
             syncUpdatedByDeviceID: persistedState.deviceID,
-            syncVersionVector: versionVector
+            syncVersionVector: versionVector,
+            syncDeletedTaskIDs: deletedTaskIDs.sorted { $0.uuidString < $1.uuidString }
         )
 
         let remoteURL = Self.syncArchiveURL(in: folderURL)
@@ -446,12 +454,13 @@ final class TodayMdSyncService: ObservableObject {
 
         // Catch a writer that became visible during our write. If it appears later,
         // the version-vector comparison on the next sync detects the sibling revision.
-        let verifiedRemoteArchive = try loadRemoteArchiveIfPresent(from: folderURL)
-        guard try remoteArchive(verifiedRemoteArchive, matches: archive) else {
-            guard let verifiedRemoteArchive else {
+        let verifiedRemote = try loadRemoteArchiveIfPresent(from: folderURL)
+        let expectedSnapshot = TodayMdObsidianBridge.MergeResult(archive: archive, conflictingSnapshot: nil)
+        guard try remoteSnapshot(verifiedRemote, matches: expectedSnapshot) else {
+            guard let verifiedRemote else {
                 throw TodayMdSyncError.remoteSnapshotChanged
             }
-            enterConflict(localArchive: archive, remoteArchive: verifiedRemoteArchive)
+            enterConflict(remoteSnapshot: verifiedRemote)
             return false
         }
 
@@ -478,8 +487,9 @@ final class TodayMdSyncService: ObservableObject {
         )
     }
 
-    private func enterConflict(localArchive: TodayMdArchive, remoteArchive: TodayMdArchive) {
-        pendingConflict = PendingSyncConflict(localArchive: localArchive, remoteArchive: remoteArchive)
+    private func enterConflict(remoteSnapshot: TodayMdObsidianBridge.MergeResult) {
+        pendingConflict = PendingSyncConflict(remoteSnapshot: remoteSnapshot)
+        let remoteArchive = remoteSnapshot.archive
         conflict = SyncConflict(
             remoteRevisionID: remoteArchive.syncRevisionID,
             remoteUpdatedAt: remoteArchive.syncUpdatedAt,
@@ -500,6 +510,14 @@ final class TodayMdSyncService: ObservableObject {
         return effectiveRevisionID != persistedState.lastSyncedRevision
     }
 
+    private func remoteSnapshot(
+        _ current: TodayMdObsidianBridge.MergeResult?,
+        matches expected: TodayMdObsidianBridge.MergeResult?
+    ) throws -> Bool {
+        try remoteArchive(current?.archive, matches: expected?.archive)
+            && remoteArchive(current?.conflictingSnapshot, matches: expected?.conflictingSnapshot)
+    }
+
     private func remoteArchive(
         _ currentArchive: TodayMdArchive?,
         matches expectedArchive: TodayMdArchive?
@@ -511,6 +529,7 @@ final class TodayMdSyncService: ObservableObject {
             return try TodayMdObsidianBridge.contentRevisionID(for: currentArchive)
                 == TodayMdObsidianBridge.contentRevisionID(for: expectedArchive)
                 && (currentArchive.syncVersionVector ?? [:]) == (expectedArchive.syncVersionVector ?? [:])
+                && Set(currentArchive.syncDeletedTaskIDs ?? []) == Set(expectedArchive.syncDeletedTaskIDs ?? [])
         case (.some, nil), (nil, .some):
             return false
         }
@@ -544,7 +563,7 @@ final class TodayMdSyncService: ObservableObject {
         }
     }
 
-    private func loadRemoteArchiveIfPresent(from folderURL: URL) throws -> TodayMdArchive? {
+    private func loadRemoteArchiveIfPresent(from folderURL: URL) throws -> TodayMdObsidianBridge.MergeResult? {
         let remoteURL = Self.syncArchiveURL(in: folderURL)
         let baseArchive: TodayMdArchive?
         if fileManager.fileExists(atPath: remoteURL.path) {
@@ -556,10 +575,11 @@ final class TodayMdSyncService: ObservableObject {
             baseArchive = nil
         }
 
-        return try TodayMdObsidianBridge.mergedArchive(
+        return try TodayMdObsidianBridge.mergeResult(
             baseArchive: baseArchive,
             markdownDirectoryURL: Self.markdownArchiveDirectoryURL(in: folderURL),
-            fileManager: fileManager
+            fileManager: fileManager,
+            isCloudSync: true
         )
     }
 
@@ -579,7 +599,7 @@ final class TodayMdSyncService: ObservableObject {
         formatter.dateFormat = "yyyy-MM-dd-HHmmss"
         let timestamp = formatter.string(from: Date())
         let backupURL = backupDirectoryURL.appendingPathComponent(
-            "today-md-\(prefix)-conflict-\(timestamp).json",
+            "today-md-\(prefix)-conflict-\(timestamp)-\(UUID().uuidString.lowercased()).json",
             isDirectory: false
         )
 

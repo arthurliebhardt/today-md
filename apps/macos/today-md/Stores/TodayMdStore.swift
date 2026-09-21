@@ -773,7 +773,8 @@ final class TodayMdStore {
         syncRevisionID: String?,
         syncUpdatedAt: Date?,
         syncUpdatedByDeviceID: String?,
-        syncVersionVector: [String: Int]? = nil
+        syncVersionVector: [String: Int]? = nil,
+        syncDeletedTaskIDs: [UUID]? = nil
     ) -> TodayMdArchive {
         TodayMdArchive(
             lists: lists,
@@ -781,7 +782,8 @@ final class TodayMdStore {
             syncRevisionID: syncRevisionID,
             syncUpdatedAt: syncUpdatedAt,
             syncUpdatedByDeviceID: syncUpdatedByDeviceID,
-            syncVersionVector: syncVersionVector
+            syncVersionVector: syncVersionVector,
+            syncDeletedTaskIDs: syncDeletedTaskIDs
         )
     }
 
