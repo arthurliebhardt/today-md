@@ -62,6 +62,9 @@ final class TodayMdStore {
     @ObservationIgnored
     private var hasPendingSyncNotification = false
 
+    @ObservationIgnored
+    private var hasUnpersistedChanges = false
+
     init(
         databaseURL: URL? = nil,
         shouldSeedShowcaseData: Bool = true,
@@ -1012,6 +1015,8 @@ final class TodayMdStore {
     }
 
     func flushPendingPersistence() {
+        // Inactive and background events can arrive together. Only flush unsaved changes.
+        guard hasUnpersistedChanges else { return }
         pendingPersistToken += 1
         let shouldNotifySync = hasPendingSyncNotification
         hasPendingSyncNotification = false
@@ -1034,6 +1039,7 @@ final class TodayMdStore {
         notifyMarkdownArchive: Bool = true
     ) {
         let archive = makeArchive()
+        hasUnpersistedChanges = true
 
         // Conflict detection must see in-memory edits before a deferred save finishes.
         if notifySync {
@@ -1063,6 +1069,7 @@ final class TodayMdStore {
             try persistenceQueue.sync {
                 try database.replaceAll(with: archive)
             }
+            hasUnpersistedChanges = false
             refreshSearch()
             if notifySync {
                 syncHandler?()
@@ -1131,6 +1138,7 @@ final class TodayMdStore {
             return
         }
 
+        hasUnpersistedChanges = false
         refreshSearch()
 
         if shouldNotifySync {

@@ -340,6 +340,42 @@ final class TodayMdStoreTests: XCTestCase {
         XCTAssertEqual(todayTasks.map(\.title), ["Today top", "Today bottom", "Move me"])
     }
 
+    func testRepeatedSnapshotCommitsClearTheJournalAndReopenWithTheLatestSearchIndex() throws {
+        let url = try makeDatabaseURL()
+        let journal = URL(fileURLWithPath: url.path + "-journal")
+        let task = TaskItem(title: "Trip", block: .today, sortOrder: 0)
+        do {
+            let database = try TodayMdDatabase(url: url)
+            // Repeated snapshots exercise the FTS segment merge seen at the ninth commit.
+            for revision in 1...9 {
+                task.note = TaskNote(content: "Route revision\(revision)")
+                try database.replaceAll(with: TodayMdArchive(lists: [], unassignedTasks: [task]))
+                XCTAssertEqual(try journal.resourceValues(forKeys: [.fileSizeKey]).fileSize, 0)
+            }
+        }
+
+        let reopened = try TodayMdDatabase(url: url)
+        let saved = try reopened.loadArchive()
+        XCTAssertEqual(saved.unassignedTasks.first?.note?.content, "Route revision9")
+        XCTAssertEqual(try reopened.searchTaskIDs(matching: "revision9"), [task.id])
+        XCTAssertTrue(try reopened.searchTaskIDs(matching: "revision8").isEmpty)
+    }
+
+    func testInactiveAndBackgroundFlushesDoNotRewriteAnAlreadySavedArchive() throws {
+        let url = try makeDatabaseURL()
+        let store = TodayMdStore(databaseURL: url, shouldSeedShowcaseData: false)
+        let task = store.addUnassignedTask(title: "Trip", block: .today)
+        store.updateTaskNote(id: task.id, content: "Sunrise train")
+        let saved = try Data(contentsOf: url)
+
+        store.flushPendingPersistence()
+        store.flushPendingPersistence()
+
+        XCTAssertEqual(try Data(contentsOf: url), saved)
+        let reloaded = TodayMdStore(databaseURL: url, shouldSeedShowcaseData: false)
+        XCTAssertEqual(reloaded.task(id: task.id)?.note?.content, "Sunrise train")
+    }
+
     func testFlushPendingPersistencePersistsDeferredMove() throws {
         let databaseURL = try makeDatabaseURL()
         let store = TodayMdStore(databaseURL: databaseURL, shouldSeedShowcaseData: false)
@@ -347,6 +383,9 @@ final class TodayMdStoreTests: XCTestCase {
 
         store.moveTask(id: task.id, to: .today)
         store.flushPendingPersistence()
+        let saved = try Data(contentsOf: databaseURL)
+        store.flushPendingPersistence()
+        XCTAssertEqual(try Data(contentsOf: databaseURL), saved)
 
         let reloaded = TodayMdStore(databaseURL: databaseURL, shouldSeedShowcaseData: false)
         let persistedTask = try XCTUnwrap(reloaded.allTasks.first(where: { $0.id == task.id }))
@@ -380,19 +419,60 @@ final class TodayMdStoreTests: XCTestCase {
         XCTAssertEqual(task.subtasks.map(\.title), ["Follow up with design"])
     }
 
+    func testFirstEditOfEmptyNoteNeedsSavingEvenWhenLoadingDidNotChangeTheEditor() {
+        XCTAssertFalse(MarkdownNoteDraftPersistence.hasChanges(editorText: "", storedMarkdown: ""))
+        XCTAssertTrue(MarkdownNoteDraftPersistence.hasChanges(editorText: "x", storedMarkdown: ""))
+        XCTAssertTrue(MarkdownNoteDraftPersistence.hasChanges(editorText: "", storedMarkdown: "x"))
+        XCTAssertFalse(MarkdownNoteDraftPersistence.hasChanges(editorText: "☐ Call", storedMarkdown: "- [ ] Call"))
+    }
+
+    func testNoteFlushWritesLatestEditorTextToDatabaseAndMarkdownBeforeReturning() throws {
+        let databaseURL = try makeDatabaseURL()
+        let archiveURL = databaseURL.deletingLastPathComponent().appendingPathComponent("Markdown Archive")
+        let store = TodayMdStore(databaseURL: databaseURL, shouldSeedShowcaseData: false)
+        store.configureMarkdownArchiveSyncHandler { [unowned store] in
+            do {
+                try TodayMdMarkdownArchiveService.syncNotes(for: store.allTasks, to: archiveURL)
+            } catch {
+                XCTFail("Could not write notes: \(error)")
+            }
+        }
+        let task = store.addUnassignedTask(title: "Trip", block: .today)
+        let files = try FileManager.default.contentsOfDirectory(at: archiveURL, includingPropertiesForKeys: nil)
+        let file = try XCTUnwrap(files.first { $0.pathExtension == "md" })
+        var pendingSave: DispatchWorkItem?
+
+        for text in ["Map out route", "z", ""] {
+            MarkdownNoteDraftPersistence.flush(
+                saveTask: &pendingSave,
+                editorText: text,
+                taskID: task.id,
+                store: store
+            )
+
+            let reloaded = TodayMdStore(databaseURL: databaseURL, shouldSeedShowcaseData: false)
+            let persisted = try XCTUnwrap(reloaded.task(id: task.id))
+            XCTAssertEqual(persisted.note?.content ?? "", text)
+            let markdown = try String(contentsOf: file, encoding: .utf8)
+            XCTAssertTrue(markdown.hasSuffix("\n---\n\n" + text))
+        }
+    }
+
     func testMarkdownNoteDraftPersistenceFlushesPendingDraft() throws {
         let store = try makeStore()
         let task = store.addUnassignedTask(title: "Parent", block: .today)
-        var pendingSave: DispatchWorkItem? = DispatchWorkItem {}
+        let work = DispatchWorkItem {}
+        var pendingSave: DispatchWorkItem? = work
 
         MarkdownNoteDraftPersistence.flush(
             saveTask: &pendingSave,
-            markdownText: "- [ ] Follow up with design",
+            editorText: "☐ Follow up with design",
             taskID: task.id,
             store: store
         )
 
         XCTAssertNil(pendingSave)
+        XCTAssertTrue(work.isCancelled)
         XCTAssertEqual(task.note?.content, "- [ ] Follow up with design")
         XCTAssertEqual(task.checklistItems.map(\.title), ["Follow up with design"])
     }

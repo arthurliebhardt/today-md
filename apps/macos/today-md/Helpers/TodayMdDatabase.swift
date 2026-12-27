@@ -19,6 +19,11 @@ final class TodayMdDatabase: @unchecked Sendable {
 
         db = handle
         try execute("PRAGMA foreign_keys = ON;")
+        // Sync both the database and the commit marker on macOS. Truncating the
+        // journal avoids relying on a directory entry deletion surviving power loss.
+        try execute("PRAGMA fullfsync = ON;")
+        try execute("PRAGMA synchronous = FULL;")
+        try execute("PRAGMA journal_mode = TRUNCATE;")
         try createSchema()
     }
 
