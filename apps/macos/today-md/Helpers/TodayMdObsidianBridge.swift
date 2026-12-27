@@ -36,9 +36,15 @@ enum TodayMdObsidianBridge {
         var unassignedTasks = hydrated.unassignedTasks
         let archiveUpdatedAt = archive.syncUpdatedAt
 
+        // A task keeps its identity as documents move it between lists.
+        var tasksByID = Dictionary(
+            (lists.flatMap(\.items) + unassignedTasks).lazy.map { ($0.id, $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
+
         for document in documents {
             let resolvedTaskID = document.taskID
-            let existingTask = locateTask(id: resolvedTaskID, lists: lists, unassignedTasks: unassignedTasks)
+            let existingTask = tasksByID[resolvedTaskID]
             if let existingTask,
                let documentUpdatedAt = document.updatedAt,
                let existingUpdatedAt = archiveUpdatedAt ?? existingReferenceDate(for: existingTask),
@@ -54,6 +60,7 @@ enum TodayMdObsidianBridge {
             let targetBlock = document.block ?? task.block
 
             if existingTask == nil {
+                tasksByID[resolvedTaskID] = task
                 attach(task: task, to: targetList, lists: &lists, unassignedTasks: &unassignedTasks)
                 task.sortOrder = nextSortOrder(for: targetList, block: targetBlock, lists: lists, unassignedTasks: unassignedTasks)
             }
@@ -147,14 +154,6 @@ enum TodayMdObsidianBridge {
         return newList
     }
 
-    private static func locateTask(
-        id: UUID,
-        lists: [TaskList],
-        unassignedTasks: [TaskItem]
-    ) -> TaskItem? {
-        (lists.flatMap(\.items) + unassignedTasks).first(where: { $0.id == id })
-    }
-
     private static func makeTask(
         from document: MarkdownTaskDocument,
         taskID: UUID,
@@ -245,7 +244,7 @@ enum TodayMdObsidianBridge {
             tasks = unassignedTasks
         }
 
-        return (tasks.filter { $0.block == block }.map(\.sortOrder).max() ?? -1) + 1
+        return (tasks.lazy.filter { $0.block == block }.map(\.sortOrder).max() ?? -1) + 1
     }
 
     private static func normalizeListSortOrder(_ lists: inout [TaskList]) {
