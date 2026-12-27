@@ -32,6 +32,25 @@ final class TodayMdSyncServiceTests: XCTestCase {
         XCTAssertEqual(try readArchive(at: archiveURL).lists.first?.tasks.first?.blockRaw, "backlog")
     }
 
+    func testSuccessiveMarkdownFilesMoveTheSameNewTaskWithoutDuplicatingIt() throws {
+        let directory = try makeContext().syncFolderURL
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let id = UUID()
+        for (index, list) in ["Unassigned", "Work", "Home"].enumerated() {
+            let url = directory.appendingPathComponent("\(index).md")
+            let document = "---\ntask_id: \(id)\nlist: \(list)\ntitle: Edit \(index)\n---\nBody"
+            try document.write(to: url, atomically: true, encoding: .utf8)
+            let modified = Date(timeIntervalSince1970: 1_700_000_000 + Double(index * 10))
+            try FileManager.default.setAttributes([.modificationDate: modified], ofItemAtPath: url.path)
+        }
+
+        let archive = try XCTUnwrap(TodayMdObsidianBridge.mergedArchive(baseArchive: nil, markdownDirectoryURL: directory))
+        XCTAssertEqual(archive.totalTaskCount, 1)
+        let task = try XCTUnwrap(archive.lists.first { $0.name == "Home" }?.tasks.first)
+        XCTAssertEqual(task.id, id)
+        XCTAssertEqual(task.title, "Edit 2")
+    }
+
     func testPlainMarkdownImportRemainsStableAcrossReadsAndMacPaths() throws {
         let first = try makeContext()
         let second = try makeContext()
