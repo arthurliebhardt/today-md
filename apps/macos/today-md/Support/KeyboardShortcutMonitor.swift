@@ -1,8 +1,7 @@
 import AppKit
 import SwiftUI
 
-/// A narrowly scoped AppKit bridge for editor formatting shortcuts that are
-/// handled only while the represented editor is mounted and has a text view.
+/// Keep local keyboard commands in the window that owns their view.
 struct KeyboardShortcutMonitor: NSViewRepresentable {
     let handler: (NSEvent) -> Bool
 
@@ -11,8 +10,9 @@ struct KeyboardShortcutMonitor: NSViewRepresentable {
     }
 
     func makeNSView(context: Context) -> NSView {
-        context.coordinator.start()
-        return NSView()
+        let view = NSView()
+        context.coordinator.start(in: view)
+        return view
     }
 
     func updateNSView(_ nsView: NSView, context: Context) {
@@ -23,7 +23,7 @@ struct KeyboardShortcutMonitor: NSViewRepresentable {
         coordinator.stop()
     }
 
-    final class Coordinator {
+    @MainActor final class Coordinator {
         var handler: (NSEvent) -> Bool
         private var monitor: Any?
 
@@ -31,10 +31,10 @@ struct KeyboardShortcutMonitor: NSViewRepresentable {
             self.handler = handler
         }
 
-        func start() {
+        func start(in view: NSView) {
             guard monitor == nil else { return }
-            monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-                guard let self else { return event }
+            monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { @MainActor [weak self, weak view] event in
+                guard let self, let window = view?.window, window === event.window, window.isKeyWindow else { return event }
                 return self.handler(event) ? nil : event
             }
         }
@@ -43,10 +43,6 @@ struct KeyboardShortcutMonitor: NSViewRepresentable {
             guard let monitor else { return }
             NSEvent.removeMonitor(monitor)
             self.monitor = nil
-        }
-
-        deinit {
-            stop()
         }
     }
 }

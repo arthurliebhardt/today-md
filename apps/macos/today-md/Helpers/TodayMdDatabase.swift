@@ -125,6 +125,8 @@ final class TodayMdDatabase: @unchecked Sendable {
             definition: "TEXT NOT NULL DEFAULT 'unscheduled'"
         )
 
+        try ensureColumn(named: "plan_json", in: "tasks", definition: "TEXT")
+
         try execute(
             """
             CREATE TABLE IF NOT EXISTS task_notes (
@@ -205,7 +207,7 @@ final class TodayMdDatabase: @unchecked Sendable {
         if listID == nil {
             sql =
                 """
-                SELECT id, title, is_done, block_raw, sort_order, creation_date, scheduling_state_raw
+                SELECT id, title, is_done, block_raw, sort_order, creation_date, scheduling_state_raw, plan_json
                 FROM tasks
                 WHERE list_id IS NULL
                 ORDER BY
@@ -221,7 +223,7 @@ final class TodayMdDatabase: @unchecked Sendable {
         } else {
             sql =
                 """
-                SELECT id, title, is_done, block_raw, sort_order, creation_date, scheduling_state_raw
+                SELECT id, title, is_done, block_raw, sort_order, creation_date, scheduling_state_raw, plan_json
                 FROM tasks
                 WHERE list_id = ?
                 ORDER BY
@@ -266,6 +268,9 @@ final class TodayMdDatabase: @unchecked Sendable {
                     isDone: isDone,
                     blockRaw: blockRaw,
                     schedulingStateRaw: schedulingStateRaw,
+                    plan: try columnText(statement, index: 7).map {
+                        try JSONDecoder().decode(TaskPlan.self, from: Data($0.utf8))
+                    },
                     sortOrder: sortOrder,
                     creationDate: creationDate,
                     note: try fetchNote(taskID: id),
@@ -363,8 +368,8 @@ final class TodayMdDatabase: @unchecked Sendable {
     ) throws {
         let taskStatement = try prepare(
             """
-            INSERT INTO tasks (id, list_id, title, is_done, block_raw, sort_order, creation_date, scheduling_state_raw)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?);
+            INSERT INTO tasks (id, list_id, title, is_done, block_raw, sort_order, creation_date, scheduling_state_raw, plan_json)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);
             """
         )
         defer { sqlite3_finalize(taskStatement) }
@@ -409,6 +414,12 @@ final class TodayMdDatabase: @unchecked Sendable {
             try bind(Int64(task.sortOrder), at: 6, in: taskStatement)
             try bind(task.creationDate.timeIntervalSince1970, at: 7, in: taskStatement)
             try bind(task.schedulingStateRaw, at: 8, in: taskStatement)
+            if let plan = task.plan {
+                let data = try JSONEncoder().encode(plan)
+                try bind(String(decoding: data, as: UTF8.self), at: 9, in: taskStatement)
+            } else {
+                try bindNull(at: 9, in: taskStatement)
+            }
             try stepDone(taskStatement)
 
             if let note = task.note {

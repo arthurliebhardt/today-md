@@ -97,7 +97,9 @@ struct TodayMdArchive: Codable {
     }
 
     func remappedForMerge() -> TodayMdArchive {
-        TodayMdArchive(
+        let taskIDs = Set(lists.flatMap(\.tasks).map(\.id) + unassignedTasks.map(\.id))
+        let newIDs = Dictionary(uniqueKeysWithValues: taskIDs.map { ($0, UUID()) })
+        return TodayMdArchive(
             version: version,
             exportedAt: exportedAt,
             lists: lists.map { list in
@@ -107,10 +109,10 @@ struct TodayMdArchive: Codable {
                     icon: list.icon,
                     colorName: list.colorName,
                     sortOrder: list.sortOrder,
-                    tasks: list.tasks.map { $0.remappedForMerge() }
+                    tasks: list.tasks.map { $0.remappedForMerge(using: newIDs) }
                 )
             },
-            unassignedTasks: unassignedTasks.map { $0.remappedForMerge() }
+            unassignedTasks: unassignedTasks.map { $0.remappedForMerge(using: newIDs) }
         )
     }
 
@@ -138,6 +140,7 @@ struct TodayMdArchive: Codable {
         let isDone: Bool
         let blockRaw: String
         let schedulingStateRaw: String
+        let plan: TaskPlan?
         let sortOrder: Int
         let creationDate: Date
         let note: NoteArchive?
@@ -149,6 +152,7 @@ struct TodayMdArchive: Codable {
             case isDone
             case blockRaw
             case schedulingStateRaw
+            case plan
             case sortOrder
             case creationDate
             case note
@@ -161,6 +165,7 @@ struct TodayMdArchive: Codable {
             isDone: Bool,
             blockRaw: String,
             schedulingStateRaw: String = TaskSchedulingState.unscheduled.rawValue,
+            plan: TaskPlan? = nil,
             sortOrder: Int,
             creationDate: Date,
             note: NoteArchive?,
@@ -171,6 +176,7 @@ struct TodayMdArchive: Codable {
             self.isDone = isDone
             self.blockRaw = blockRaw
             self.schedulingStateRaw = schedulingStateRaw
+            self.plan = plan?.nonEmpty
             self.sortOrder = sortOrder
             self.creationDate = creationDate
             self.note = note
@@ -183,6 +189,7 @@ struct TodayMdArchive: Codable {
             title = try container.decode(String.self, forKey: .title)
             isDone = try container.decode(Bool.self, forKey: .isDone)
             blockRaw = try container.decode(String.self, forKey: .blockRaw)
+            plan = try container.decodeIfPresent(TaskPlan.self, forKey: .plan)
             schedulingStateRaw = try container.decodeIfPresent(String.self, forKey: .schedulingStateRaw)
                 ?? TaskSchedulingState.unscheduled.rawValue
             sortOrder = try container.decode(Int.self, forKey: .sortOrder)
@@ -197,6 +204,7 @@ struct TodayMdArchive: Codable {
             self.isDone = task.isDone
             self.blockRaw = task.blockRaw
             self.schedulingStateRaw = task.schedulingStateRaw
+            self.plan = task.plan.nonEmpty
             self.sortOrder = task.sortOrder
             self.creationDate = task.creationDate
             self.note = task.note.map(NoteArchive.init(note:))
@@ -215,17 +223,21 @@ struct TodayMdArchive: Codable {
                 creationDate: creationDate,
                 isDone: isDone,
                 subtasks: subtasks.map { $0.makeSubtask() },
-                note: note?.makeNote()
+                note: note?.makeNote(),
+                plan: plan ?? TaskPlan()
             )
         }
 
-        func remappedForMerge() -> TaskArchive {
-            TaskArchive(
-                id: UUID(),
+        func remappedForMerge(using newIDs: [UUID: UUID]) -> TaskArchive {
+            var remappedPlan = plan
+            remappedPlan?.sourceTaskID = plan?.sourceTaskID.flatMap { newIDs[$0] }
+            return TaskArchive(
+                id: newIDs[id] ?? UUID(),
                 title: title,
                 isDone: isDone,
                 blockRaw: blockRaw,
                 schedulingStateRaw: schedulingStateRaw,
+                plan: remappedPlan,
                 sortOrder: sortOrder,
                 creationDate: creationDate,
                 note: note,

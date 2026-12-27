@@ -5,16 +5,24 @@ struct SidebarView: View {
     @EnvironmentObject private var presentationState: AppPresentationState
     @EnvironmentObject private var purchaseManager: TodayMdPurchaseManager
     @Binding var selection: SidebarSelection
-    @Binding var workspaceMode: WorkspaceMode
+    let workspaceMode: WorkspaceMode
+    let session: WorkspaceSession
+    let move: (UUID, WorkspaceGroup) -> Void
 
-    @State private var isAddingList = false
-    @State private var newListName = ""
-    @State private var newListIcon = "checklist"
-    @State private var editingList: TaskList?
-    @State private var editName = ""
-    @State private var editIcon = "checklist"
-    @State private var newListColor: ListColor = .blue
-    @State private var editColor: ListColor = .blue
+    @State private var editor: ListEditor?
+    @State private var nextColor: ListColor = .blue
+
+    private enum ListEditor: Identifiable {
+        case create
+        case edit(TaskList)
+
+        var id: UUID? {
+            switch self {
+            case .create: nil
+            case .edit(let list): list.id
+            }
+        }
+    }
 
     private let availableIcons = [
         "checklist", "person", "briefcase", "house", "folder",
@@ -23,202 +31,130 @@ struct SidebarView: View {
         "gamecontroller", "dumbbell", "airplane", "tag", "paintpalette"
     ]
 
-    private var allActiveCount: Int {
-        store.allTasks.filter { !$0.isDone }.count
-    }
-
     var body: some View {
         List {
-            Section("Workspace") {
-                Picker("Workspace", selection: $workspaceMode) {
-                    ForEach(WorkspaceMode.allCases) { mode in
-                        Text(mode.title)
-                            .tag(mode)
+            if workspaceMode == .workspace {
+                ForEach(WorkspacePage.allCases) { page in
+                    let count = store.allTasks.filter { !$0.isDone && WorkspacePage.page(for: $0.workspaceGroup) == page }.count
+                    sidebarRow(
+                        title: page.title,
+                        icon: page.icon,
+                        color: page == .today ? .orange : .primary,
+                        count: page == .logbook ? nil : count,
+                        target: .all,
+                        page: page
+                    )
+                    .dropDestination(for: TaskItemTransfer.self) { items, _ in
+                        guard page != .logbook, let item = items.first else { return false }
+                        move(item.id, page == .today ? .upNext : page.captureGroup)
+                        return true
                     }
                 }
-                .labelsHidden()
-                .pickerStyle(.segmented)
-            }
-
-            Section {
-                Button(action: { selection = .all }) {
-                    ViewThatFits(in: .horizontal) {
-                        HStack(spacing: 12) {
-                            Image(systemName: "tray.2")
-                                .font(.system(size: 15, weight: .semibold))
-                                .frame(width: 24)
-
-                            Text(store.hasActiveSearch ? "Search Results" : "All Tasks")
-                                .lineLimit(1)
-                                .truncationMode(.tail)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .layoutPriority(1)
-
-                            Spacer(minLength: 8)
-
-                            Text("\(allActiveCount)")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
-
-                        HStack(spacing: 12) {
-                            Image(systemName: "tray.2")
-                                .font(.system(size: 15, weight: .semibold))
-                                .frame(width: 24)
-
-                            Text(store.hasActiveSearch ? "Search Results" : "All Tasks")
-                                .lineLimit(1)
-                                .truncationMode(.tail)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .layoutPriority(1)
-                        }
-                        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
-                    }
-                    .contentShape(Rectangle())
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .buttonStyle(.plain)
-                .listRowBackground(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .fill(selection == .all ? Color.blue.opacity(0.12) : Color.clear)
-                        .padding(.horizontal, 4)
+            } else {
+                sidebarRow(
+                    title: "All Tasks", icon: "tray.2", color: .primary,
+                    count: store.allTasks.filter { !$0.isDone }.count, target: .all
                 )
             }
 
-            Section("Lists") {
+            Section(workspaceMode == .workspace ? "Projects" : "Lists") {
                 ForEach(store.lists.sorted(by: { $0.sortOrder < $1.sortOrder })) { list in
                     listRow(list)
                 }
+
+                Button(action: presentListCreation) {
+                    Label(workspaceMode == .workspace ? "New Project" : "New List", systemImage: "plus")
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, minHeight: 28, alignment: .leading)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
             }
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .listStyle(.sidebar)
         .safeAreaInset(edge: .bottom, spacing: 0) {
-            shortcutHintFooter
-        }
-        .navigationSplitViewColumnWidth(min: 220, ideal: 240, max: 280)
-        .toolbar {
-            ToolbarItem(placement: .navigation) {
-                Button(action: presentListCreation) {
-                    Image(systemName: "plus")
-                }
-                .help("Add List")
-            }
-        }
-        .sheet(isPresented: $isAddingList) { addListSheet }
-        .sheet(item: $editingList) { list in renameListSheet(list) }
-    }
-
-    private var shortcutHintFooter: some View {
-        VStack(spacing: 0) {
-            Divider()
-
             Button(action: { presentationState.presentKeyboardShortcuts() }) {
-                ViewThatFits(in: .horizontal) {
-                    HStack(spacing: 8) {
-                        ShortcutSequenceView(
-                            shortcut: "Cmd + /",
-                            tone: .secondary,
-                            font: .system(size: 11, weight: .semibold, design: .rounded)
-                        )
-
-                        Text("to show keyboard shortcuts")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                            .layoutPriority(1)
-
-                        Spacer(minLength: 0)
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-
-                    HStack(spacing: 8) {
-                        ShortcutSequenceView(
-                            shortcut: "Cmd + /",
-                            tone: .secondary,
-                            font: .system(size: 11, weight: .semibold, design: .rounded)
-                        )
-
-                        Text("Shortcuts")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                HStack {
+                    Label("Shortcuts", systemImage: "keyboard")
+                    Spacer()
+                    Text("⌘/").font(.callout)
                 }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 10)
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 18)
+                .padding(.vertical, 14)
                 .contentShape(Rectangle())
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
             .buttonStyle(.plain)
-            .help("Open the keyboard shortcuts cheatsheet")
-            .background(Color(nsColor: .windowBackgroundColor).opacity(0.98))
+            .help("Keyboard Shortcuts (⌘/)")
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
+        .navigationSplitViewColumnWidth(min: 182, ideal: BoardLayout.idealSidebarWidth, max: 260)
+        .sheet(item: $editor) { mode in
+            switch mode {
+            case .create:
+                ListEditorSheet(icons: availableIcons, isProject: workspaceMode == .workspace, color: nextColor, save: addList)
+            case .edit(let list):
+                ListEditorSheet(icons: availableIcons, isProject: workspaceMode == .workspace, color: list.listColor, list: list) { name, icon, color in
+                    store.updateList(id: list.id, name: name, icon: icon, color: color)
+                }
+            }
+        }
+    }
+
+    private func sidebarRow(
+        title: String, icon: String, color: Color, count: Int?, target: SidebarSelection, page: WorkspacePage? = nil
+    ) -> some View {
+        let isSelected = selection == target && !store.hasActiveSearch && (page == nil || session.page == page)
+        return Button {
+            store.searchText = ""
+            if let page { session.page = page }
+            selection = target
+        } label: {
+            HStack(spacing: 9) {
+                Image(systemName: icon)
+                    .font(.system(size: 15, weight: .medium))
+                    .foregroundStyle(color)
+                    .frame(width: 20)
+                Text(title)
+                    .fontWeight(isSelected ? .semibold : .regular)
+                    .lineLimit(1)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                if let count, count > 0 {
+                    Text(count, format: .number)
+                        .font(.body.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                        .fixedSize()
+                }
+            }
+            .font(.system(size: 14))
+            .frame(minHeight: 30)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help(title)
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
+        .accessibilityValue(count.map { "\($0) open tasks" } ?? "")
+        .listRowBackground(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(isSelected ? Color.accentColor.opacity(0.16) : .clear)
+                .padding(.horizontal, 7)
+        )
     }
 
     private func listRow(_ list: TaskList) -> some View {
-        let activeCount = list.items.filter { !$0.isDone }.count
-        return Button(action: { selection = .list(list.id) }) {
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: 12) {
-                    ZStack {
-                        Circle()
-                            .fill(list.listColor.color.opacity(0.18))
-                            .frame(width: 26, height: 26)
-
-                        Image(systemName: list.icon)
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(list.listColor.color)
-                    }
-
-                    Text(list.name)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .layoutPriority(1)
-
-                    Spacer(minLength: 8)
-
-                    Text("\(activeCount)")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
-
-                HStack(spacing: 12) {
-                    ZStack {
-                        Circle()
-                            .fill(list.listColor.color.opacity(0.18))
-                            .frame(width: 26, height: 26)
-
-                        Image(systemName: list.icon)
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(list.listColor.color)
-                    }
-
-                    Text(list.name)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .layoutPriority(1)
-                }
-                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
-            }
-            .contentShape(Rectangle())
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .buttonStyle(.plain)
-        .listRowBackground(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .fill(selection == .list(list.id) ? list.listColor.color.opacity(0.1) : Color.clear)
-                .padding(.horizontal, 4)
+        sidebarRow(
+            title: list.name,
+            icon: list.icon,
+            color: list.listColor.symbolColor,
+            count: list.items.filter { !$0.isDone }.count,
+            target: .list(list.id)
         )
+        .dropDestination(for: TaskItemTransfer.self) { items, _ in
+            for item in items { store.assignTask(id: item.id, toListID: list.id) }
+            return !items.isEmpty
+        }
         .contextMenu {
-            Button("Rename...") {
-                startEditing(list)
+            Button(workspaceMode == .workspace ? "Edit Project…" : "Edit List…") {
+                editor = .edit(list)
             }
             Menu("Color") {
                 ForEach(ListColor.allCases) { color in
@@ -234,7 +170,7 @@ struct SidebarView: View {
                     Button(action: {
                         store.updateList(id: list.id, name: list.name, icon: icon, color: list.listColor)
                     }) {
-                        Label(iconLabel(for: icon), systemImage: list.icon == icon ? "checkmark.circle.fill" : icon)
+                        Label(Self.iconLabel(for: icon), systemImage: list.icon == icon ? "checkmark.circle.fill" : icon)
                     }
                 }
             }
@@ -248,95 +184,17 @@ struct SidebarView: View {
         }
     }
 
-    private var addListSheet: some View {
-        VStack(spacing: 16) {
-            Text("New List").font(.headline)
-            TextField("List name", text: $newListName)
-                .textFieldStyle(.roundedBorder)
-                .frame(width: 300)
-                .onSubmit { addList() }
-            iconPicker(selection: $newListIcon)
-            HStack(spacing: 6) {
-                ForEach(ListColor.allCases) { color in
-                    Button(action: { newListColor = color }) {
-                        Circle()
-                            .fill(color.color)
-                            .frame(width: 22, height: 22)
-                            .overlay(
-                                Circle().strokeBorder(.white, lineWidth: newListColor == color ? 2 : 0)
-                            )
-                            .shadow(color: newListColor == color ? color.color.opacity(0.5) : .clear, radius: 3)
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
-            HStack {
-                Button("Cancel") {
-                    newListName = ""
-                    newListIcon = "checklist"
-                    isAddingList = false
-                }
-                .keyboardShortcut(.cancelAction)
-                Button("Add") { addList() }
-                    .keyboardShortcut(.defaultAction)
-                    .disabled(newListName.trimmingCharacters(in: .whitespaces).isEmpty)
-            }
-        }
-        .padding(20)
-    }
-
-    private func renameListSheet(_ list: TaskList) -> some View {
-        VStack(spacing: 16) {
-            Text("Edit List").font(.headline)
-            TextField("List name", text: $editName)
-                .textFieldStyle(.roundedBorder)
-                .frame(width: 300)
-                .onSubmit { renameList(list) }
-            iconPicker(selection: $editIcon)
-            HStack(spacing: 6) {
-                ForEach(ListColor.allCases) { color in
-                    Button(action: { editColor = color }) {
-                        Circle()
-                            .fill(color.color)
-                            .frame(width: 22, height: 22)
-                            .overlay(
-                                Circle().strokeBorder(.white, lineWidth: editColor == color ? 2 : 0)
-                            )
-                            .shadow(color: editColor == color ? color.color.opacity(0.5) : .clear, radius: 3)
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
-            HStack {
-                Button("Cancel") { editingList = nil }
-                    .keyboardShortcut(.cancelAction)
-                Button("Save") { renameList(list) }
-                    .keyboardShortcut(.defaultAction)
-                    .disabled(editName.trimmingCharacters(in: .whitespaces).isEmpty)
-            }
-        }
-        .padding(20)
-    }
-
-    private func addList() {
-        let name = newListName.trimmingCharacters(in: .whitespaces)
-        guard !name.isEmpty else { return }
+    private func addList(name: String, icon: String, color: ListColor) {
         guard purchaseManager.authorizeListCreation(
             currentListCount: store.lists.count,
             currentTaskCount: store.allTasks.count
-        ) else {
-            isAddingList = false
-            return
-        }
-        let list = store.addList(name: name, icon: newListIcon, color: newListColor)
+        ) else { return }
+        let list = store.addList(name: name, icon: icon, color: color)
+        store.searchText = ""
         selection = .list(list.id)
-        newListName = ""
-        newListIcon = "checklist"
-        isAddingList = false
-
-        let allColors = ListColor.allCases
-        if let idx = allColors.firstIndex(of: newListColor) {
-            newListColor = allColors[(idx + 1) % allColors.count]
+        let colors = ListColor.allCases
+        if let index = colors.firstIndex(of: color) {
+            nextColor = colors[(index + 1) % colors.count]
         }
     }
 
@@ -345,51 +203,10 @@ struct SidebarView: View {
             currentListCount: store.lists.count,
             currentTaskCount: store.allTasks.count
         ) else { return }
-        isAddingList = true
+        editor = .create
     }
 
-    private func renameList(_ list: TaskList) {
-        let name = editName.trimmingCharacters(in: .whitespaces)
-        guard !name.isEmpty else { return }
-        store.updateList(id: list.id, name: name, icon: editIcon, color: editColor)
-        editingList = nil
-    }
-
-    private func startEditing(_ list: TaskList) {
-        editName = list.name
-        editIcon = list.icon
-        editColor = list.listColor
-        editingList = list
-    }
-
-    @ViewBuilder
-    private func iconPicker(selection: Binding<String>) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text("Icon")
-                .font(.subheadline.weight(.medium))
-                .frame(maxWidth: .infinity, alignment: .leading)
-
-            LazyVGrid(columns: Array(repeating: GridItem(.fixed(38), spacing: 8), count: 5), spacing: 8) {
-                ForEach(availableIcons, id: \.self) { icon in
-                    Button(action: { selection.wrappedValue = icon }) {
-                        ZStack {
-                            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                .fill(selection.wrappedValue == icon ? Color.accentColor.opacity(0.16) : Color.secondary.opacity(0.08))
-
-                            Image(systemName: icon)
-                                .font(.system(size: 15, weight: .semibold))
-                                .foregroundStyle(selection.wrappedValue == icon ? Color.accentColor : Color.primary)
-                        }
-                        .frame(width: 38, height: 38)
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
-        }
-        .frame(width: 222, alignment: .leading)
-    }
-
-    private func iconLabel(for icon: String) -> String {
+    fileprivate static func iconLabel(for icon: String) -> String {
         switch icon {
         case "checklist": return "Checklist"
         case "person": return "Personal"
@@ -445,5 +262,114 @@ struct SidebarView: View {
         image.isTemplate = false
 
         return image
+    }
+}
+
+private struct ListEditorSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    let icons: [String]
+    let isEditing: Bool
+    let isProject: Bool
+    let save: (String, String, ListColor) -> Void
+    @State private var name: String
+    @State private var icon: String
+    @State private var color: ListColor
+
+    init(icons: [String], isProject: Bool, color: ListColor, list: TaskList? = nil, save: @escaping (String, String, ListColor) -> Void) {
+        self.icons = icons
+        self.isProject = isProject
+        self.save = save
+        isEditing = list != nil
+        _name = State(initialValue: list?.name ?? "")
+        _icon = State(initialValue: list?.icon ?? "checklist")
+        _color = State(initialValue: color)
+    }
+
+    private var trimmedName: String {
+        name.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            Text(isEditing ? (isProject ? "Edit Project" : "Edit List") : (isProject ? "New Project" : "New List")).font(.title2.bold())
+
+            HStack(spacing: 12) {
+                Image(systemName: icon)
+                    .font(.title2.weight(.medium))
+                    .foregroundStyle(color.symbolColor)
+                    .frame(width: 38, height: 38)
+                    .background(color.symbolColor.opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
+                    .accessibilityHidden(true)
+                TextField(isProject ? "Project name" : "List name", text: $name)
+                    .textFieldStyle(.roundedBorder)
+                    .controlSize(.large)
+                    .onSubmit(submit)
+            }
+
+            VStack(alignment: .leading, spacing: 8) {
+                Text("Color").font(.headline)
+                HStack(spacing: 4) {
+                    ForEach(ListColor.allCases) { choice in
+                        Button { color = choice } label: {
+                            Circle()
+                                .fill(choice.color)
+                                .frame(width: 22, height: 22)
+                                .overlay {
+                                    if choice == color {
+                                        Image(systemName: "checkmark")
+                                            .font(.caption.bold())
+                                            .foregroundStyle(choice == .yellow ? .black : .white)
+                                    }
+                                }
+                                .frame(width: 32, height: 32)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(choice.label)
+                        .accessibilityAddTraits(choice == color ? .isSelected : [])
+                        .help(choice.label)
+                    }
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 8) {
+                Text("Icon").font(.headline)
+                LazyVGrid(columns: Array(repeating: GridItem(.fixed(32), spacing: 4), count: 10), spacing: 5) {
+                    ForEach(icons, id: \.self) { symbol in
+                        Button { icon = symbol } label: {
+                            Image(systemName: symbol)
+                                .font(.system(size: 15, weight: .medium))
+                                .foregroundStyle(icon == symbol ? color.symbolColor : .primary)
+                                .frame(width: 32, height: 32)
+                                .background(
+                                    (icon == symbol ? color.symbolColor : .primary).opacity(icon == symbol ? 0.16 : 0.04),
+                                    in: RoundedRectangle(cornerRadius: 7)
+                                )
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(SidebarView.iconLabel(for: symbol))
+                        .accessibilityAddTraits(icon == symbol ? .isSelected : [])
+                        .help(SidebarView.iconLabel(for: symbol))
+                    }
+                }
+            }
+
+            HStack {
+                Spacer()
+                Button("Cancel") { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+                Button(isEditing ? "Save" : (isProject ? "Create Project" : "Create List"), action: submit)
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(trimmedName.isEmpty)
+            }
+        }
+        .padding(22)
+        .frame(width: 400)
+    }
+
+    private func submit() {
+        guard !trimmedName.isEmpty else { return }
+        save(trimmedName, icon, color)
+        dismiss()
     }
 }

@@ -38,7 +38,12 @@ enum TaskSchedulingState: String, Codable {
 final class TaskItem: Identifiable, Hashable {
     let id: UUID
     var title: String
-    var isDone: Bool
+    var plan = TaskPlan()
+    var isDone: Bool {
+        didSet {
+            if oldValue != isDone { plan.completedAt = isDone ? Date() : nil }
+        }
+    }
     var blockRaw: String
     var schedulingStateRaw: String
     var sortOrder: Int
@@ -49,7 +54,10 @@ final class TaskItem: Identifiable, Hashable {
 
     var block: TimeBlock {
         get { TimeBlock(rawValue: blockRaw) ?? .backlog }
-        set { blockRaw = newValue.rawValue }
+        set {
+            if newValue != block { plan.placement = nil }
+            blockRaw = newValue.rawValue
+        }
     }
 
     var schedulingState: TaskSchedulingState {
@@ -107,10 +115,11 @@ final class TaskItem: Identifiable, Hashable {
     }
 
     var cardMetadata: TaskCardMetadata {
+        let items = checklistItems
         return TaskCardMetadata(
             hasNote: note != nil,
-            checkboxDone: checklistItems.filter(\.isChecked).count,
-            checkboxTotal: checklistItems.count
+            checkboxDone: items.filter(\.isChecked).count,
+            checkboxTotal: items.count
         )
     }
 
@@ -171,7 +180,8 @@ final class TaskItem: Identifiable, Hashable {
         creationDate: Date = Date(),
         isDone: Bool = false,
         subtasks: [SubTask] = [],
-        note: TaskNote? = nil
+        note: TaskNote? = nil,
+        plan: TaskPlan = TaskPlan()
     ) {
         self.id = id
         self.title = title
@@ -182,6 +192,7 @@ final class TaskItem: Identifiable, Hashable {
         self.creationDate = creationDate
         self.subtasks = subtasks
         self.note = note
+        self.plan = plan
     }
 
     static func == (lhs: TaskItem, rhs: TaskItem) -> Bool {

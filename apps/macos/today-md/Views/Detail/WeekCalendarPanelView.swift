@@ -6,8 +6,9 @@ enum WeekCalendarPanelStyle {
     static let dayStartHour = 6
     static let dayEndHour = 22
     static let hourHeight: CGFloat = 60
-    static let hourLabelWidth: CGFloat = 52
-    static let minimumDayColumnWidth: CGFloat = 138
+    static let hourLabelWidth: CGFloat = 44
+    static let gridInset: CGFloat = 10
+    static let minimumDayColumnWidth: CGFloat = 104
     static let dayColumnSpacing: CGFloat = 8
     static let snapMinutes = 15
     static let minimumDurationMinutes = 15
@@ -56,6 +57,36 @@ private struct WeekCalendarDragPreview: Equatable {
 
 enum WeekCalendarEventLayout {
     static let columnGap: CGFloat = 4
+    static let minimumEventWidth: CGFloat = 60
+
+    // The canvas scrolls on both axes. Keep the event and its close button in the visible area.
+    static func detailFrame(for event: CGRect?, in viewport: CGRect) -> CGRect {
+        let bounds = viewport.insetBy(dx: 20, dy: 20)
+        let width = min(344, max(0, bounds.width))
+        let height = min(236, max(0, bounds.height))
+        let anchor = event ?? CGRect(x: bounds.midX, y: bounds.minY, width: 0, height: 0)
+        let gap: CGFloat = 12
+        if anchor.maxX + gap + width <= bounds.maxX || anchor.minX - gap - width >= bounds.minX {
+            let right = anchor.maxX + gap
+            let x = right + width <= bounds.maxX ? right : anchor.minX - gap - width
+            let y = min(max(anchor.midY - height / 2, bounds.minY), bounds.maxY - height)
+            return CGRect(x: x, y: y, width: width, height: height)
+        }
+        let y = anchor.midY < bounds.midY ? bounds.maxY - height : bounds.minY
+        return CGRect(x: bounds.midX - width / 2, y: y, width: width, height: height)
+    }
+
+    static func minimumColumnWidth(for intervals: [DateInterval]) -> CGFloat {
+        var ends: [Date] = []
+        var peak = 0
+        for interval in intervals.sorted(by: { $0.start < $1.start }) {
+            ends.removeAll { $0 <= interval.start }
+            ends.append(interval.end)
+            peak = max(peak, ends.count)
+        }
+        let cards = CGFloat(peak) * minimumEventWidth + CGFloat(max(peak - 1, 0)) * columnGap
+        return max(WeekCalendarPanelStyle.minimumDayColumnWidth, cards + 2 * WeekCalendarPanelStyle.eventHorizontalInset)
+    }
 
     static func frames(
         for events: [TodayMdCalendarEventSummary],
@@ -176,6 +207,7 @@ enum WeekCalendarEventLayout {
 
 struct WeekCalendarPanelView: View {
     let displayMode: WeekCalendarPanelDisplayMode
+    let suggestedTask: TaskItem?
 
     @Environment(TodayMdStore.self) private var store
     @EnvironmentObject private var calendarService: TodayMdCalendarService
@@ -195,8 +227,9 @@ struct WeekCalendarPanelView: View {
     @State private var successMessage: String?
     @State private var errorMessage: String?
 
-    init(displayMode: WeekCalendarPanelDisplayMode = .week) {
+    init(displayMode: WeekCalendarPanelDisplayMode = .week, suggestedTask: TaskItem? = nil) {
         self.displayMode = displayMode
+        self.suggestedTask = suggestedTask
         _visibleWeekStart = State(initialValue: Self.defaultVisibleStart(for: displayMode))
     }
 
@@ -283,8 +316,15 @@ struct WeekCalendarPanelView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            header
-            guidance
+            if calendarService.authorizationStatus.canReadEvents,
+               calendarService.selectedDestinationCalendar(preferredIdentifier: preferredIdentifier) != nil {
+                header
+                if let task = suggestedTask, !task.isScheduled, !task.isDone {
+                    suggestedSlot(for: task)
+                } else {
+                    guidance
+                }
+            }
             plannerContent
             messageContent
         }
@@ -311,7 +351,7 @@ struct WeekCalendarPanelView: View {
     private var header: some View {
         HStack(alignment: .top, spacing: 12) {
             VStack(alignment: .leading, spacing: 4) {
-                Text("Calendar")
+                Text(weekRangeText)
                     .font(.title3.weight(.semibold))
                 Text(destinationTitle)
                     .font(.caption)
@@ -327,6 +367,7 @@ struct WeekCalendarPanelView: View {
                     Image(systemName: "chevron.left")
                 }
                 .buttonStyle(.bordered)
+                .accessibilityLabel("Previous week")
 
                 Button(displayMode.resetButtonTitle) {
                     visibleWeekStart = Self.defaultVisibleStart(for: displayMode)
@@ -339,28 +380,58 @@ struct WeekCalendarPanelView: View {
                     Image(systemName: "chevron.right")
                 }
                 .buttonStyle(.bordered)
+                .accessibilityLabel("Next week")
             }
         }
     }
 
-    private var guidance: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text(weekRangeText)
-                .font(.subheadline.weight(.semibold))
-
-            Text("Drag tasks from the board into any day column to place a \(effectiveDefaultDuration) minute blocker. Click an entry to inspect it, drag the body to move it, drag the top or bottom edge to resize it, and use the delete badge to remove calendar-colored blockers directly in the weekly view.")
-                .font(.subheadline)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
+    @ViewBuilder
+    private func suggestedSlot(for task: TaskItem) -> some View {
+        let minutes = task.plan.estimateMinutes ?? effectiveDefaultDuration
+        if let slot = calendarService.suggestedBlockInterval(durationMinutes: minutes) {
+            HStack(spacing: 12) {
+                Image(systemName: "clock")
+                    .foregroundStyle(.secondary)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(task.title.isEmpty ? "Untitled" : task.title)
+                        .font(.headline)
+                        .lineLimit(1)
+                    Text("Next opening · \(WorkspaceCapture.duration(minutes))")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 0)
+                Button("Book \(slot.start.formatted(.dateTime.weekday(.abbreviated).month().day().hour().minute()))") {
+                    calendarService.refreshIfNeeded()
+                    guard let current = calendarService.suggestedBlockInterval(durationMinutes: minutes),
+                          current == slot else {
+                        errorMessage = "Availability changed. Review the new time before booking."
+                        return
+                    }
+                    visibleWeekStart = Self.normalizedVisibleStart(for: slot.start, displayMode: displayMode, calendar: calendar)
+                    createManagedBlock(for: task, interval: slot)
+                }
+                .disabled(isScheduling)
+                .help("Add this block to \(destinationTitle)")
+            }
+        } else {
+            guidance
         }
+    }
+
+    private var guidance: some View {
+        Text("Drop a task to reserve its estimate or \(effectiveDefaultDuration) minutes by default. Drag the edges to resize.")
+            .font(.callout)
+            .foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
     }
 
     @ViewBuilder
     private var plannerContent: some View {
         if !calendarService.authorizationStatus.canReadEvents {
             unavailableState(
-                title: calendarService.authorizationStatus.resolutionActionTitle,
-                message: calendarAuthorizationMessage(for: "drag tasks into the week, inspect availability, and place time blocks without leaving this workspace."),
+                title: "Plan your week",
+                message: calendarAuthorizationMessage(for: "see your events and schedule tasks alongside them."),
                 actionTitle: calendarService.authorizationStatus.resolutionActionTitle,
                 action: {
                     calendarService.resolveAuthorization()
@@ -465,31 +536,26 @@ struct WeekCalendarPanelView: View {
         actionTitle: String?,
         action: (() -> Void)?
     ) -> some View {
-        VStack(spacing: 18) {
-            ContentUnavailableView {
-                Label(title, systemImage: "calendar.badge.plus")
-            } description: {
-                Text(message)
-            } actions: {
-                if let actionTitle, let action {
-                    Button(actionTitle, action: action)
-                        .buttonStyle(.borderedProminent)
-                        .tint(.orange)
-                }
-            }
-
-            Text(weekRangeText)
-                .font(.caption.weight(.semibold))
+        VStack(spacing: 12) {
+            Image(systemName: "calendar.badge.plus")
+                .font(.system(size: 38, weight: .medium))
+                .foregroundStyle(.orange)
+                .accessibilityHidden(true)
+            Text(title)
+                .font(.title2.bold())
+            Text(message)
                 .foregroundStyle(.secondary)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 6)
-                .background(
-                    Capsule()
-                        .fill(Color.secondary.opacity(0.10))
-                )
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: 310)
+            if let actionTitle, let action {
+                Button(actionTitle, action: action)
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.large)
+                    .padding(.top, 6)
+            }
         }
         .multilineTextAlignment(.center)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     private var weekGrid: some View {
@@ -511,14 +577,23 @@ struct WeekCalendarPanelView: View {
                     HStack(alignment: .top, spacing: 8) {
                         hourLabelColumn
                         weekColumnsSection(dayColumnWidth: dayColumnWidth)
+                            .overlay {
+                                if let selectedEvent {
+                                    GeometryReader { canvas in
+                                        let origin = canvas.frame(in: .named("weekViewport")).origin
+                                        let viewport = CGRect(
+                                            x: -origin.x, y: -origin.y,
+                                            width: geometry.size.width, height: geometry.size.height
+                                        )
+                                        eventDetails(selectedEvent, viewport: viewport)
+                                    }
+                                }
+                            }
                     }
                 }
-                .padding(16)
-                .frame(
-                    minWidth: max(geometry.size.width - 2, requiredGridWidth(for: dayColumnWidth)),
-                    alignment: .leading
-                )
+                .padding(WeekCalendarPanelStyle.gridInset)
             }
+            .coordinateSpace(name: "weekViewport")
         }
         .background(
             RoundedRectangle(cornerRadius: 20, style: .continuous)
@@ -531,40 +606,34 @@ struct WeekCalendarPanelView: View {
     }
 
     private func weekColumnsSection(dayColumnWidth: CGFloat) -> some View {
-        ZStack(alignment: .topLeading) {
-            WeekCalendarCanvasView(
-                days: weekDays,
-                eventsByDay: Dictionary(uniqueKeysWithValues: weekDays.map { day in
-                    (calendar.startOfDay(for: day), timedEvents(for: day))
-                }),
-                timelineHeight: timelineHeight,
-                dayColumnWidth: dayColumnWidth,
-                defaultDurationMinutes: effectiveDefaultDuration,
-                isInteractionEnabled: !(isScheduling || isDeleting),
-                selectedEventID: selectedEvent?.id,
-                pendingDeletionEventID: pendingDeletionEvent?.id,
-                onDropTask: { taskID, interval in
-                    scheduleDroppedTask(taskID, interval: interval)
-                },
-                onSelectEvent: { event, frame in
-                    if pendingDeletionEvent?.id != event?.id {
-                        pendingDeletionEvent = nil
-                    }
-                    selectedEvent = event
-                    selectedEventFrame = frame
-                },
-                onDeleteEvent: { event in
-                    requestDeletion(for: event)
-                },
-                onMoveEvent: { event, interval in
-                    moveEvent(event, to: interval)
+        WeekCalendarCanvasView(
+            days: weekDays,
+            eventsByDay: Dictionary(uniqueKeysWithValues: weekDays.map { day in
+                (calendar.startOfDay(for: day), timedEvents(for: day))
+            }),
+            timelineHeight: timelineHeight,
+            dayColumnWidth: dayColumnWidth,
+            durationForTask: { store.task(id: $0)?.plan.estimateMinutes ?? effectiveDefaultDuration },
+            isInteractionEnabled: !(isScheduling || isDeleting),
+            selectedEventID: selectedEvent?.id,
+            pendingDeletionEventID: pendingDeletionEvent?.id,
+            onDropTask: { taskID, interval in
+                scheduleDroppedTask(taskID, interval: interval)
+            },
+            onSelectEvent: { event, frame in
+                if pendingDeletionEvent?.id != event?.id {
+                    pendingDeletionEvent = nil
                 }
-            )
-
-            if let selectedEvent {
-                anchoredSelectedEventPopup(selectedEvent, dayColumnWidth: dayColumnWidth)
+                selectedEvent = event
+                selectedEventFrame = frame
+            },
+            onDeleteEvent: { event in
+                requestDeletion(for: event)
+            },
+            onMoveEvent: { event, interval in
+                moveEvent(event, to: interval)
             }
-        }
+        )
         .frame(width: columnsWidth(for: dayColumnWidth), height: timelineHeight)
     }
 
@@ -585,11 +654,7 @@ struct WeekCalendarPanelView: View {
                     .foregroundStyle(isToday ? .orange : .primary)
             }
 
-            if allDayEvents.isEmpty {
-                Text("Drop here to schedule")
-                    .font(.caption2)
-                    .foregroundStyle(.tertiary)
-            } else {
+            if !allDayEvents.isEmpty {
                 VStack(alignment: .leading, spacing: 4) {
                     ForEach(allDayEvents.prefix(2)) { event in
                         allDayEventPreview(event)
@@ -603,13 +668,14 @@ struct WeekCalendarPanelView: View {
                 }
             }
         }
-        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(8)
         .background(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
                 .fill(Color(nsColor: .windowBackgroundColor).opacity(isToday ? 0.96 : 0.88))
         )
         .overlay(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
                 .stroke(isToday ? Color.orange.opacity(0.24) : Color.secondary.opacity(0.12), lineWidth: 1)
         )
     }
@@ -662,57 +728,20 @@ struct WeekCalendarPanelView: View {
         .frame(width: WeekCalendarPanelStyle.hourLabelWidth)
     }
 
-    private var selectedEventPopupWidth: CGFloat { 344 }
-
-    private var selectedEventPopupHeight: CGFloat { 236 }
-
-    private func anchoredSelectedEventPopup(_ event: TodayMdCalendarEventSummary, dayColumnWidth: CGFloat) -> some View {
-        let metrics = popoverMetrics(for: event, dayColumnWidth: dayColumnWidth)
-        let popupWidth = selectedEventPopupWidth
-        let popupHeight = selectedEventPopupHeight
-        let arrowSize: CGFloat = 16
-        let cardX = metrics.origin.x
-        let cardY = metrics.origin.y
-        let arrowOffset = min(max(metrics.arrowY - cardY - 24, 36), popupHeight - 36)
-
-        return ZStack(alignment: .topLeading) {
-            RoundedRectangle(cornerRadius: 24, style: .continuous)
-                .fill(Color(nsColor: .windowBackgroundColor))
-                .shadow(color: Color.black.opacity(0.16), radius: 16, x: 0, y: 10)
-                .overlay(
-                    RoundedRectangle(cornerRadius: 24, style: .continuous)
-                        .stroke(Color.black.opacity(0.08), lineWidth: 1)
-                )
-                .frame(width: popupWidth, height: popupHeight)
-                .overlay {
-                    ScrollView {
-                        popupBody(for: event)
-                            .padding(18)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                    .frame(width: popupWidth, height: popupHeight)
-                    .clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
-                }
-                .overlay(alignment: metrics.arrowEdge) {
-                    Rectangle()
-                        .fill(Color(nsColor: .windowBackgroundColor))
-                        .frame(width: arrowSize, height: arrowSize)
-                        .rotationEffect(.degrees(45))
-                        .overlay(
-                            Rectangle()
-                                .stroke(Color.black.opacity(0.06), lineWidth: 1)
-                                .frame(width: arrowSize, height: arrowSize)
-                                .rotationEffect(.degrees(45))
-                        )
-                        .offset(
-                            x: metrics.arrowEdge == .leading ? -arrowSize / 2 : arrowSize / 2,
-                            y: arrowOffset - popupHeight / 2
-                        )
-                }
+    private func eventDetails(_ event: TodayMdCalendarEventSummary, viewport: CGRect) -> some View {
+        let frame = WeekCalendarEventLayout.detailFrame(for: selectedEventFrame, in: viewport)
+        return ScrollView {
+            popupBody(for: event)
+                .padding(16)
+                .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .frame(width: popupWidth, height: popupHeight)
-        .offset(x: cardX, y: cardY)
-        .zIndex(20)
+        .scrollBounceBehavior(.basedOnSize)
+        .frame(width: frame.width, height: frame.height)
+        .background(.regularMaterial)
+        .clipShape(RoundedRectangle(cornerRadius: 16))
+        .overlay(RoundedRectangle(cornerRadius: 16).stroke(Color.primary.opacity(0.1)))
+        .shadow(color: .black.opacity(0.15), radius: 12, y: 4)
+        .position(x: frame.midX, y: frame.midY)
     }
 
     private func popupBody(for event: TodayMdCalendarEventSummary) -> some View {
@@ -762,6 +791,7 @@ struct WeekCalendarPanelView: View {
                         )
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel("Close event details")
             }
 
             Divider()
@@ -806,38 +836,6 @@ struct WeekCalendarPanelView: View {
                 }
             }
         }
-    }
-
-    private func popoverMetrics(for event: TodayMdCalendarEventSummary, dayColumnWidth: CGFloat) -> (origin: CGPoint, arrowY: CGFloat, arrowEdge: Alignment) {
-        let popupWidth = selectedEventPopupWidth
-        let popupHeight = selectedEventPopupHeight
-        let margin: CGFloat = 14
-
-        let anchor = selectedEventFrame ?? CGRect(
-            x: columnsWidth(for: dayColumnWidth) * 0.35,
-            y: 96,
-            width: dayColumnWidth - (WeekCalendarPanelStyle.eventHorizontalInset * 2),
-            height: 44
-        )
-
-        let totalColumnsWidth = columnsWidth(for: dayColumnWidth)
-        let preferRight = anchor.maxX + 28 + popupWidth <= totalColumnsWidth - margin
-        let x: CGFloat
-        let arrowEdge: Alignment
-        if preferRight {
-            x = min(anchor.maxX + 20, totalColumnsWidth - popupWidth - margin)
-            arrowEdge = .leading
-        } else {
-            x = max(anchor.minX - popupWidth - 20, margin)
-            arrowEdge = .trailing
-        }
-
-        let y = min(
-            max(anchor.midY - (popupHeight * 0.36), margin),
-            max(timelineHeight - popupHeight - margin, margin)
-        )
-
-        return (CGPoint(x: x, y: y), anchor.midY, arrowEdge)
     }
 
     @ViewBuilder
@@ -1257,13 +1255,22 @@ struct WeekCalendarPanelView: View {
 
     private func resolvedDayColumnWidth(containerWidth: CGFloat) -> CGFloat {
         let totalSpacing = CGFloat(max(weekDays.count - 1, 0)) * WeekCalendarPanelStyle.dayColumnSpacing
+        let scrollerWidth = NSScroller.scrollerWidth(for: .regular, scrollerStyle: .legacy)
         let availableColumnsWidth = containerWidth
+            - scrollerWidth
             - WeekCalendarPanelStyle.hourLabelWidth
             - 8
-            - 32
+            - 2 * WeekCalendarPanelStyle.gridInset
             - totalSpacing
         let stretchedWidth = availableColumnsWidth / CGFloat(max(weekDays.count, 1))
-        return max(WeekCalendarPanelStyle.minimumDayColumnWidth, stretchedWidth.rounded(.down))
+        let minimumWidth = weekDays.map { day in
+            let intervals = timedEvents(for: day).compactMap { event -> DateInterval? in
+                guard event.endDate > event.startDate else { return nil }
+                return DateInterval(start: event.startDate, end: event.endDate)
+            }
+            return WeekCalendarEventLayout.minimumColumnWidth(for: intervals)
+        }.max() ?? WeekCalendarPanelStyle.minimumDayColumnWidth
+        return max(minimumWidth, stretchedWidth.rounded(.down))
     }
 
     private func columnsWidth(for dayColumnWidth: CGFloat) -> CGFloat {
@@ -1280,10 +1287,6 @@ struct WeekCalendarPanelView: View {
                 height: timelineHeight
             )
         }
-    }
-
-    private func requiredGridWidth(for dayColumnWidth: CGFloat) -> CGFloat {
-        WeekCalendarPanelStyle.hourLabelWidth + 8 + columnsWidth(for: dayColumnWidth) + 32
     }
 
     private static func defaultVisibleStart(

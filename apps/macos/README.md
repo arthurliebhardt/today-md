@@ -1,20 +1,36 @@
 # today-md
 
-Native macOS task manager for planning work across `Today`, `This Week`, and `Backlog`.
+Plan your day and write Markdown notes beside your tasks in a native Mac app.
 
 Built with SwiftUI, `@Observable` models, and a local SQLite store, `today-md` keeps tasks, subtasks, and Markdown notes in a lightweight local-first desktop app.
 
 The Mac App Store edition is a free download limited to **one list and five total tasks**. A **$19.99 one-time today-md Pro unlock** removes those limits and enables Calendar Planner, Week View, folder sync, and external Markdown reconciliation. Source builds and GitHub releases continue to include the complete feature set under the MIT license.
 
-![today-md screenshot](docs/image.png)
+![Workspace with Today, a task document, an inline checklist, and a timestamped work log](docs/image.png)
+
+## Plan and document a task
+
+**Workspace** is the default view. Use the toolbar to switch to **Kanban** or **Planner**. The app remembers your choice. Projects in Workspace are the same lists you see in Kanban.
+
+Drag the divider between the task list and editor to resize them. Workspace remembers the list width when you reopen the app. Double-click the divider to restore automatic sizing.
+
+1. Press **N** in Workspace. Enter a title or paste several titles, one per line.
+2. To set an estimate, project, and priority, try `Review copy 20m #Work @next`. The project must exist. Use hyphens for spaces, as in `#Web-Design`. An unknown tag stays in the title.
+3. Press **Return** to keep adding tasks. Press **Shift+Return** to start writing notes immediately.
+4. To create a linked follow-up, select a sentence in the formatted note and press **Cmd+Shift+Return**. The new task appears in **Inbox**.
+5. Press **Escape** to leave the editor. Press **L** and type an update. **Return** records it in the document and **Logbook**.
+
+New tasks in Today start in **Later**. Press **P** to move a task between **Up next** and **Later**. You can also end a title with `@next`, `@later`, `@week`, `@backlog`, or `@inbox`. Kanban groups Up next and Later in Today. Its Backlog lane includes Inbox tasks.
+
+Use **Markdown** in the floating formatting bar to edit the source or export the selected task. Press **Cmd+K** to search tasks and updates or **Cmd+/** to see all shortcuts.
 
 ## Features
 
 - Multiple task lists with custom names, icons, and colors
 - Kanban-style planning lanes for `Today`, `This Week`, and `Backlog`
-- Task detail view with subtasks and Markdown notes
+- Task cards with note previews and checklist progress. Select a card to edit its details.
 - Drag-and-drop task movement and reordering
-- Global search across task titles, notes, and subtasks from the centered toolbar search field
+- Global search across titles, notes, and checklist items. Press **Cmd+F** to search and **Escape** to clear the search field.
 - Import and export of task data as JSON backups, with markdown note exports alongside them
 - Automatic mirror of every task as a `.md` file in Application Support
 - Obsidian-compatible markdown round-tripping for editing existing tasks and creating new ones from the markdown archive or sync folder
@@ -30,7 +46,7 @@ The Mac App Store edition is a free download limited to **one list and five tota
 
 ## Requirements
 
-- macOS 14.0+
+- macOS 14.0+ (Liquid Glass on macOS 26 and later)
 - Swift 6.2+
 
 ## Getting Started
@@ -60,7 +76,8 @@ The app stores its local data in SQLite. In development builds that is `~/Librar
 - `today-md/Models`: observable models plus codable archive types
 - `today-md/Helpers/TodayMdDatabase.swift`: SQLite schema, load/save, and full-text search
 - `today-md/Helpers/TodayMdTransferService.swift`: JSON backup import/export and markdown archive mirroring
-- `today-md/Views`: board, sidebar, and task detail UI
+- `today-md/Views/Workspace`: daily list, task documents, and Logbook
+- `today-md/Views/Kanban`: board lanes and task cards
 
 ## Installation
 

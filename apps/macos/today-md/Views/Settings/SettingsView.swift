@@ -74,25 +74,6 @@ enum SettingsSection: String, CaseIterable, Identifiable {
         }
     }
 
-    var subtitle: String {
-        switch self {
-        case .interface:
-            return "Appearance and quick capture"
-#if TODAYMD_GITHUB && !TODAYMD_APP_STORE
-        case .updates:
-            return "Versions and automatic checks"
-#endif
-        case .pro:
-            return "One-time lifetime unlock"
-        case .calendar:
-            return "Availability and time blocking"
-        case .data:
-            return "Backups, archive, and sync source"
-        case .shortcuts:
-            return "App commands and cheatsheet"
-        }
-    }
-
     var systemImage: String {
         switch self {
         case .interface:
@@ -109,25 +90,6 @@ enum SettingsSection: String, CaseIterable, Identifiable {
             return "internaldrive"
         case .shortcuts:
             return "command"
-        }
-    }
-
-    var tint: Color {
-        switch self {
-        case .interface:
-            return .indigo
-#if TODAYMD_GITHUB && !TODAYMD_APP_STORE
-        case .updates:
-            return .blue
-#endif
-        case .pro:
-            return .orange
-        case .calendar:
-            return .orange
-        case .data:
-            return .orange
-        case .shortcuts:
-            return .purple
         }
     }
 }
@@ -258,87 +220,37 @@ struct SettingsView: View {
     }
 
     var body: some View {
-        ZStack {
-            LinearGradient(
-                colors: [
-                    Color.orange.opacity(0.09),
-                    Color.blue.opacity(0.06),
-                    Color(nsColor: .windowBackgroundColor)
-                ],
-                startPoint: .topLeading,
-                endPoint: .bottomTrailing
-            )
-            .ignoresSafeArea()
-
-            HStack(spacing: 24) {
-                VStack(alignment: .leading, spacing: 18) {
-                    HStack(alignment: .top, spacing: 14) {
-                        ZStack {
-                            RoundedRectangle(cornerRadius: 18, style: .continuous)
-                                .fill(
-                                    LinearGradient(
-                                        colors: [Color.orange.opacity(0.95), Color.orange.opacity(0.65)],
-                                        startPoint: .topLeading,
-                                        endPoint: .bottomTrailing
-                                    )
-                                )
-
-                            Image(systemName: "gearshape.fill")
-                                .font(.system(size: 22, weight: .semibold))
-                                .foregroundStyle(.white)
-                        }
-                        .frame(width: 54, height: 54)
-                        .shadow(color: Color.orange.opacity(0.18), radius: 10, y: 4)
-
-                        VStack(alignment: .leading, spacing: 8) {
-                            Text("Settings")
-                                .font(.system(size: 28, weight: .bold))
-
-                            Text("Keep the utility actions grouped instead of stacking the whole workspace into one long sheet.")
-                                .foregroundStyle(.secondary)
-                                .fixedSize(horizontal: false, vertical: true)
-
-                            Text("Workspace")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(.orange)
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 5)
-                                .background(Capsule().fill(Color.orange.opacity(0.12)))
-                        }
-                    }
-
-                    VStack(spacing: 10) {
-                        ForEach(SettingsSection.allCases) { section in
-                            settingsSectionButton(section)
-                        }
-                    }
-
-                    Spacer()
-
-                    Text("The actions stay the same, but only one group is visible at a time.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
+        NavigationSplitView {
+            List(selection: Binding(
+                get: { selectedSettingsSection },
+                set: { section in
+                    selectedSettingsSection = section == .calendar && !purchaseManager.hasProAccess ? .pro : section
                 }
-                .frame(width: 230, alignment: .topLeading)
-
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 18) {
-                        settingsSectionHeader(
-                            selectedSettingsSection.title,
-                            subtitle: selectedSettingsSection.subtitle,
-                            tint: selectedSettingsSection.tint
-                        )
-
-                        settingsSectionContent
+            )) {
+                ForEach(SettingsSection.allCases) { section in
+                    HStack {
+                        Label(section.title, systemImage: section.systemImage)
+                        if section == .calendar && !purchaseManager.hasProAccess {
+                            Spacer()
+                            Image(systemName: "lock.fill").foregroundStyle(.secondary)
+                        }
                     }
-                    .padding(.trailing, 6)
+                    .frame(minHeight: 28)
+                    .tag(section)
                 }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
-            .padding(28)
-            .frame(width: 760, height: 680)
+            .listStyle(.sidebar)
+            .navigationSplitViewColumnWidth(min: 155, ideal: 175, max: 215)
+        } detail: {
+            ScrollView {
+                settingsSectionContent
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(22)
+            }
+            .id(selectedSettingsSection)
+            .navigationTitle(selectedSettingsSection.title)
         }
+        .frame(width: 760, height: 630)
         .preferredColorScheme(appearanceMode.preferredColorScheme)
         .alert(item: $alert) { alert in
             Alert(
@@ -362,83 +274,27 @@ struct SettingsView: View {
         VStack(alignment: .leading, spacing: 18) {
             switch selectedSettingsSection {
             case .interface:
-                VStack(alignment: .leading, spacing: 14) {
-                    Text("Appearance and quick capture")
+                VStack(alignment: .leading, spacing: 16) {
+                    Text("Appearance")
                         .font(.headline)
-
-                    VStack(alignment: .leading, spacing: 14) {
-                        HStack(alignment: .top, spacing: 14) {
-                            ZStack {
-                                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                    .fill(Color.indigo.opacity(0.14))
-
-                                Image(systemName: appearanceMode.systemImage)
-                                    .font(.system(size: 16, weight: .semibold))
-                                    .foregroundStyle(.indigo)
-                            }
-                            .frame(width: 44, height: 44)
-
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text("App appearance")
-                                    .font(.headline)
-
-                                Text("Choose whether today-md follows macOS or stays in a fixed light or dark theme.")
-                                    .font(.subheadline)
-                                    .foregroundStyle(.secondary)
-                                    .fixedSize(horizontal: false, vertical: true)
-                            }
-
-                            Spacer(minLength: 12)
+                    Picker("Appearance", selection: appearanceModeSelection) {
+                        ForEach(AppAppearanceMode.allCases) { mode in
+                            Text(mode.title).tag(mode)
                         }
-
-                        Picker("Appearance", selection: appearanceModeSelection) {
-                            ForEach(AppAppearanceMode.allCases) { mode in
-                                Text(mode.title)
-                                    .tag(mode)
-                            }
-                        }
-                        .pickerStyle(.segmented)
-
-                        Text(appearanceMode.subtitle)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
                     }
-                    .padding(16)
-                    .background(
-                        RoundedRectangle(cornerRadius: 18, style: .continuous)
-                            .fill(Color(nsColor: .windowBackgroundColor).opacity(0.92))
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 18, style: .continuous)
-                            .stroke(Color.indigo.opacity(0.14), lineWidth: 1)
-                    )
-
-                    settingsToggleCard(
-                        title: "Top Screen Notch",
-                        subtitle: "Show the floating notch when the pointer reaches the top-center edge of the screen. You can always open it directly with \(QuickAddShortcut.display).",
-                        systemImage: "rectangle.topthird.inset.filled",
-                        tint: .indigo,
-                        isOn: $dynamicIslandController.isEnabled
-                    )
-
-                    HStack(spacing: 8) {
-                        Circle()
-                            .fill(dynamicIslandController.isEnabled ? Color.green : Color.secondary.opacity(0.5))
-                            .frame(width: 10, height: 10)
-
-                        Text(dynamicIslandController.isEnabled ? "The notch is active and can appear from the screen edge." : "The edge trigger is off, but you can still open quick add with \(QuickAddShortcut.display).")
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
-                    }
-                    .padding(18)
-                    .background(
-                        RoundedRectangle(cornerRadius: 20, style: .continuous)
-                            .fill(Color.indigo.opacity(0.07))
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 20, style: .continuous)
-                            .stroke(Color.indigo.opacity(0.12), lineWidth: 1)
-                    )
+                    .labelsHidden()
+                    .pickerStyle(.segmented)
+                    Text(appearanceMode.subtitle)
+                        .foregroundStyle(.secondary)
+                    Divider()
+                    Text("Quick capture")
+                        .font(.headline)
+                    Toggle("Show Quick Add at the top of the screen", isOn: $dynamicIslandController.isEnabled)
+                        .toggleStyle(.switch)
+                    Text("Move the pointer to the top center of the screen to add a task. The shortcut works even when the pointer trigger is off.")
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    shortcutPreviewRow(title: "Quick Add", shortcut: QuickAddShortcut.display)
                 }
 
             case .pro:
@@ -802,7 +658,7 @@ struct SettingsView: View {
 
                     settingsActionCard(
                         title: "Open Shortcut Cheatsheet",
-                        subtitle: "See the current selection, editor, board, and app shortcuts in one place.",
+                        subtitle: "Find shortcuts for Workspace, Kanban, and the Markdown editor.",
                         systemImage: "command",
                         tint: .purple,
                         action: openShortcutCheatsheetFromSettings
@@ -831,81 +687,6 @@ struct SettingsView: View {
             }
         }
         .padding(.bottom, 56)
-    }
-
-    func settingsSectionButton(_ section: SettingsSection) -> some View {
-        let isSelected = selectedSettingsSection == section
-
-        return Button {
-            if section == .calendar, !purchaseManager.hasProAccess {
-                selectedSettingsSection = .pro
-            } else {
-                selectedSettingsSection = section
-            }
-        } label: {
-            HStack(spacing: 12) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .fill(section.tint.opacity(isSelected ? 0.16 : 0.08))
-
-                    Image(systemName: section.systemImage)
-                        .font(.system(size: 15, weight: .semibold))
-                        .foregroundStyle(isSelected ? section.tint : .secondary)
-                }
-                .frame(width: 40, height: 40)
-
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(section.title)
-                        .font(.headline)
-                        .foregroundStyle(.primary)
-
-                    Text(section.subtitle)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-
-                Spacer()
-
-                if section == .calendar, !purchaseManager.hasProAccess {
-                    Image(systemName: "lock.fill")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-            }
-            .padding(12)
-            .background(
-                RoundedRectangle(cornerRadius: 18, style: .continuous)
-                    .fill(isSelected ? Color(nsColor: .controlBackgroundColor).opacity(0.92) : Color.white.opacity(0.001))
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 18, style: .continuous)
-                    .stroke(isSelected ? section.tint.opacity(0.18) : Color(nsColor: .separatorColor).opacity(0.08), lineWidth: 1)
-            )
-        }
-        .buttonStyle(.plain)
-    }
-
-    func settingsSectionHeader(_ title: String, subtitle: String, tint: Color) -> some View {
-        HStack(alignment: .center, spacing: 14) {
-            ZStack {
-                RoundedRectangle(cornerRadius: 16, style: .continuous)
-                    .fill(tint.opacity(0.12))
-
-                Image(systemName: selectedSettingsSection.systemImage)
-                    .font(.system(size: 20, weight: .semibold))
-                    .foregroundStyle(tint)
-            }
-            .frame(width: 50, height: 50)
-
-            VStack(alignment: .leading, spacing: 4) {
-                Text(title)
-                    .font(.system(size: 24, weight: .bold))
-                Text(subtitle)
-                    .foregroundStyle(.secondary)
-            }
-
-            Spacer()
-        }
     }
 
     func settingsActionCard(
@@ -958,64 +739,6 @@ struct SettingsView: View {
         .buttonStyle(.plain)
         .disabled(!isEnabled)
         .opacity(isEnabled ? 1 : 0.72)
-    }
-
-    func settingsToggleCard(
-        title: String,
-        subtitle: String,
-        systemImage: String,
-        tint: Color,
-        isOn: Binding<Bool>
-    ) -> some View {
-        HStack(spacing: 14) {
-            ZStack {
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .fill(tint.opacity(isOn.wrappedValue ? 0.14 : 0.08))
-
-                Image(systemName: systemImage)
-                    .font(.system(size: 16, weight: .semibold))
-                    .foregroundStyle(isOn.wrappedValue ? tint : .secondary)
-            }
-            .frame(width: 44, height: 44)
-
-            VStack(alignment: .leading, spacing: 4) {
-                Text(title)
-                    .font(.headline)
-
-                Text(subtitle)
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-
-            Spacer(minLength: 12)
-
-            VStack(alignment: .trailing, spacing: 8) {
-                Text(isOn.wrappedValue ? "On" : "Off")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(isOn.wrappedValue ? tint : .secondary)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 5)
-                    .background(
-                        Capsule()
-                            .fill(isOn.wrappedValue ? tint.opacity(0.14) : Color.secondary.opacity(0.12))
-                    )
-
-                Toggle("", isOn: isOn)
-                    .toggleStyle(.switch)
-                    .labelsHidden()
-                    .tint(tint)
-            }
-        }
-        .padding(16)
-        .background(
-            RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .fill(Color(nsColor: .windowBackgroundColor).opacity(0.92))
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .stroke(tint.opacity(0.14), lineWidth: 1)
-        )
     }
 
     private func startImport() {

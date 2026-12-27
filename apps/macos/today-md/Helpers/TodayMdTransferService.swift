@@ -345,8 +345,22 @@ enum TodayMdMarkdownArchiveService {
         return String(fallback.prefix(60))
     }
 
-    private static func renderMarkdown(for task: TaskItem) -> String {
-        let lines = [
+    static func saveTask(_ task: TaskItem) {
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = slugify(task.title) + ".md"
+        let content = renderMarkdown(for: task)
+        panel.begin { response in
+            guard response == .OK, let url = panel.url else { return }
+            do {
+                try content.write(to: url, atomically: true, encoding: .utf8)
+            } catch {
+                NSApp.presentError(error)
+            }
+        }
+    }
+
+    static func renderMarkdown(for task: TaskItem) -> String {
+        var lines = [
             "---",
             "task_id: \"\(task.id.uuidString)\"",
             "title: \"\(yamlEscaped(task.title))\"",
@@ -363,6 +377,14 @@ enum TodayMdMarkdownArchiveService {
             task.note?.content ?? ""
         ]
 
+        if let plan = task.plan.nonEmpty {
+            var metadata = [String]()
+            if let placement = plan.placement { metadata.append("workspace_group: \(placement.rawValue)") }
+            if let minutes = plan.estimateMinutes { metadata.append("estimate_minutes: \(minutes)") }
+            if let date = plan.completedAt { metadata.append("completed_at: \"\(iso8601String(from: date))\"") }
+            if let source = plan.sourceTaskID { metadata.append("source_task_id: \"\(source.uuidString)\"") }
+            lines.insert(contentsOf: metadata, at: lines.count - 3)
+        }
         return lines.joined(separator: "\n")
     }
 

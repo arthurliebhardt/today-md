@@ -77,14 +77,14 @@ final class TodayMdPurchaseManager: ObservableObject {
         return hasAppStoreReceipt || environment[storeKitTestingEnvironmentKey] == "1"
     }
 
-    func authorizeTaskCreation(currentListCount: Int, currentTaskCount: Int) -> Bool {
+    func authorizeTaskCreation(currentListCount: Int, currentTaskCount: Int, adding count: Int = 1) -> Bool {
         let message = currentListCount > TodayMdFreeTierPolicy.maximumListCount
             ? "Your library is above the free limit of 1 list. Delete down to 1 list or unlock today-md Pro to add more tasks."
             : "The free version supports up to 5 total tasks. Delete a task or unlock today-md Pro for unlimited tasks."
 
         return authorizeFreeTierUsage(
             listCount: currentListCount,
-            taskCount: currentTaskCount + 1,
+            taskCount: currentTaskCount + count,
             message: message
         )
     }
