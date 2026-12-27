@@ -4,6 +4,20 @@ import XCTest
 
 @MainActor
 final class TodayMdStoreTests: XCTestCase {
+    func testTaskOrderUsesIDOnlyAfterLanePositionAndDateTie() throws {
+        let date = Date(timeIntervalSince1970: 100)
+        let first = try XCTUnwrap(UUID(uuidString: "00000000-0000-0000-0000-000000000001"))
+        let second = try XCTUnwrap(UUID(uuidString: "00000000-0000-0000-0000-000000000002"))
+        let tasks = [
+            TaskItem(title: "Later lane", block: .backlog, creationDate: date),
+            TaskItem(title: "Later position", block: .today, sortOrder: 1, creationDate: date),
+            TaskItem(id: second, title: "Second", block: .today, creationDate: date),
+            TaskItem(id: first, title: "First", block: .today, creationDate: date),
+            TaskItem(title: "Newer", block: .today, creationDate: date.addingTimeInterval(1))
+        ]
+        XCTAssertEqual(tasks.sorted(by: taskSort).map(\.title), ["Newer", "First", "Second", "Later position", "Later lane"])
+    }
+
     func testExternalArchivesClearSnapshotUndoAndAllowNewEdits() throws {
         for isRemote in [true, false] {
             let store = try makeStore()
