@@ -52,6 +52,12 @@
 		AA000051 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = AB000053 /* PrivacyInfo.xcprivacy */; };
 		AA000052 /* TodayMdUpdateManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = AB000054 /* TodayMdUpdateManager.swift */; };
 		AA000053 /* Sparkle in Frameworks */ = {isa = PBXBuildFile; productRef = AG000002 /* Sparkle */; };
+		AA000070 /* TaskPlan.swift in Sources */ = {isa = PBXBuildFile; fileRef = AB000070 /* TaskPlan.swift */; };
+		AA000071 /* WorkspaceDocumentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AB000071 /* WorkspaceDocumentView.swift */; };
+		AA000072 /* WorkspaceLogbook.swift in Sources */ = {isa = PBXBuildFile; fileRef = AB000072 /* WorkspaceLogbook.swift */; };
+		AA000073 /* WorkspaceSession.swift in Sources */ = {isa = PBXBuildFile; fileRef = AB000073 /* WorkspaceSession.swift */; };
+		AA000074 /* WorkspaceTaskRow.swift in Sources */ = {isa = PBXBuildFile; fileRef = AB000074 /* WorkspaceTaskRow.swift */; };
+		AA000075 /* WorkspaceView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AB000075 /* WorkspaceView.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -105,6 +111,12 @@
 		AB000054 /* TodayMdUpdateManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TodayMdUpdateManager.swift; sourceTree = "<group>"; };
 		AB000055 /* today-md.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = "today-md.app"; sourceTree = BUILT_PRODUCTS_DIR; };
 		AB000056 /* Version.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; name = Version.xcconfig; path = Config/Version.xcconfig; sourceTree = SOURCE_ROOT; };
+		AB000070 /* TaskPlan.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TaskPlan.swift; sourceTree = "<group>"; };
+		AB000071 /* WorkspaceDocumentView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WorkspaceDocumentView.swift; sourceTree = "<group>"; };
+		AB000072 /* WorkspaceLogbook.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WorkspaceLogbook.swift; sourceTree = "<group>"; };
+		AB000073 /* WorkspaceSession.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WorkspaceSession.swift; sourceTree = "<group>"; };
+		AB000074 /* WorkspaceTaskRow.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WorkspaceTaskRow.swift; sourceTree = "<group>"; };
+		AB000075 /* WorkspaceView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WorkspaceView.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -171,6 +183,7 @@
 			children = (
 				AB000003 /* TaskList.swift */,
 				AB000004 /* TaskItem.swift */,
+				AB000070 /* TaskPlan.swift */,
 				AB000005 /* SubTask.swift */,
 				AB000006 /* TaskNote.swift */,
 				AB000022 /* TodayMdArchive.swift */,
@@ -181,6 +194,7 @@
 		AD000005 /* Views */ = {
 			isa = PBXGroup;
 			children = (
+				AD000016 /* Workspace */,
 				AD000006 /* Sidebar */,
 				AD000007 /* Kanban */,
 				AD000008 /* Detail */,
@@ -286,6 +300,18 @@
 				AB000052 /* today-md.storekit */,
 			);
 			path = AppStore;
+			sourceTree = "<group>";
+		};
+		AD000016 /* Workspace */ = {
+			isa = PBXGroup;
+			children = (
+				AB000071 /* WorkspaceDocumentView.swift */,
+				AB000072 /* WorkspaceLogbook.swift */,
+				AB000073 /* WorkspaceSession.swift */,
+				AB000074 /* WorkspaceTaskRow.swift */,
+				AB000075 /* WorkspaceView.swift */,
+			);
+			path = Workspace;
 			sourceTree = "<group>";
 		};
 /* End PBXGroup section */
@@ -421,6 +447,12 @@
 				AA000040 /* TodayMdStore.swift in Sources */,
 				AA000041 /* TodayMdAppSupport.swift in Sources */,
 				AA000042 /* WorkspaceSupport.swift in Sources */,
+				AA000075 /* WorkspaceView.swift in Sources */,
+				AA000074 /* WorkspaceTaskRow.swift in Sources */,
+				AA000073 /* WorkspaceSession.swift in Sources */,
+				AA000072 /* WorkspaceLogbook.swift in Sources */,
+				AA000071 /* WorkspaceDocumentView.swift in Sources */,
+				AA000070 /* TaskPlan.swift in Sources */,
 				AA000043 /* CalendarViewSupport.swift in Sources */,
 				AA000044 /* WeekCalendarPanelView.swift in Sources */,
 				AA000045 /* WeekCalendarCanvasView.swift in Sources */,
@@ -469,6 +501,12 @@
 				AA000040 /* TodayMdStore.swift in Sources */,
 				AA000041 /* TodayMdAppSupport.swift in Sources */,
 				AA000042 /* WorkspaceSupport.swift in Sources */,
+				AA000075 /* WorkspaceView.swift in Sources */,
+				AA000074 /* WorkspaceTaskRow.swift in Sources */,
+				AA000073 /* WorkspaceSession.swift in Sources */,
+				AA000072 /* WorkspaceLogbook.swift in Sources */,
+				AA000071 /* WorkspaceDocumentView.swift in Sources */,
+				AA000070 /* TaskPlan.swift in Sources */,
 				AA000043 /* CalendarViewSupport.swift in Sources */,
 				AA000044 /* WeekCalendarPanelView.swift in Sources */,
 				AA000045 /* WeekCalendarCanvasView.swift in Sources */,

@@ -3,6 +3,7 @@ import SwiftUI
 struct WorkspaceCommandActions {
     let canCreateTask: Bool
     let canMarkTasksDone: Bool
+    let findTasks: () -> Void
     let createTask: () -> Void
     let markTasksDone: () -> Void
 }
@@ -30,7 +31,21 @@ struct WorkspaceCommands: Commands {
             .disabled(actions?.canCreateTask != true)
         }
 
+        CommandGroup(after: .textEditing) {
+            Button("Find Tasks") {
+                actions?.findTasks()
+            }
+            .keyboardShortcut("f")
+            .disabled(actions == nil)
+        }
+
         CommandMenu("Task") {
+            Button("Search Tasks and Notes") {
+                actions?.findTasks()
+            }
+            .keyboardShortcut("k")
+            .disabled(actions == nil)
+
             Button("Mark Selected Tasks Done") {
                 actions?.markTasksDone()
             }

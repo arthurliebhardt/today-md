@@ -8,6 +8,7 @@ enum TodayMdSceneID {
 enum TodayMdPreferenceKey {
     static let appearanceMode = "TodayMdAppearanceMode"
     static let workspaceMode = "TodayMdWorkspaceMode"
+    static let workspaceListWidth = "TodayMdWorkspaceListWidth"
     static let calendarDefaultDurationMinutes = "TodayMdCalendarDefaultDurationMinutes"
     static let calendarDefaultIdentifier = "TodayMdCalendarDefaultIdentifier"
     static let calendarVisibleIdentifiers = "TodayMdCalendarVisibleIdentifiers"
@@ -110,6 +111,22 @@ struct ShortcutSection: Identifiable, Hashable {
 enum ShortcutCheatsheet {
     static let sections: [ShortcutSection] = [
         ShortcutSection(
+            title: "Workspace",
+            items: [
+                ShortcutItem(title: "Add a task", shortcut: "N", detail: "Try Review copy 20m #Work @next. Paste one task per line to add several."),
+                ShortcutItem(title: "Create and write", shortcut: "Shift-Return", detail: "Open the new task with the cursor in its notes."),
+                ShortcutItem(title: "Next or previous task", shortcut: "J / K", detail: "Use J and K or the down and up arrows."),
+                ShortcutItem(title: "Reorder a task", shortcut: "Shift-↑ / ↓", detail: "Move the selected task within its group."),
+                ShortcutItem(title: "Write notes", shortcut: "E", detail: "Place the cursor in the selected document."),
+                ShortcutItem(title: "Log an update", shortcut: "L", detail: "Press Return to add a timestamped entry to the task and Logbook."),
+                ShortcutItem(title: "Complete or reopen", shortcut: "X", detail: "Toggle the selected task."),
+                ShortcutItem(title: "Prioritize", shortcut: "P", detail: "Switch between Up next and Later."),
+                ShortcutItem(title: "Move a task", shortcut: "T / W / B / I", detail: "Move to Up next, This Week, Backlog or Inbox."),
+                ShortcutItem(title: "Create a follow-up", shortcut: "Cmd-Shift-Return", detail: "Select text in a note to create an Inbox task linked to the original."),
+                ShortcutItem(title: "Find tasks", shortcut: "Cmd-K", detail: "Search titles, notes, checklists and work log entries.")
+            ]
+        ),
+        ShortcutSection(
             title: "Selection",
             items: [
                 ShortcutItem(
@@ -140,12 +157,17 @@ enum ShortcutCheatsheet {
             ]
         ),
         ShortcutSection(
-            title: "Board",
+            title: "Kanban",
             items: [
                 ShortcutItem(
                     title: "Create task in selected lane",
                     shortcut: "Cmd-N",
                     detail: "Create a new task in the focused lane. In All Tasks, it is created without a list."
+                ),
+                ShortcutItem(
+                    title: "Find tasks",
+                    shortcut: "Cmd-F",
+                    detail: "Search titles, notes, and checklist items across all lists."
                 ),
                 ShortcutItem(
                     title: "Focus lane",

@@ -19,6 +19,13 @@ struct MarkdownEditorView: View {
     @Environment(TodayMdStore.self) private var store
     @Environment(\.scenePhase) private var scenePhase
     let task: TaskItem
+    var workspace: WorkspaceEditorActions?
+
+    @State private var updates: [TaskDocument.Update] = []
+    @State private var sourceMode = false
+    @State private var selectedExcerpt = ""
+    @State private var lastLoggedUpdate = 0
+    @FocusState private var editingSource: Bool
 
     @State private var hoveredToolbarButtonID: String?
     @State private var markdownText = ""
@@ -32,62 +39,259 @@ struct MarkdownEditorView: View {
     private var matchingNoteExcerpts: [String] { searchQuery.matchingExcerpts(in: markdownText) }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Text("Notes")
-                    .font(.subheadline.bold())
-                Spacer()
+        Group {
+            if let workspace {
+                workspaceEditor(workspace)
+            } else {
+                inspectorEditor
             }
-
-            mdToolbar
-
-            if !matchingNoteExcerpts.isEmpty {
-                searchMatchesView
-            }
-
-            editorView
         }
         .onAppear {
-            suppressInlineNormalization = true
             loadNoteContent(task.note?.content ?? "")
         }
-        .onChange(of: task.id, initial: true) { oldValue, newValue in
-            if oldValue != newValue {
-                flushPendingSave(taskID: oldValue)
-            }
-            suppressInlineNormalization = true
-            loadNoteContent(task.note?.content ?? "")
-            cachedTextView = nil
-        }
-        .onChange(of: task.note?.content) { _, newValue in
-            let current = newValue ?? ""
-            if current != markdownText {
-                suppressInlineNormalization = true
+        .onChange(of: task.note?.content) { _, value in
+            let current = value ?? ""
+            if current != fullMarkdown {
+                saveTask?.cancel()
+                saveTask = nil
                 loadNoteContent(current)
             }
         }
         .onChange(of: editorText) { oldValue, newValue in
             handleEditorChange(oldValue: oldValue, newValue: newValue)
         }
-        .onChange(of: scenePhase) { _, newPhase in
-            switch newPhase {
-            case .inactive, .background:
-                flushPendingSave()
-            case .active:
-                break
-            @unknown default:
-                break
-            }
+        .onChange(of: scenePhase) { _, phase in
+            if phase != .active, saveTask != nil { flushPendingSave() }
         }
         .onDisappear {
-            hoveredToolbarButtonID = nil
-            guard scenePhase != .active else { return }
-            flushPendingSave()
+            if saveTask != nil { flushPendingSave() }
         }
     }
 
+    private var inspectorEditor: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Notes")
+                .font(.headline)
+
+            if !matchingNoteExcerpts.isEmpty {
+                searchMatchesView
+            }
+
+            VStack(spacing: 0) {
+                mdToolbar
+                    .padding(4)
+                    .frame(maxWidth: .infinity)
+                    .background(Color.primary.opacity(0.035))
+                Divider()
+                editorView
+            }
+            .clipShape(RoundedRectangle(cornerRadius: 10))
+            .overlay {
+                RoundedRectangle(cornerRadius: 10)
+                    .strokeBorder(Color.primary.opacity(0.12))
+                    .allowsHitTesting(false)
+            }
+        }
+    }
+
+    private var fullMarkdown: String {
+        guard workspace != nil else { return markdownText }
+        var document = TaskDocument(markdown: "")
+        document.body = markdownText
+        document.updates = updates
+        return document.markdown
+    }
+
+    private func workspaceEditor(_ actions: WorkspaceEditorActions) -> some View {
+        VStack(spacing: 0) {
+            ScrollViewReader { reader in
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 22) {
+                        WorkspaceDocumentHeading(task: task, actions: actions)
+                        if !matchingNoteExcerpts.isEmpty { searchMatchesView }
+                        if sourceMode {
+                            TextEditor(text: Binding(
+                                get: { markdownText },
+                                set: { markdownText = $0; debouncedSave() }
+                            ))
+                            .font(.system(size: 14, design: .monospaced))
+                            .scrollContentBackground(.hidden)
+                            .focused($editingSource)
+                            .frame(minHeight: 300)
+                            .id("notes")
+                        } else {
+                            editorView.id("notes")
+                        }
+                        TaskWorkLogView(taskID: task.id, updates: updates, session: actions.session, save: recordUpdate)
+                            .id("log")
+                    }
+                    .frame(maxWidth: 760, alignment: .leading)
+                    .padding(.horizontal, 34)
+                    .padding(.top, 32)
+                    .padding(.bottom, 32)
+                    .frame(maxWidth: .infinity)
+                }
+                .onChange(of: actions.session.focus, initial: true) { _, target in
+                    switch target {
+                    case .notes(task.id):
+                        reader.scrollTo("notes", anchor: .top)
+                        if sourceMode {
+                            editingSource = true
+                            actions.session.focus = nil
+                        } else {
+                            focusEditorIfReady(actions.session)
+                        }
+                    case .update(task.id):
+                        reader.scrollTo("log", anchor: .bottom)
+                    default: break
+                    }
+                }
+                .onChange(of: cachedTextView) { _, _ in focusEditorIfReady(actions.session) }
+                .onChange(of: lastLoggedUpdate) { _, _ in
+                    reader.scrollTo("log", anchor: .bottom)
+                }
+            }
+
+            WorkspaceGlassBar {
+                HStack(spacing: 4) {
+                    if !sourceMode {
+                        ViewThatFits(in: .horizontal) {
+                            workspaceToolbar.fixedSize()
+                            compactToolbar
+                        }
+                        mdDivider
+                    }
+                    if !selectedExcerpt.isEmpty && !sourceMode {
+                        Button {
+                            createFollowUp(actions)
+                        } label: {
+                            Label("Follow-up", systemImage: "arrow.turn.down.right")
+                        }
+                        .buttonStyle(.borderless)
+                        .help("Create a linked Inbox task (⌘⇧Return)")
+                    }
+                    markdownMenu(actions)
+                }
+                .controlSize(.small)
+            }
+            .padding(.bottom, 16)
+            .padding(.horizontal, 12)
+            .padding(.top, 6)
+        }
+    }
+
+    private func focusEditorIfReady(_ session: WorkspaceSession) {
+        guard session.focus == .notes(task.id), let view = cachedTextView else { return }
+        DispatchQueue.main.async {
+            guard let window = view.window, session.focus == .notes(task.id) else { return }
+            window.makeFirstResponder(view)
+            view.setSelectedRange(NSRange(location: (view.string as NSString).length, length: 0))
+            session.focus = nil
+        }
+    }
+
+    private var headingMenu: some View {
+        Menu("H") {
+            ForEach(1...3, id: \.self) { level in
+                Button("Heading \(level)") {
+                    performToolbarAction { insertPrefix(String(repeating: "#", count: level) + " ") }
+                }
+            }
+        }
+        .font(.system(size: 14, weight: .semibold))
+        .menuStyle(.borderlessButton)
+        .fixedSize()
+        .help("Heading style")
+    }
+
+    private var compactToolbar: some View {
+        HStack(spacing: 0) {
+            headingMenu
+            mdBtn(title: "Bold", icon: "bold", shortcut: "⌘B") { wrapSelection("**") }
+            mdBtn(title: "Italic", icon: "italic", shortcut: "⌘I") { wrapSelection("_") }
+            mdBtn(title: "Checklist Item", icon: "checkmark.square", shortcut: "⌘⇧T") {
+                insertPrefix(MarkdownInlineDisplay.uncheckedChecklistDisplayPrefix)
+            }
+        }
+    }
+
+    private var workspaceToolbar: some View {
+        HStack(spacing: 2) {
+            headingMenu
+            mdDivider
+            mdBtn(title: "Bold", icon: "bold", shortcut: "⌘B") { wrapSelection("**") }
+            mdBtn(title: "Italic", icon: "italic", shortcut: "⌘I") { wrapSelection("_") }
+            mdDivider
+            mdBtn(title: "Bullet List", icon: "list.bullet", shortcut: "⌘⇧L") {
+                insertPrefix(MarkdownInlineDisplay.bulletDisplayPrefix)
+            }
+            mdBtn(title: "Checklist Item", icon: "checkmark.square", shortcut: "⌘⇧T") {
+                insertPrefix(MarkdownInlineDisplay.uncheckedChecklistDisplayPrefix)
+            }
+            mdBtn(title: "Inline Code", icon: "chevron.left.forwardslash.chevron.right") { wrapSelection("`") }
+            mdBtn(title: "Insert Link", icon: "link") { insertLink() }
+        }
+    }
+
+    private func markdownMenu(_ actions: WorkspaceEditorActions) -> some View {
+        Menu(sourceMode ? "Formatted" : "Markdown") {
+            Button(sourceMode ? "Show Formatted Text" : "Edit Markdown Source") {
+                if sourceMode { loadNoteContent(fullMarkdown) }
+                sourceMode.toggle()
+            }
+            if !sourceMode {
+                Button("Create Follow-up from Selection") { createFollowUp(actions) }
+                    .disabled(selectedExcerpt.isEmpty)
+                Button("Insert Link") { performToolbarAction { insertLink() } }
+                Button("Bullet List") { performToolbarAction { insertPrefix(MarkdownInlineDisplay.bulletDisplayPrefix) } }
+                Button("Numbered List") { performToolbarAction { insertNumberedList() } }
+                Button("Strikethrough") { performToolbarAction { wrapSelection("~~") } }
+            }
+            Divider()
+            Button("Copy Markdown") {
+                flushPendingSave()
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(TodayMdMarkdownArchiveService.renderMarkdown(for: task), forType: .string)
+            }
+            Button("Export Task…") {
+                flushPendingSave()
+                TodayMdMarkdownArchiveService.saveTask(task)
+            }
+        }
+        .menuStyle(.borderlessButton)
+        .fixedSize()
+        .padding(.horizontal, 5)
+    }
+
+    private func insertLink() {
+        let text = cachedTextView?.string ?? editorText
+        let label = selectedRange(in: text).map { (text as NSString).substring(with: $0.range) } ?? ""
+        let snippet = "[\(label.isEmpty ? "Link" : label)](https://)"
+        insertSnippetAtCursor(snippet, caretOffset: (snippet as NSString).length - 1)
+    }
+
+    private func createFollowUp(_ actions: WorkspaceEditorActions) {
+        let title = selectedExcerpt.split(whereSeparator: \.isNewline).joined(separator: " ")
+            .trimmingCharacters(in: .whitespaces)
+        guard !title.isEmpty else { return }
+        if saveTask != nil { flushPendingSave() }
+        actions.onFollowUp(title)
+        if let view = cachedTextView {
+            view.setSelectedRange(NSRange(location: NSMaxRange(view.selectedRange()), length: 0))
+        }
+    }
+
+    private func recordUpdate(_ text: String, replacing index: Int?) {
+        if saveTask != nil { flushPendingSave() }
+        var document = TaskDocument(markdown: fullMarkdown)
+        document.record(text, replacing: index)
+        updates = document.updates
+        lastLoggedUpdate += 1
+        store.updateTaskNote(id: task.id, content: document.markdown, registersUndo: true)
+    }
+
     private var mdToolbar: some View {
-        HStack(alignment: .top, spacing: 1) {
+        HStack(spacing: 0) {
             mdBtn(title: "Heading 1", label: "H1", shortcut: "⌘1") { insertPrefix("# ") }
             mdBtn(title: "Heading 2", label: "H2", shortcut: "⌘2") { insertPrefix("## ") }
             mdBtn(title: "Heading 3", label: "H3", shortcut: "⌘3") { insertPrefix("### ") }
@@ -116,9 +320,8 @@ struct MarkdownEditorView: View {
 
     private var mdDivider: some View {
         Divider()
-            .frame(height: 20)
-            .padding(.horizontal, 6)
-            .padding(.top, 5)
+            .frame(height: 16)
+            .padding(.horizontal, 3)
     }
 
     private var searchMatchesView: some View {
@@ -151,64 +354,33 @@ struct MarkdownEditorView: View {
         let buttonID = [title, label, icon].compactMap { $0 }.joined(separator: "-")
         let isHovered = hoveredToolbarButtonID == buttonID
 
-        return VStack(spacing: 4) {
-            Button {
-                performToolbarAction(action)
-            } label: {
-                toolbarButtonFace(label: label, icon: icon, isHovered: isHovered)
-            }
-            .buttonStyle(.plain)
-            .help(toolbarHelpText(title: title, shortcut: shortcut))
-            .accessibilityLabel(title)
-            .accessibilityHint(shortcut.map { "Shortcut \($0)" } ?? "")
-            .onHover { hovering in
-                if hovering {
-                    hoveredToolbarButtonID = buttonID
-                } else if hoveredToolbarButtonID == buttonID {
-                    hoveredToolbarButtonID = nil
+        return Button {
+            performToolbarAction(action)
+        } label: {
+            Group {
+                if let icon {
+                    Image(systemName: icon)
+                } else if let label {
+                    Text(label)
                 }
             }
-
-            Text(shortcut ?? " ")
-                .font(.system(size: 9, weight: .medium, design: .rounded))
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-                .opacity(shortcut == nil ? 0 : 1)
+            .font(.system(size: workspace == nil ? 12 : 14, weight: .medium))
+            .frame(minWidth: workspace == nil ? 24 : 30, maxWidth: 34, minHeight: 28)
+            .foregroundStyle(isHovered || workspace != nil ? .primary : .secondary)
+            .background(RoundedRectangle(cornerRadius: 6).fill(Color.primary.opacity(isHovered ? 0.08 : 0)))
+            .contentShape(Rectangle())
         }
-        .frame(width: 36)
-    }
-
-    private func toolbarButtonFace(label: String? = nil, icon: String? = nil, isHovered: Bool) -> some View {
-        Group {
-            if let icon {
-                Image(systemName: icon)
-            } else if let label {
-                Text(label).fontWeight(.bold)
+        .buttonStyle(.plain)
+        .help(toolbarHelpText(title: title, shortcut: shortcut))
+        .accessibilityLabel(title)
+        .accessibilityHint(shortcut.map { "Shortcut \($0)" } ?? "")
+        .onHover { hovering in
+            if hovering {
+                hoveredToolbarButtonID = buttonID
+            } else if hoveredToolbarButtonID == buttonID {
+                hoveredToolbarButtonID = nil
             }
         }
-        .font(.system(size: 13, weight: .semibold))
-        .frame(width: 30, height: 30)
-        .contentShape(Rectangle())
-        .foregroundStyle(isHovered ? Color.accentColor : Color(nsColor: .labelColor).opacity(0.84))
-        .background(
-            RoundedRectangle(cornerRadius: 7, style: .continuous)
-                .fill(
-                    isHovered
-                    ? Color.accentColor.opacity(0.12)
-                    : Color(nsColor: .textBackgroundColor)
-                )
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 7, style: .continuous)
-                .stroke(
-                    isHovered
-                    ? Color.accentColor.opacity(0.35)
-                    : Color(nsColor: .separatorColor).opacity(0.28),
-                    lineWidth: 1
-                )
-        )
-        .shadow(color: Color.black.opacity(isHovered ? 0.08 : 0.03), radius: isHovered ? 6 : 2, y: 1)
-        .animation(.easeOut(duration: 0.12), value: isHovered)
     }
 
     private func toolbarHelpText(title: String, shortcut: String?) -> String {
@@ -409,24 +581,33 @@ struct MarkdownEditorView: View {
     private var editorView: some View {
         ZStack(alignment: .topLeading) {
             if editorText.isEmpty {
-                Text("Write notes. Checklists and bullets render as you type.")
+                Text("Write a note in Markdown…")
                     .font(.system(size: 14, weight: .regular, design: .rounded))
                     .foregroundStyle(.tertiary)
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 12)
+                    .padding(.horizontal, workspace == nil ? 14 : 1)
+                    .padding(.vertical, workspace == nil ? 12 : 2)
                     .allowsHitTesting(false)
             }
 
-            InlineMarkdownTextEditor(text: $editorText) { textView in
-                if cachedTextView !== textView {
-                    cachedTextView = textView
+            InlineMarkdownTextEditor(
+                text: $editorText,
+                expandsToContent: workspace != nil,
+                onTextViewReady: { textView in
+                    if cachedTextView !== textView {
+                        DispatchQueue.main.async { cachedTextView = textView }
+                    }
                 }
+            )
+            .onReceive(NotificationCenter.default.publisher(for: NSTextView.didChangeSelectionNotification)) { event in
+                guard workspace != nil, let view = event.object as? NSTextView, view === cachedTextView else { return }
+                let range = view.selectedRange()
+                guard range.location != NSNotFound, NSMaxRange(range) <= (view.string as NSString).length else { return }
+                selectedExcerpt = (view.string as NSString).substring(with: range)
             }
-            .frame(minHeight: 220, maxHeight: .infinity)
+            .frame(minHeight: workspace == nil ? 220 : 86, maxHeight: workspace == nil ? .infinity : nil)
             .background(KeyboardShortcutMonitor(handler: handleMarkdownShortcut))
         }
-        .frame(maxHeight: .infinity, alignment: .top)
-        .background(noteSurface)
+        .frame(maxHeight: workspace == nil ? .infinity : nil, alignment: .top)
     }
 
     private func autoContinueList(old: String, new: String) {
@@ -446,10 +627,20 @@ struct MarkdownEditorView: View {
     }
 
     private func handleMarkdownShortcut(_ event: NSEvent) -> Bool {
-        guard activeTextView != nil else { return false }
+        guard let editor = activeTextView,
+              editor.window === event.window,
+              editor.window?.firstResponder === editor else { return false }
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
         guard let characters = event.charactersIgnoringModifiers?.lowercased() else { return false }
 
+        if let workspace, flags == [.command, .shift], event.keyCode == 36, !selectedExcerpt.isEmpty {
+            createFollowUp(workspace)
+            return true
+        }
+        if flags.isEmpty, event.keyCode == 53, !editor.hasMarkedText() {
+            editor.window?.makeFirstResponder(nil)
+            return true
+        }
         switch (flags, characters) {
         case ([.command], "1"):
             insertPrefix("# ")
@@ -497,44 +688,30 @@ struct MarkdownEditorView: View {
     }
 
     private func saveNote() {
-        store.updateTaskNote(id: task.id, content: markdownText)
+        saveTask = nil
+        store.updateTaskNote(id: task.id, content: fullMarkdown)
     }
 
-    private func flushPendingSave(taskID: UUID? = nil) {
+    private func flushPendingSave() {
         MarkdownNoteDraftPersistence.flush(
             saveTask: &saveTask,
-            markdownText: markdownText,
-            taskID: taskID ?? task.id,
+            markdownText: fullMarkdown,
+            taskID: task.id,
             store: store
         )
     }
 
-    private var noteSurface: some View {
-        RoundedRectangle(cornerRadius: 16, style: .continuous)
-            .fill(
-                LinearGradient(
-                    colors: [
-                        Color(nsColor: .textBackgroundColor),
-                        Color(nsColor: .controlBackgroundColor).opacity(0.94)
-                    ],
-                    startPoint: .top,
-                    endPoint: .bottom
-                )
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 16, style: .continuous)
-                    .stroke(Color(nsColor: .separatorColor).opacity(0.22), lineWidth: 1)
-            )
-            .shadow(color: Color.black.opacity(0.05), radius: 18, y: 6)
-    }
-
     private func loadNoteContent(_ content: String) {
-        let displayText = MarkdownInlineDisplay.display(from: content)
+        let document = TaskDocument(markdown: content)
+        updates = workspace == nil ? [] : document.updates
+        let displayText = MarkdownInlineDisplay.display(from: workspace == nil ? content : document.body)
         let normalized = MarkdownInlineDisplay.normalizeEditorState(
             text: displayText,
             selection: NSRange(location: (displayText as NSString).length, length: 0)
         )
         markdownText = normalized.markdown
+        // An unchanged display string won't trigger onChange. Keep the next user edit.
+        suppressInlineNormalization = editorText != normalized.text
         editorText = normalized.text
     }
 

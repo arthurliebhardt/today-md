@@ -1,14 +1,9 @@
 import SwiftUI
 
 struct BoardView: View {
-    private static let minimumReadableLaneWidth: CGFloat = 260
-    private static let collapsedLaneWidth: CGFloat = 36
-    private static let laneSpacing: CGFloat = 12
-
     let tasks: (TimeBlock) -> [TaskItem]
     let doneSectionExpanded: (TimeBlock) -> Binding<Bool>
-    @Binding var selectedTaskID: UUID?
-    @Binding var selectedTaskIDs: Set<UUID>
+    let selectedTaskIDs: Set<UUID>
     @Binding var focusedBlock: TimeBlock?
     let onSelect: (TaskItem, Bool) -> Void
     let onAdd: (String, TimeBlock) -> Void
@@ -17,587 +12,220 @@ struct BoardView: View {
     let onReorderInBlock: (UUID, TimeBlock, UUID?) -> Void
     let onDelete: (TaskItem) -> Void
     let onToggle: (TaskItem) -> Void
-    var allowsAdding: Bool = true
-    var showsListBadge: Bool = false
+    let showsListBadge: Bool
+    @Binding var showsWeek: Bool
 
-    @State private var backlogCollapsed = false
-    @State private var thisWeekCollapsed = false
+    @State private var collapsed: Set<TimeBlock> = []
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var isFocusTodayActive: Bool {
-        backlogCollapsed && thisWeekCollapsed
+        collapsed.contains(.backlog) && collapsed.contains(.thisWeek)
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                Spacer()
+        VStack(spacing: 16) {
+            HStack(spacing: 12) {
+                TimelineView(.everyMinute) { context in
+                    Text(context.date, format: .dateTime.weekday(.wide).day().month(.wide))
+                        .font(.system(size: 23, weight: .bold))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.75)
+                }
+                Spacer(minLength: 4)
                 Button {
-                    withAnimation(.easeInOut(duration: 0.2)) {
-                        let shouldCollapse = !isFocusTodayActive
-                        backlogCollapsed = shouldCollapse
-                        thisWeekCollapsed = shouldCollapse
+                    if isFocusTodayActive {
+                        collapsed.removeAll()
+                    } else {
+                        focusedBlock = .today
+                        collapsed = [.thisWeek, .backlog]
                     }
                 } label: {
                     Label(
                         isFocusTodayActive ? "Show All Lanes" : "Focus Today",
-                        systemImage: isFocusTodayActive ? "rectangle.3.group" : "line.3.horizontal.decrease.circle"
+                        systemImage: isFocusTodayActive ? "rectangle.3.group" : "scope"
                     )
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(isFocusTodayActive ? .orange : .secondary)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 6)
-                    .background(Capsule().fill(Color.orange.opacity(isFocusTodayActive ? 0.16 : 0.08)))
                 }
-                .buttonStyle(.plain)
                 .help(isFocusTodayActive ? "Expand This Week and Backlog" : "Collapse This Week and Backlog")
+                WeekButton(showsWeek: $showsWeek)
             }
+            .buttonStyle(.bordered)
+            .controlSize(.large)
+            .padding(.horizontal, BoardLayout.inset)
 
             GeometryReader { proxy in
-                let collapsedLaneCount = [backlogCollapsed, thisWeekCollapsed].filter { $0 }.count
-                let expandedLaneCount = TimeBlock.allCases.count - collapsedLaneCount
-                let totalSpacing = Self.laneSpacing * CGFloat(TimeBlock.allCases.count - 1)
-                let collapsedWidth = Self.collapsedLaneWidth * CGFloat(collapsedLaneCount)
-                let availableExpandedWidth = proxy.size.width - totalSpacing - collapsedWidth
-                let expandedLaneWidth = max(
-                    Self.minimumReadableLaneWidth,
-                    availableExpandedWidth / CGFloat(max(expandedLaneCount, 1))
-                )
-
                 ScrollView(.horizontal) {
-                    HStack(alignment: .top, spacing: Self.laneSpacing) {
+                    HStack(alignment: .top, spacing: BoardLayout.laneSpacing) {
                         ForEach(TimeBlock.allCases) { block in
-                            if block == .backlog || block == .thisWeek {
-                                let isCollapsed = block == .backlog ? backlogCollapsed : thisWeekCollapsed
-                                if isCollapsed {
-                                    collapsedLane(block: block) {
-                                        if block == .backlog { backlogCollapsed = false }
-                                        else { thisWeekCollapsed = false }
-                                    }
-                                } else {
-                                    lane(block: block)
-                                        .frame(width: expandedLaneWidth)
-                                }
-                            } else {
-                                lane(block: block)
-                                    .frame(width: expandedLaneWidth)
-                            }
+                            lane(block)
                         }
                     }
-                    .frame(minWidth: proxy.size.width, maxHeight: .infinity, alignment: .topLeading)
+                    .frame(width: max(BoardLayout.minimumBoardWidth, proxy.size.width) - 2 * BoardLayout.inset,
+                           height: proxy.size.height)
+                    .padding(.horizontal, BoardLayout.inset)
+                    .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: collapsed)
                 }
-                .scrollIndicators(.automatic)
+                .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
             }
-            .frame(maxHeight: .infinity, alignment: .top)
         }
-        .padding()
-        .frame(maxHeight: .infinity, alignment: .top)
+        .padding(.vertical, BoardLayout.inset)
+        .background(Color(nsColor: .textBackgroundColor))
     }
 
-    private func lane(block: TimeBlock) -> some View {
-        LaneView(
+    private func lane(_ block: TimeBlock) -> some View {
+        let items = tasks(block)
+        let isCollapsed = collapsed.contains(block)
+        return LaneView(
             block: block,
-            tasks: tasks(block),
-            selectedTaskID: $selectedTaskID,
-            selectedTaskIDs: $selectedTaskIDs,
+            count: items.filter { !$0.isDone }.count,
             isFocused: focusedBlock == block,
-            onSelect: onSelect,
-            onAdd: { title in onAdd(title, block) },
-            onMove: onMove,
-            onMoveToDone: onMoveToDone,
-            onReorderActive: { draggedID, beforeID in
-                onReorderInBlock(draggedID, block, beforeID)
-            },
-            onDelete: onDelete,
-            onToggle: onToggle,
-            onFocus: { focusedBlock = block },
-            allowsAdding: allowsAdding,
-            doneSectionExpanded: doneSectionExpanded(block),
-            showsListBadge: showsListBadge,
-            onCollapse: block == .today ? nil : {
-                if block == .backlog { backlogCollapsed = true }
-                else { thisWeekCollapsed = true }
-            }
-        )
-    }
-
-    private func collapsedLane(block: TimeBlock, expand: @escaping () -> Void) -> some View {
-        let activeCount = tasks(block).filter { !$0.isDone }.count
-        let color: Color = block == .thisWeek ? .blue : .secondary
-        return VStack(spacing: 8) {
-            Button {
-                withAnimation(.easeInOut(duration: 0.2)) { expand() }
-            } label: {
-                VStack(spacing: 6) {
-                    Image(systemName: block.icon)
-                        .foregroundStyle(color)
-                    Text("\(activeCount)")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(Capsule().fill(Color(nsColor: .separatorColor).opacity(0.3)))
+            isCollapsed: isCollapsed,
+            toggleCollapse: {
+                if isCollapsed {
+                    collapsed.remove(block)
+                    focusedBlock = block
+                } else {
+                    collapsed.insert(block)
+                    if focusedBlock == block { focusedBlock = .today }
                 }
-                .padding(.vertical, 12)
-                .padding(.horizontal, 6)
-            }
-            .buttonStyle(.plain)
-            Spacer()
+            },
+            onFocus: { focusedBlock = block },
+            onMove: { onMove($0, block) }
+        ) {
+            TaskColumnView(
+                tasks: items,
+                context: .board(showsList: showsListBadge),
+                selectedTaskIDs: selectedTaskIDs,
+                doneSectionExpanded: doneSectionExpanded(block),
+                onSelect: onSelect,
+                onMove: onMove,
+                onMarkDone: { onMoveToDone($0, block) },
+                onDelete: onDelete,
+                onToggle: onToggle,
+                onReorderActive: { onReorderInBlock($0, block, $1) },
+                onAdd: { onAdd($0, block) }
+            )
         }
-        .frame(width: Self.collapsedLaneWidth)
-        .background(
-            RoundedRectangle(cornerRadius: 10)
-                .fill(Color(nsColor: .controlBackgroundColor))
-        )
-        .dropDestination(for: TaskItemTransfer.self) { items, _ in
-            for item in items { onMove(item.id, block) }
-            return !items.isEmpty
-        } isTargeted: { _ in }
     }
 }
 
-struct LaneView: View {
+private struct LaneView<Content: View>: View {
     let block: TimeBlock
-    let tasks: [TaskItem]
-    @Binding var selectedTaskID: UUID?
-    @Binding var selectedTaskIDs: Set<UUID>
+    let count: Int
     let isFocused: Bool
-    let onSelect: (TaskItem, Bool) -> Void
-    let onAdd: (String) -> Void
-    let onMove: (UUID, TimeBlock) -> Void
-    let onMoveToDone: (UUID, TimeBlock) -> Void
-    let onReorderActive: (UUID, UUID?) -> Void
-    let onDelete: (TaskItem) -> Void
-    let onToggle: (TaskItem) -> Void
+    let isCollapsed: Bool
+    let toggleCollapse: () -> Void
     let onFocus: () -> Void
-    let allowsAdding: Bool
-    @Binding var doneSectionExpanded: Bool
-    let showsListBadge: Bool
-    var onCollapse: (() -> Void)? = nil
+    let onMove: (UUID) -> Void
+    @ViewBuilder let content: () -> Content
 
-    @State private var isTargeted = false
-    @State private var isAdding = false
-    @State private var newTitle = ""
-    @State private var currentDropTarget: ReorderTarget?
-    @State private var isDoneSectionTargeted = false
-    @FocusState private var isNewTaskFieldFocused: Bool
-
-    private var activeTasks: [TaskItem] { tasks.filter { !$0.isDone } }
-    private var doneTasks: [TaskItem] { tasks.filter { $0.isDone } }
-
-    private enum ReorderTarget: Hashable {
-        case before(UUID)
-        case after(UUID)
-        case end
-    }
-
-    private var isTodayLane: Bool {
-        block == .today
-    }
-
-    private var accentColor: Color {
-        switch block {
-        case .today:
-            return .orange
-        case .thisWeek:
-            return .blue
-        case .backlog:
-            return .secondary
-        }
-    }
-
-    private var laneBackgroundColor: Color {
-        if isTargeted {
-            return accentColor.opacity(isTodayLane ? 0.14 : 0.08)
-        }
-
-        if isTodayLane {
-            return accentColor.opacity(0.06)
-        }
-
-        return Color(nsColor: .controlBackgroundColor)
-    }
-
-    private var laneBorderColor: Color {
-        if isFocused {
-            return accentColor.opacity(isTodayLane ? 0.7 : 0.45)
-        }
-
-        if isTodayLane {
-            return accentColor.opacity(0.35)
-        }
-
-        return Color(nsColor: .separatorColor).opacity(0.18)
-    }
+    @State private var targeted = false
+    @Environment(\.colorSchemeContrast) private var contrast
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            header
-            VStack(alignment: .leading, spacing: 8) {
-                ScrollView {
-                    LazyVStack(spacing: 5) {
-                        ForEach(activeTasks) { task in
-                            TaskCardView(
-                                task: task,
-                                isSelected: selectedTaskIDs.contains(task.id),
-                                showsListBadge: showsListBadge,
-                                onToggle: { onToggle(task) },
-                                onMove: { targetBlock in onMove(task.id, targetBlock) },
-                                onDelete: { onDelete(task) }
-                            )
-                            .gesture(taskTapGesture(for: task))
-                            .draggable(TaskItemTransfer(id: task.id))
-                            .overlay {
-                                if currentDropTarget == .before(task.id) || currentDropTarget == .after(task.id) {
-                                    Rectangle()
-                                        .strokeBorder(Color.accentColor.opacity(0.8), lineWidth: 2)
-                                }
-                            }
-                            .contentShape(Rectangle())
-                            .dropDestination(for: TaskItemTransfer.self) { items, location in
-                                let target: ReorderTarget = location.y > 40 ? .after(task.id) : .before(task.id)
-                                return handleReorderDrop(items, target: target)
-                            } isTargeted: { targeted in
-                                updateDropTarget(targeted: targeted, target: .before(task.id))
-                            }
-                        }
-                        reorderDropZone(target: .end, height: 48)
-                        if allowsAdding {
-                            addCard
-                        }
+        let shape = RoundedRectangle(cornerRadius: 14, style: .continuous)
+        Group {
+            if isCollapsed {
+                Button(action: toggleCollapse) {
+                    VStack(spacing: 12) {
+                        icon
+                        countLabel
+                        Spacer()
+                        Image(systemName: "chevron.left").foregroundStyle(.secondary)
                     }
-                    .padding(.horizontal, 8)
-                    .padding(.top, 8)
-                    .padding(.bottom, doneSectionExpanded ? 8 : 0)
+                    .padding(.vertical, 16)
+                    .frame(width: 46)
                     .contentShape(Rectangle())
-                    .onTapGesture {
-                        onFocus()
-                        dismissEmptyDraftIfNeeded()
-                    }
                 }
-                .frame(maxHeight: .infinity, alignment: .top)
-
-                if !doneSectionExpanded {
-                    Spacer(minLength: 0)
+                .buttonStyle(.plain)
+                .accessibilityLabel("Expand \(block.label), \(count) open tasks")
+                .help("Expand \(block.label)")
+            } else {
+                VStack(spacing: 0) {
+                    header
+                    content()
                 }
-
-                doneSection
-                    .padding(.horizontal, 8)
-                    .padding(.bottom, 8)
-            }
-            .contentShape(Rectangle())
-            .onTapGesture {
-                onFocus()
-                dismissEmptyDraftIfNeeded()
+                .frame(maxWidth: .infinity)
+                .contentShape(Rectangle())
+                .onTapGesture(perform: onFocus)
             }
         }
-        .frame(minWidth: 150, maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-        .background(
-            RoundedRectangle(cornerRadius: 10)
-                .fill(laneBackgroundColor)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 10)
-                .strokeBorder(laneBorderColor, lineWidth: isFocused ? 2 : (isTodayLane ? 1.5 : 1))
-        )
+        .background {
+            shape.fill(Color.primary.opacity(0.045))
+            if isFocused { shape.fill(block.tint.opacity(0.045)) }
+            if targeted { shape.fill(block.tint.opacity(0.12)) }
+        }
+        .overlay {
+            shape.strokeBorder(
+                borderColor,
+                lineWidth: targeted ? 2 : 1
+            )
+            .allowsHitTesting(false)
+        }
         .dropDestination(for: TaskItemTransfer.self) { items, _ in
-            for item in items { onMove(item.id, block) }
+            for item in items { onMove(item.id) }
             return !items.isEmpty
-        } isTargeted: { targeted in
-            guard isTargeted != targeted else { return }
-            isTargeted = targeted
-        }
+        } isTargeted: { targeted = $0 }
+    }
+
+    private var borderColor: Color {
+        if targeted { return block.tint }
+        if contrast == .increased { return .primary.opacity(0.45) }
+        return isFocused ? block.tint.opacity(0.25) : .primary.opacity(0.055)
     }
 
     private var header: some View {
-        HStack(spacing: 6) {
-            HStack(spacing: 6) {
-                Image(systemName: block.icon)
-                    .foregroundStyle(accentColor)
-                Text(block.label)
-                    .font(.headline.weight(isTodayLane ? .semibold : .regular))
-                    .lineLimit(1)
-                    .fixedSize()
-            }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 6)
-            .background(Capsule().fill(accentColor.opacity(isTodayLane ? 0.18 : block == .thisWeek ? 0.10 : 0.08)))
-            Spacer()
-            Text("\(activeTasks.count)")
-                .font(.caption)
-                .foregroundStyle(isTodayLane ? accentColor : .secondary)
-                .padding(.horizontal, 7)
-                .padding(.vertical, 2)
-                .background(
-                    Capsule()
-                        .fill(isTodayLane ? accentColor.opacity(0.14) : Color(nsColor: .separatorColor).opacity(0.3))
-                )
-            if let onCollapse {
-                Button {
-                    withAnimation(.easeInOut(duration: 0.2)) { onCollapse() }
-                } label: {
+        HStack(spacing: 8) {
+            icon
+            Text(block.label)
+                .font(.system(size: 15, weight: .semibold))
+                .lineLimit(1)
+            countLabel
+            Spacer(minLength: 0)
+            if block != .today {
+                Button(action: toggleCollapse) {
                     Image(systemName: "chevron.right.2")
-                        .font(.caption)
+                        .font(.system(size: 11, weight: .medium))
                         .foregroundStyle(.secondary)
-                }
-                .buttonStyle(.plain)
-            }
-        }
-        .padding(.horizontal, 12)
-        .padding(.top, 12)
-        .padding(.bottom, 8)
-        .contentShape(Rectangle())
-        .onTapGesture {
-            onFocus()
-            dismissEmptyDraftIfNeeded()
-        }
-        .background(alignment: .bottom) {
-            Capsule()
-                .fill(accentColor.opacity(isTodayLane ? 0.8 : block == .thisWeek ? 0.35 : 0.18))
-                .frame(height: isTodayLane ? 4 : 2)
-                .padding(.horizontal, 12)
-        }
-    }
-
-    private var addCard: some View {
-        Group {
-            if isAdding {
-                TextField("Task title…", text: $newTitle)
-                    .textFieldStyle(.plain)
-                    .font(.body)
-                    .focused($isNewTaskFieldFocused)
-                    .onSubmit { submitNew() }
-                    .onExitCommand { cancelAdd() }
-                    .onChange(of: isNewTaskFieldFocused) { _, isFocused in
-                        if !isFocused {
-                            handleBlur()
-                        }
-                    }
-                    .padding(12)
-                    .background {
-                        RoundedRectangle(cornerRadius: 8)
-                            .fill(Color(nsColor: .windowBackgroundColor))
-                    }
-            } else {
-                Button(action: startAdd) {
-                    RoundedRectangle(cornerRadius: 10)
-                        .strokeBorder(Color(nsColor: .separatorColor).opacity(0.4), style: StrokeStyle(lineWidth: 1, dash: [5, 4]))
-                        .frame(height: 48)
-                        .overlay {
-                            Image(systemName: "plus")
-                                .font(.body)
-                                .foregroundStyle(.tertiary)
-                        }
-                        .contentShape(RoundedRectangle(cornerRadius: 10))
-                }
-                .buttonStyle(.plain)
-            }
-        }
-    }
-
-    private var doneSection: some View {
-        Group {
-            if doneSectionExpanded {
-                VStack(alignment: .leading, spacing: 10) {
-                    Button(action: toggleDoneSection) {
-                        doneSectionHeader
-                    }
-                    .buttonStyle(.plain)
-
-                    if doneTasks.isEmpty {
-                        Text("Drop tasks here to mark them done.")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .frame(maxWidth: .infinity, minHeight: 52)
-                            .allowsHitTesting(false)
-                            .background(
-                                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                    .fill(Color(nsColor: .windowBackgroundColor).opacity(0.86))
-                            )
-                    } else {
-                        ForEach(doneTasks) { task in
-                            TaskCardView(
-                                task: task,
-                                isSelected: selectedTaskIDs.contains(task.id),
-                                showsListBadge: showsListBadge,
-                                onToggle: { onToggle(task) },
-                                onMove: { targetBlock in onMove(task.id, targetBlock) },
-                                onDelete: { onDelete(task) }
-                            )
-                            .gesture(taskTapGesture(for: task))
-                            .draggable(TaskItemTransfer(id: task.id))
-                        }
-                    }
-                }
-                .padding(12)
-                .background {
-                    Button(action: toggleDoneSection) {
-                        Color.clear
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                }
-            } else {
-                Button(action: toggleDoneSection) {
-                    doneSectionHeader
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(12)
+                        .frame(width: 24, height: 24)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .help("Collapse \(block.label)")
+                .accessibilityLabel("Collapse \(block.label)")
             }
         }
-        .background(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .fill(
-                    isDoneSectionTargeted
-                        ? Color.green.opacity(0.14)
-                        : Color.green.opacity(0.06)
-                )
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .stroke(
-                    isDoneSectionTargeted
-                        ? Color.green.opacity(0.45)
-                        : Color.green.opacity(0.18),
-                    style: StrokeStyle(lineWidth: 1, dash: [5, 4])
-                )
-        )
-        .dropDestination(for: TaskItemTransfer.self) { items, _ in
-            guard !items.isEmpty else { return false }
-            for item in items {
-                onMoveToDone(item.id, block)
-            }
-            return true
-        } isTargeted: { targeted in
-            isDoneSectionTargeted = targeted
+        .padding(.leading, 16)
+        .padding(.trailing, 10)
+        .frame(height: 48)
+    }
+
+    private var icon: some View {
+        Image(systemName: block.icon)
+            .font(.system(size: 16, weight: .semibold))
+            .foregroundStyle(block.tint)
+            .frame(width: 20)
+            .accessibilityHidden(true)
+    }
+
+    private var countLabel: some View {
+        Text(count, format: .number)
+            .font(.callout.weight(.medium).monospacedDigit())
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, 6)
+            .frame(minWidth: 21, minHeight: 20)
+            .background((isFocused ? block.tint : .primary).opacity(isFocused ? 0.18 : 0.055), in: Capsule())
+            .accessibilityLabel("\(count) open tasks")
+    }
+}
+
+struct WeekButton: View {
+    @Binding var showsWeek: Bool
+
+    var body: some View {
+        Toggle(isOn: $showsWeek) {
+            Label("Week", systemImage: "calendar")
         }
-    }
-
-    private var doneSectionHeader: some View {
-        HStack(spacing: 8) {
-            Image(systemName: "checkmark.circle.fill")
-                .foregroundStyle(.green)
-            Text("Done")
-                .font(.subheadline.weight(.semibold))
-            Spacer()
-            Text("\(doneTasks.count)")
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(.green)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 3)
-                .background(Capsule().fill(Color.green.opacity(0.14)))
-            Image(systemName: doneSectionExpanded ? "chevron.down" : "chevron.right")
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(.secondary)
-        }
-    }
-
-    private func toggleDoneSection() {
-        withAnimation(.easeInOut(duration: 0.2)) {
-            doneSectionExpanded.toggle()
-        }
-    }
-
-    private func handleReorderDrop(_ items: [TaskItemTransfer], target: ReorderTarget) -> Bool {
-        guard let draggedID = items.first?.id else { return false }
-        let beforeID: UUID? = {
-            switch target {
-            case .before(let id):
-                return id
-            case .after(let id):
-                return nextActiveTaskID(after: id)
-            case .end:
-                return nil
-            }
-        }()
-        onReorderActive(draggedID, beforeID)
-        currentDropTarget = nil
-        return true
-    }
-
-    private func updateDropTarget(targeted: Bool, target: ReorderTarget) {
-        if targeted {
-            guard currentDropTarget != target else { return }
-            currentDropTarget = target
-        } else if currentDropTarget == target {
-            currentDropTarget = nil
-        }
-    }
-
-    private func reorderDropZone(target: ReorderTarget, height: CGFloat) -> some View {
-        RoundedRectangle(cornerRadius: 4)
-            .strokeBorder(
-                currentDropTarget == target
-                    ? Color.accentColor.opacity(0.8)
-                    : Color(nsColor: .separatorColor).opacity(0.3),
-                style: StrokeStyle(lineWidth: 1, dash: [5, 4])
-            )
-            .background(
-                RoundedRectangle(cornerRadius: 4)
-                    .fill(currentDropTarget == target ? Color.accentColor.opacity(0.18) : Color.clear)
-            )
-            .frame(height: height)
-            .contentShape(Rectangle())
-            .dropDestination(for: TaskItemTransfer.self) { items, _ in
-                handleReorderDrop(items, target: target)
-            } isTargeted: { targeted in
-                updateDropTarget(targeted: targeted, target: target)
-            }
-    }
-
-    private func nextActiveTaskID(after id: UUID) -> UUID? {
-        guard let currentIndex = activeTasks.firstIndex(where: { $0.id == id }) else { return nil }
-        let nextIndex = activeTasks.index(after: currentIndex)
-        guard nextIndex < activeTasks.endIndex else { return nil }
-        return activeTasks[nextIndex].id
-    }
-
-    private func submitNew() {
-        let title = newTitle.trimmingCharacters(in: .whitespaces)
-        guard !title.isEmpty else { return }
-        onAdd(title)
-        newTitle = ""
-        isAdding = false
-        isNewTaskFieldFocused = false
-    }
-
-    private func cancelAdd() {
-        newTitle = ""
-        isAdding = false
-        isNewTaskFieldFocused = false
-    }
-
-    private func startAdd() {
-        isAdding = true
-        DispatchQueue.main.async {
-            isNewTaskFieldFocused = true
-        }
-    }
-
-    private func handleBlur() {
-        dismissEmptyDraftIfNeeded()
-    }
-
-    private func dismissEmptyDraftIfNeeded() {
-        guard newTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
-        cancelAdd()
-    }
-
-    private func taskTapGesture(for task: TaskItem) -> some Gesture {
-        TapGesture()
-            .modifiers(.shift)
-            .onEnded {
-                onFocus()
-                onSelect(task, true)
-                dismissEmptyDraftIfNeeded()
-            }
-            .exclusively(
-                before: TapGesture().onEnded {
-                    onFocus()
-                    onSelect(task, false)
-                    dismissEmptyDraftIfNeeded()
-                }
-            )
+        .toggleStyle(.button)
+        .help(showsWeek ? "Hide the week calendar" : "Show the week calendar")
     }
 }

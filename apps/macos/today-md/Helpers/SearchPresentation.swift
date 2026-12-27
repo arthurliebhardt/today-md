@@ -145,8 +145,10 @@ private extension TaskItem {
         candidates.append(contentsOf: checklistItems.map(\.title))
 
         if let note {
+            let document = TaskDocument(markdown: note.content)
+            candidates.append(contentsOf: document.updates.map(\.text))
             candidates.append(
-                contentsOf: note.content
+                contentsOf: document.body
                     .components(separatedBy: .newlines)
                     .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
                     .filter { !$0.isEmpty }

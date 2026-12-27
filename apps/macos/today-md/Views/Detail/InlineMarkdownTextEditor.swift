@@ -4,6 +4,7 @@ import SwiftUI
 @MainActor
 struct InlineMarkdownTextEditor: NSViewRepresentable {
     @Binding var text: String
+    var expandsToContent = false
     var onTextViewReady: (NSTextView) -> Void = { _ in }
 
     func makeCoordinator() -> Coordinator {
@@ -41,8 +42,9 @@ struct InlineMarkdownTextEditor: NSViewRepresentable {
         textView.isVerticallyResizable = true
         textView.autoresizingMask = NSView.AutoresizingMask.width
         textView.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
-        textView.minSize = NSSize(width: 0, height: 220)
-        textView.textContainerInset = NSSize(width: 14, height: 14)
+        textView.minSize = NSSize(width: 0, height: expandsToContent ? 86 : 220)
+        textView.textContainerInset = expandsToContent ? NSSize(width: 1, height: 2) : NSSize(width: 14, height: 14)
+        textView.setAccessibilityLabel("Task notes")
         textView.insertionPointColor = NSColor.controlAccentColor
         textView.smartInsertDeleteEnabled = false
         textView.isAutomaticQuoteSubstitutionEnabled = false
@@ -64,6 +66,16 @@ struct InlineMarkdownTextEditor: NSViewRepresentable {
         context.coordinator.attach(textView)
         context.coordinator.applyTextIfNeeded(text, force: true)
         return scrollView
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: NSScrollView, context: Context) -> CGSize? {
+        guard expandsToContent, let width = proposal.width, width.isFinite,
+              let editor = nsView.documentView as? NSTextView else { return nil }
+        let bounds = editor.attributedString().boundingRect(
+            with: NSSize(width: max(width - 2, 1), height: .greatestFiniteMagnitude),
+            options: [.usesLineFragmentOrigin, .usesFontLeading]
+        )
+        return CGSize(width: width, height: max(86, ceil(bounds.height) + 26))
     }
 
     func updateNSView(_ nsView: NSScrollView, context: Context) {
@@ -528,7 +540,7 @@ final class InlineMarkdownNSTextView: NSTextView {
     private func drawChecklistMarker(in rect: NSRect, checked: Bool) {
         let boxRect = rect.insetBy(dx: 2, dy: 2)
         let cornerRadius = boxRect.width * 0.28
-        let strokeColor = InlineMarkdownEditorStyle.accentColor()
+        let strokeColor = checked ? NSColor.systemOrange : NSColor.secondaryLabelColor
 
         let path = NSBezierPath(roundedRect: boxRect, xRadius: cornerRadius, yRadius: cornerRadius)
         path.lineWidth = 1.55
@@ -600,7 +612,7 @@ final class InlineMarkdownNSTextView: NSTextView {
             }
         }
 
-        return font ?? NSFont.systemFont(ofSize: 14, weight: .regular)
+        return font ?? NSFont.systemFont(ofSize: 16, weight: .regular)
     }
 }
 
@@ -647,6 +659,12 @@ private enum InlineMarkdownEditorStyle {
                 styleDividerLine(contentRange: contentRange, lineRange: lineRange, in: attributed)
                 location = NSMaxRange(lineRange)
                 continue
+            }
+
+            if line.isEmpty {
+                let spacer = NSMutableParagraphStyle()
+                spacer.maximumLineHeight = 10
+                attributed.addAttribute(.paragraphStyle, value: spacer, range: lineRange)
             }
 
             if let heading = headingInfo(for: line) {
@@ -975,7 +993,7 @@ private enum InlineMarkdownEditorStyle {
 
     private static func baseAttributes() -> [NSAttributedString.Key: Any] {
         [
-            .font: NSFont.systemFont(ofSize: 14, weight: .regular),
+            .font: NSFont.systemFont(ofSize: 16, weight: .regular),
             .foregroundColor: NSColor.labelColor,
             .paragraphStyle: baseParagraphStyle()
         ]
@@ -983,14 +1001,14 @@ private enum InlineMarkdownEditorStyle {
 
     private static func boldAttributes() -> [NSAttributedString.Key: Any] {
         [
-            .font: NSFont.systemFont(ofSize: 14, weight: .semibold),
+            .font: NSFont.systemFont(ofSize: 16, weight: .semibold),
             .foregroundColor: NSColor.labelColor
         ]
     }
 
     private static func italicAttributes() -> [NSAttributedString.Key: Any] {
         [
-            .font: NSFontManager.shared.convert(NSFont.systemFont(ofSize: 14, weight: .regular), toHaveTrait: .italicFontMask),
+            .font: NSFontManager.shared.convert(NSFont.systemFont(ofSize: 16, weight: .regular), toHaveTrait: .italicFontMask),
             .foregroundColor: NSColor.labelColor
         ]
     }
@@ -1022,11 +1040,11 @@ private enum InlineMarkdownEditorStyle {
 
         switch level {
         case 1:
-            font = NSFont.systemFont(ofSize: 22, weight: .bold)
+            font = NSFont.systemFont(ofSize: 25, weight: .bold)
         case 2:
-            font = NSFont.systemFont(ofSize: 18, weight: .bold)
+            font = NSFont.systemFont(ofSize: 21, weight: .bold)
         default:
-            font = NSFont.systemFont(ofSize: 15.5, weight: .semibold)
+            font = NSFont.systemFont(ofSize: 17, weight: .semibold)
         }
 
         return [
@@ -1108,7 +1126,7 @@ private enum InlineMarkdownEditorStyle {
 
     private static func baseParagraphStyle() -> NSParagraphStyle {
         let style = NSMutableParagraphStyle()
-        style.lineHeightMultiple = 1.02
+        style.lineHeightMultiple = 1.14
         style.paragraphSpacing = 6
         return style
     }
@@ -1116,7 +1134,7 @@ private enum InlineMarkdownEditorStyle {
     private static func headingParagraphStyle(level: Int) -> NSParagraphStyle {
         let style = NSMutableParagraphStyle()
         style.lineHeightMultiple = 0.96
-        style.paragraphSpacing = level == 1 ? 12 : 8
+        style.paragraphSpacing = level == 1 ? 9 : 4
         style.paragraphSpacingBefore = level == 1 ? 12 : 8
         return style
     }

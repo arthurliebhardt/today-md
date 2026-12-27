@@ -7,7 +7,7 @@ struct WeekCalendarCanvasView: NSViewRepresentable {
     let eventsByDay: [Date: [TodayMdCalendarEventSummary]]
     let timelineHeight: CGFloat
     let dayColumnWidth: CGFloat
-    let defaultDurationMinutes: Int
+    let durationForTask: (UUID) -> Int
     let isInteractionEnabled: Bool
     let selectedEventID: String?
     let pendingDeletionEventID: String?
@@ -26,7 +26,7 @@ struct WeekCalendarCanvasView: NSViewRepresentable {
             eventsByDay: eventsByDay,
             timelineHeight: timelineHeight,
             dayColumnWidth: dayColumnWidth,
-            defaultDurationMinutes: defaultDurationMinutes,
+            durationForTask: durationForTask,
             isInteractionEnabled: isInteractionEnabled,
             selectedEventID: selectedEventID,
             pendingDeletionEventID: pendingDeletionEventID,
@@ -76,7 +76,7 @@ final class WeekCalendarCanvasNSView: NSView {
     private var eventsByDay: [Date: [TodayMdCalendarEventSummary]] = [:]
     private var timelineHeight: CGFloat = 0
     private var dayColumnWidth: CGFloat = WeekCalendarPanelStyle.minimumDayColumnWidth
-    private var defaultDurationMinutes = 60
+    private var durationForTask: (UUID) -> Int = { _ in 60 }
     private var isInteractionEnabled = true
     private var selectedEventID: String?
     private var pendingDeletionEventID: String?
@@ -112,7 +112,7 @@ final class WeekCalendarCanvasNSView: NSView {
         eventsByDay: [Date: [TodayMdCalendarEventSummary]],
         timelineHeight: CGFloat,
         dayColumnWidth: CGFloat,
-        defaultDurationMinutes: Int,
+        durationForTask: @escaping (UUID) -> Int,
         isInteractionEnabled: Bool,
         selectedEventID: String?,
         pendingDeletionEventID: String?,
@@ -125,7 +125,7 @@ final class WeekCalendarCanvasNSView: NSView {
         self.eventsByDay = eventsByDay
         self.timelineHeight = timelineHeight
         self.dayColumnWidth = dayColumnWidth
-        self.defaultDurationMinutes = defaultDurationMinutes
+        self.durationForTask = durationForTask
         self.isInteractionEnabled = isInteractionEnabled
         self.selectedEventID = selectedEventID
         self.pendingDeletionEventID = pendingDeletionEventID
@@ -269,22 +269,22 @@ final class WeekCalendarCanvasNSView: NSView {
     }
 
     override func draggingEntered(_ sender: any NSDraggingInfo) -> NSDragOperation {
-        guard isInteractionEnabled, decodeTaskTransfer(from: sender.draggingPasteboard) != nil else {
+        guard isInteractionEnabled, let transfer = decodeTaskTransfer(from: sender.draggingPasteboard) else {
             clearTaskDropPreview()
             return []
         }
 
-        updateTaskDropPreview(with: sender)
+        updateTaskDropPreview(with: sender, taskID: transfer.id)
         return .copy
     }
 
     override func draggingUpdated(_ sender: any NSDraggingInfo) -> NSDragOperation {
-        guard isInteractionEnabled, decodeTaskTransfer(from: sender.draggingPasteboard) != nil else {
+        guard isInteractionEnabled, let transfer = decodeTaskTransfer(from: sender.draggingPasteboard) else {
             clearTaskDropPreview()
             return []
         }
 
-        updateTaskDropPreview(with: sender)
+        updateTaskDropPreview(with: sender, taskID: transfer.id)
         return .copy
     }
 
@@ -301,7 +301,7 @@ final class WeekCalendarCanvasNSView: NSView {
 
         guard isInteractionEnabled,
               let transfer = decodeTaskTransfer(from: sender.draggingPasteboard),
-              let preview = previewForDroppedTask(at: convert(sender.draggingLocation, from: nil)) else {
+              let preview = previewForDroppedTask(transfer.id, at: convert(sender.draggingLocation, from: nil)) else {
             return false
         }
 
@@ -461,7 +461,8 @@ final class WeekCalendarCanvasNSView: NSView {
         cardPath.lineWidth = strokeWidth
         cardPath.stroke()
 
-        let contentInset: CGFloat = 8
+        let compact = frame.width < 116
+        let contentInset: CGFloat = compact ? 5 : 8
         let trailingInset = deleteFrame == nil ? contentInset : deleteFrame!.width + WeekCalendarPanelStyle.deleteBadgeInset * 1.75
         let contentRect = CGRect(
             x: frame.minX + contentInset,
@@ -471,14 +472,14 @@ final class WeekCalendarCanvasNSView: NSView {
         )
 
         let showSubtitle = frame.height >= 44 && frame.width >= 78
-        let titleHeight = showSubtitle ? min(contentRect.height - 18, 30) : contentRect.height
+        let titleHeight = showSubtitle ? min(contentRect.height - 17, 33) : contentRect.height
         let titleRect = CGRect(x: contentRect.minX, y: contentRect.minY, width: contentRect.width, height: max(titleHeight, 16))
 
         let titleParagraph = NSMutableParagraphStyle()
-        titleParagraph.lineBreakMode = .byTruncatingTail
+        titleParagraph.lineBreakMode = frame.width < 78 ? .byTruncatingTail : .byWordWrapping
 
         let titleAttributes: [NSAttributedString.Key: Any] = [
-            .font: NSFont.systemFont(ofSize: 13, weight: .semibold),
+            .font: NSFont.systemFont(ofSize: compact ? 12 : 13, weight: .semibold),
             .foregroundColor: NSColor.labelColor,
             .paragraphStyle: titleParagraph
         ]
@@ -491,14 +492,14 @@ final class WeekCalendarCanvasNSView: NSView {
 
         if showSubtitle {
             let subtitleAttributes: [NSAttributedString.Key: Any] = [
-                .font: NSFont.systemFont(ofSize: 12, weight: .regular),
+                .font: NSFont.systemFont(ofSize: compact ? 11 : 12, weight: .regular),
                 .foregroundColor: NSColor.secondaryLabelColor,
                 .paragraphStyle: titleParagraph
             ]
             let subtitleRect = CGRect(
                 x: contentRect.minX,
                 y: min(contentRect.maxY - 14, titleRect.maxY + 2),
-                width: contentRect.width,
+                width: frame.width - 2 * contentInset,
                 height: 14
             )
             (subtitle as NSString).draw(in: subtitleRect, withAttributes: subtitleAttributes)
@@ -653,7 +654,7 @@ final class WeekCalendarCanvasNSView: NSView {
         return WeekCalendarCanvasPreview(title: event.title, interval: interval, columnIndex: dayIndex)
     }
 
-    private func previewForDroppedTask(at point: CGPoint) -> WeekCalendarCanvasPreview? {
+    private func previewForDroppedTask(_ taskID: UUID, at point: CGPoint) -> WeekCalendarCanvasPreview? {
         guard !days.isEmpty else { return nil }
 
         let dayIndex = clampedColumnIndex(for: point.x)
@@ -661,7 +662,7 @@ final class WeekCalendarCanvasNSView: NSView {
         let start = snappedDate(forTopY: point.y, on: day)
         let interval = clampedInterval(
             startingAt: start,
-            durationMinutes: defaultDurationMinutes,
+            durationMinutes: durationForTask(taskID),
             on: day
         )
         return WeekCalendarCanvasPreview(title: "New Blocker", interval: interval, columnIndex: dayIndex)
@@ -684,8 +685,8 @@ final class WeekCalendarCanvasNSView: NSView {
         )
     }
 
-    private func updateTaskDropPreview(with sender: any NSDraggingInfo) {
-        taskDropPreview = previewForDroppedTask(at: convert(sender.draggingLocation, from: nil))
+    private func updateTaskDropPreview(with sender: any NSDraggingInfo, taskID: UUID) {
+        taskDropPreview = previewForDroppedTask(taskID, at: convert(sender.draggingLocation, from: nil))
         needsDisplay = true
     }
 

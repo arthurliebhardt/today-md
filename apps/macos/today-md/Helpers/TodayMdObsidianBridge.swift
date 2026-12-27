@@ -53,22 +53,35 @@ enum TodayMdObsidianBridge {
             let targetListID = targetList?.id
             let targetBlock = document.block ?? task.block
 
-            if existingTask == nil {
-                attach(task: task, to: targetList, lists: &lists, unassignedTasks: &unassignedTasks)
-                task.sortOrder = nextSortOrder(for: targetList, block: targetBlock, lists: lists, unassignedTasks: unassignedTasks)
-            }
-
-            if existingTask != nil, sourceListID != targetListID {
-                detach(task: task, from: &lists, unassignedTasks: &unassignedTasks)
-                attach(task: task, to: targetList, lists: &lists, unassignedTasks: &unassignedTasks)
-                task.sortOrder = nextSortOrder(for: targetList, block: targetBlock, lists: lists, unassignedTasks: unassignedTasks)
-            } else if existingTask != nil, task.block != targetBlock {
-                task.sortOrder = nextSortOrder(for: targetList, block: targetBlock, lists: lists, unassignedTasks: unassignedTasks)
+            if existingTask == nil || sourceListID != targetListID || task.block != targetBlock {
+                // Markdown has no explicit order. Append incoming tasks after the whole lane
+                // without renumbering unchanged tasks across projects.
+                let current = lists.flatMap(\.items) + unassignedTasks
+                task.sortOrder = (current.filter { $0.block == targetBlock }.map(\.sortOrder).max() ?? -1) + 1
+                if existingTask == nil || sourceListID != targetListID {
+                    if existingTask != nil {
+                        detach(task: task, from: &lists, unassignedTasks: &unassignedTasks)
+                    }
+                    attach(task: task, to: targetList, lists: &lists, unassignedTasks: &unassignedTasks)
+                }
             }
 
             task.title = document.resolvedTitle(for: task.title)
             task.block = targetBlock
-            task.isDone = document.isDone ?? task.isDone
+            if let done = document.isDone, done != task.isDone {
+                task.isDone = done
+                // A legacy external completion has no timestamp. Do not invent a different one on each Mac.
+                task.plan.completedAt = done ? document.plan?.completedAt : nil
+            }
+            if let plan = document.plan {
+                task.plan.estimateMinutes = plan.estimateMinutes
+                task.plan.sourceTaskID = plan.sourceTaskID
+                if task.isDone, let completedAt = plan.completedAt { task.plan.completedAt = completedAt }
+                switch (targetBlock, plan.placement) {
+                case (.today, .later), (.backlog, .inbox): task.plan.placement = plan.placement
+                default: task.plan.placement = nil
+                }
+            }
             task.schedulingState = document.schedulingState ?? task.schedulingState
             task.creationDate = document.createdAt ?? task.creationDate
             task.list = targetList
@@ -77,7 +90,6 @@ enum TodayMdObsidianBridge {
         }
 
         normalizeListSortOrder(&lists)
-        normalizeTaskSortOrder(in: &lists, unassignedTasks: &unassignedTasks)
 
         return TodayMdArchive(
             lists: lists,
@@ -232,50 +244,12 @@ enum TodayMdObsidianBridge {
         }
     }
 
-    private static func nextSortOrder(
-        for list: TaskList?,
-        block: TimeBlock,
-        lists: [TaskList],
-        unassignedTasks: [TaskItem]
-    ) -> Int {
-        let tasks: [TaskItem]
-        if let list {
-            tasks = lists.first(where: { $0.id == list.id })?.items ?? []
-        } else {
-            tasks = unassignedTasks
-        }
-
-        return (tasks.filter { $0.block == block }.map(\.sortOrder).max() ?? -1) + 1
-    }
-
     private static func normalizeListSortOrder(_ lists: inout [TaskList]) {
         let ordered = lists.sorted { $0.sortOrder < $1.sortOrder }
         for (index, list) in ordered.enumerated() {
             list.sortOrder = index
         }
         lists = ordered
-    }
-
-    private static func normalizeTaskSortOrder(
-        in lists: inout [TaskList],
-        unassignedTasks: inout [TaskItem]
-    ) {
-        for list in lists {
-            normalizeTaskSortOrder(in: list.items)
-        }
-        normalizeTaskSortOrder(in: unassignedTasks)
-    }
-
-    private static func normalizeTaskSortOrder(in tasks: [TaskItem]) {
-        for block in TimeBlock.allCases {
-            let ordered = tasks
-                .filter { $0.block == block }
-                .sorted(by: taskSort)
-
-            for (index, task) in ordered.enumerated() {
-                task.sortOrder = index
-            }
-        }
     }
 }
 
@@ -299,6 +273,7 @@ private struct MarkdownTaskDocument {
     let block: TimeBlock?
     let isDone: Bool?
     let schedulingState: TaskSchedulingState?
+    let plan: TaskPlan?
     let createdAt: Date?
     let updatedAt: Date?
     let body: String
@@ -317,6 +292,13 @@ private struct MarkdownTaskDocument {
         self.block = Self.blockValue(raw: frontmatter["lane_raw"] ?? frontmatter["lane"] ?? frontmatter["block"])
         self.isDone = Self.boolValue(frontmatter["done"])
         self.schedulingState = Self.schedulingStateValue(frontmatter["scheduling_state"] ?? frontmatter["scheduled"])
+        self.plan = TaskPlan(
+            placement: Self.stringValue(frontmatter["workspace_group"]).flatMap(TaskPlan.Placement.init(rawValue:)),
+            estimateMinutes: Self.stringValue(frontmatter["estimate_minutes"]).flatMap(Int.init)
+                .flatMap { (1...1440).contains($0) ? $0 : nil },
+            completedAt: Self.dateValue(frontmatter["completed_at"]),
+            sourceTaskID: Self.uuidValue(frontmatter["source_task_id"])
+        ).nonEmpty
         self.createdAt = Self.dateValue(frontmatter["created_at"])
         let frontmatterUpdatedAt = Self.dateValue(frontmatter["updated_at"])
         if let frontmatterUpdatedAt, let fileModifiedAt {
@@ -522,6 +504,7 @@ private struct ContentSnapshot: Codable {
         let isDone: Bool
         let blockRaw: String
         let schedulingStateRaw: String
+        let plan: TaskPlan?
         let sortOrder: Int
         let creationDate: Date
         let noteContent: String?
@@ -532,6 +515,7 @@ private struct ContentSnapshot: Codable {
             self.isDone = archive.isDone
             self.blockRaw = archive.blockRaw
             self.schedulingStateRaw = archive.schedulingStateRaw
+            self.plan = archive.plan
             self.sortOrder = archive.sortOrder
             self.creationDate = archive.creationDate
             self.noteContent = archive.note?.content

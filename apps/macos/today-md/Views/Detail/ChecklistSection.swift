@@ -37,15 +37,20 @@ struct ChecklistSection: View {
                             .font(.caption)
                             .foregroundStyle(.secondary)
                             .frame(width: 10)
-                        Text("Tasks")
-                            .font(.subheadline.bold())
+                        Text("Checklist")
+                            .font(.headline)
                     }
                 }
                 .buttonStyle(.plain)
                 Spacer()
                 if !items.isEmpty {
+                    ProgressView(value: Double(doneCount), total: Double(items.count))
+                        .progressViewStyle(.linear)
+                        .tint(.green)
+                        .frame(width: 68)
+                        .accessibilityLabel("Checklist progress")
                     Text("\(doneCount)/\(items.count)")
-                        .font(.caption)
+                        .font(.callout.monospacedDigit())
                         .foregroundStyle(.secondary)
                 }
             }
@@ -55,17 +60,15 @@ struct ChecklistSection: View {
                     checkRow(item)
                 }
 
-                if !doneItems.isEmpty {
-                    ForEach(doneItems) { item in
-                        checkRow(item)
-                    }
+                ForEach(doneItems) { item in
+                    checkRow(item)
                 }
 
                 HStack(spacing: 8) {
-                    Image(systemName: "plus.circle")
-                        .font(.system(size: 18))
+                    Image(systemName: "plus")
+                        .frame(width: 18)
                         .foregroundStyle(.secondary)
-                    TextField("Add task…", text: $newItemTitle)
+                    TextField("Add checklist item", text: $newItemTitle)
                         .textFieldStyle(.plain)
                         .onSubmit { commitDraftItem() }
                 }
@@ -83,7 +86,6 @@ struct ChecklistSection: View {
             }
         }
         .onDisappear {
-            guard scenePhase != .active else { return }
             commitDraftItem()
         }
     }
@@ -94,11 +96,12 @@ struct ChecklistSection: View {
                 store.toggleChecklistItem(taskID: task.id, lineIndex: item.lineIndex)
             } label: {
                 Image(systemName: item.isChecked ? "checkmark.circle.fill" : "circle")
-                    .font(.system(size: 18))
+                    .font(.system(size: 16))
+                    .frame(width: 18)
                     .foregroundStyle(item.isChecked ? .green : .secondary)
             }
             .buttonStyle(.borderless)
-            .focusEffectDisabled()
+            .accessibilityLabel(item.isChecked ? "Uncheck \(item.title)" : "Check \(item.title)")
 
             Text(searchQuery.highlightedText(for: item.title))
                 .strikethrough(item.isChecked)
@@ -111,10 +114,13 @@ struct ChecklistSection: View {
             } label: {
                 Image(systemName: "xmark")
                     .font(.caption)
+                    .frame(width: 20, height: 20)
+                    .contentShape(Rectangle())
                     .foregroundStyle(.secondary)
             }
             .buttonStyle(.plain)
-            .opacity(0.5)
+            .accessibilityLabel("Remove \(item.title)")
+            .help("Remove checklist item")
         }
         .padding(.vertical, 2)
     }

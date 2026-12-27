@@ -200,6 +200,61 @@ final class TodayMdStore {
         return addUnassignedTask(title: normalizedTitle, block: block)
     }
 
+    /// Capture a paste as one edit. Validate every destination before changing any list.
+    func capture(_ drafts: [WorkspaceCapture]) -> [TaskItem] {
+        guard !drafts.isEmpty, drafts.allSatisfy({ draft in
+            !draft.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                && (draft.listID == nil || draft.listID.flatMap(list(id:)) != nil)
+        }) else { return [] }
+        var added: [TaskItem] = []
+        performMutation(actionName: drafts.count == 1 ? "Add Task" : "Add Tasks") {
+            var order = (allTasks.map(\.sortOrder).max() ?? -1) + 1
+            for draft in drafts {
+                let task = TaskItem(
+                    title: draft.title,
+                    block: draft.group.block,
+                    sortOrder: order,
+                    plan: TaskPlan(placement: draft.group.placement, estimateMinutes: draft.minutes,
+                                   sourceTaskID: draft.sourceTaskID)
+                )
+                if let list = draft.listID.flatMap(list(id:)) {
+                    task.list = list
+                    list.items.append(task)
+                } else {
+                    unassignedTasks.append(task)
+                }
+                added.append(task)
+                order += 1
+            }
+        }
+        return added
+    }
+
+    func setEstimate(id: UUID, minutes: Int?) {
+        guard let task = task(id: id), task.plan.estimateMinutes != minutes else { return }
+        if let minutes, !(1...1440).contains(minutes) { return }
+        performMutation(actionName: "Set Estimate") { task.plan.estimateMinutes = minutes }
+    }
+
+    func planTasks(_ ids: Set<UUID>, in group: WorkspaceGroup, before target: UUID? = nil) {
+        let ordered = allTasks
+        let moving = ordered.filter { ids.contains($0.id) }
+        guard !moving.isEmpty, !moving.contains(where: { $0.id == target }) else { return }
+        var remaining = ordered.filter { !ids.contains($0.id) }
+        let index = remaining.firstIndex { $0.id == target } ?? remaining.endIndex
+        remaining.insert(contentsOf: moving, at: index)
+        performMutation(actionName: "Plan Tasks", persistenceMode: .deferred) {
+            for task in moving {
+                if task.block != group.block {
+                    task.block = group.block
+                    task.schedulingState = .unscheduled
+                }
+                task.plan.placement = group.placement
+            }
+            applyGlobalSortOrder(remaining)
+        }
+    }
+
     func assignTask(id: UUID, toListID listID: UUID?) {
         guard let task = task(id: id) else { return }
 
@@ -377,92 +432,36 @@ final class TodayMdStore {
     }
 
     func deleteTask(id: UUID) {
-        guard let task = task(id: id) else { return }
-
-        performMutation(actionName: "Delete Task") {
-            if let list = task.list {
-                list.items.removeAll { $0.id == id }
-                normalizeSortOrder(for: list, in: task.block)
-            } else {
-                unassignedTasks.removeAll { $0.id == id }
-                normalizeSortOrder(for: nil, in: task.block)
-            }
-        }
+        deleteTasks(ids: [id])
     }
 
     func deleteTasks(ids: [UUID]) {
         let uniqueIDs = Set(ids)
         guard !uniqueIDs.isEmpty else { return }
+        let affected = allTasks.filter { uniqueIDs.contains($0.id) }
+        guard !affected.isEmpty else { return }
 
-        let tasksToDelete = allTasks.filter { uniqueIDs.contains($0.id) }
-        guard !tasksToDelete.isEmpty else { return }
-
-        struct SortScope: Hashable {
-            let listID: UUID?
-            let block: TimeBlock
-        }
-
-        let affectedScopes = Set(
-            tasksToDelete.map { task in
-                SortScope(listID: task.list?.id, block: task.block)
-            }
-        )
-
-        performMutation(actionName: tasksToDelete.count == 1 ? "Delete Task" : "Delete Tasks") {
+        performMutation(actionName: affected.count == 1 ? "Delete Task" : "Delete Tasks") {
             for list in lists {
                 list.items.removeAll { uniqueIDs.contains($0.id) }
             }
-
             unassignedTasks.removeAll { uniqueIDs.contains($0.id) }
-
-            for scope in affectedScopes {
-                normalizeSortOrder(for: scope.listID.flatMap(list(id:)), in: scope.block)
-            }
         }
     }
 
     func setTaskCompletion(id: UUID, isDone: Bool) {
-        guard let task = task(id: id) else { return }
-        guard task.isDone != isDone else { return }
-
-        performMutation(actionName: isDone ? "Complete Task" : "Mark Task Incomplete") {
-            task.isDone = isDone
-            task.sortOrder = nextSortOrder(for: task.list, in: task.block)
-            normalizeSortOrder(for: task.list, in: task.block)
-        }
+        setTasksCompletion(ids: [id], isDone: isDone)
     }
 
     func setTasksCompletion(ids: [UUID], isDone: Bool) {
         let uniqueIDs = Set(ids)
         guard !uniqueIDs.isEmpty else { return }
-
         let tasksToUpdate = allTasks.filter { uniqueIDs.contains($0.id) && $0.isDone != isDone }
         guard !tasksToUpdate.isEmpty else { return }
-
-        struct SortScope: Hashable {
-            let listID: UUID?
-            let block: TimeBlock
-        }
-
-        let affectedScopes = Set(
-            tasksToUpdate.map { task in
-                SortScope(listID: task.list?.id, block: task.block)
-            }
-        )
-
-        performMutation(
-            actionName: isDone
-                ? (tasksToUpdate.count == 1 ? "Complete Task" : "Complete Tasks")
-                : (tasksToUpdate.count == 1 ? "Mark Task Incomplete" : "Mark Tasks Incomplete")
-        ) {
-            for task in tasksToUpdate {
-                task.isDone = isDone
-                task.sortOrder = nextSortOrder(for: task.list, in: task.block)
-            }
-
-            for scope in affectedScopes {
-                normalizeSortOrder(for: scope.listID.flatMap(list(id:)), in: scope.block)
-            }
+        let name = tasksToUpdate.count == 1 ? "Task" : "Tasks"
+        // Completion changes the displayed section. Keep the order for reopening.
+        performMutation(actionName: isDone ? "Complete \(name)" : "Mark \(name) Incomplete") {
+            for task in tasksToUpdate { task.isDone = isDone }
         }
     }
 
@@ -816,6 +815,7 @@ final class TodayMdStore {
             title: "Book dentist appointment",
             block: .today,
             sortOrder: 0,
+            minutes: 15,
             note: """
             Call the clinic and lock in a morning slot.
 
@@ -829,7 +829,8 @@ final class TodayMdStore {
             list: list,
             title: "Buy groceries for dinner party",
             block: .today,
-            sortOrder: 1
+            sortOrder: 1,
+            later: true
         )
 
         makeTask(
@@ -860,12 +861,19 @@ final class TodayMdStore {
             title: "Review onboarding polish PR",
             block: .today,
             sortOrder: 0,
+            minutes: 45,
             note: """
             Focus on final UX details before merge.
+
+            ## Checklist
 
             - [x] Verify empty states
             - [ ] Check keyboard shortcuts
             - [ ] Confirm analytics events
+
+            ## Notes
+
+            New users should be able to skip the workspace name and change it later. Check that the first project opens with the cursor in the title field.
             """
         )
 
@@ -873,7 +881,8 @@ final class TodayMdStore {
             list: list,
             title: "Draft release notes for v1.2",
             block: .today,
-            sortOrder: 1
+            sortOrder: 1,
+            minutes: 30
         )
 
         makeTask(
@@ -903,13 +912,16 @@ final class TodayMdStore {
         title: String,
         block: TimeBlock,
         sortOrder: Int,
+        minutes: Int? = nil,
+        later: Bool = false,
         note: String? = nil
     ) {
         let task = TaskItem(
             title: title,
             block: block,
             sortOrder: sortOrder,
-            note: note.map { TaskNote(content: $0) }
+            note: note.map { TaskNote(content: $0) },
+            plan: TaskPlan(placement: later ? .later : nil, estimateMinutes: minutes)
         )
         task.list = list
         list.items.append(task)
@@ -1139,7 +1151,9 @@ final class TodayMdStore {
         let entry = "- [ ] \(title)"
 
         if let note = task.note {
-            note.content = note.content.isEmpty ? entry : "\(note.content)\n\(entry)"
+            var document = TaskDocument(markdown: note.content)
+            document.body = document.body.isEmpty ? entry : "\(document.body)\n\(entry)"
+            note.content = document.markdown
             note.lastModified = Date()
         } else {
             task.note = TaskNote(content: entry)

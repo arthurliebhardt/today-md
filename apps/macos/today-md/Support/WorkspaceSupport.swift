@@ -6,32 +6,82 @@ enum SidebarSelection: Hashable {
     case list(UUID)
 }
 
-enum AuxiliaryPanelMode: String, CaseIterable, Identifiable {
-    case details
-    case week
+extension ListColor {
+    // Preserve the chosen swatch in the picker, but keep black symbols visible in dark mode.
+    var symbolColor: Color { self == .black ? .primary : color }
+}
 
-    var id: String { rawValue }
-
-    var title: String {
+extension TimeBlock {
+    var tint: Color {
         switch self {
-        case .details:
-            return "Details"
-        case .week:
-            return "Week"
+        case .today: .orange
+        case .thisWeek: .blue
+        case .backlog: .secondary
         }
     }
 }
 
+enum BoardLayout {
+    static let laneSpacing: CGFloat = 12
+    static let inset: CGFloat = 18
+    static let minimumLaneWidth: CGFloat = 202
+    static let minimumInspectorWidth: CGFloat = 360
+    static let idealSidebarWidth: CGFloat = 240
+    static let minimumWindowWithSidebar = minimumBoardWidth + minimumInspectorWidth + idealSidebarWidth + 1
+    static let minimumBoardWidth = CGFloat(TimeBlock.allCases.count) * (minimumLaneWidth + laneSpacing)
+        - laneSpacing + 2 * inset
+
+    enum Inspector: Equatable {
+        case inline(width: CGFloat)
+        case overlay(width: CGFloat)
+
+        var width: CGFloat {
+            switch self {
+            case .inline(let width), .overlay(let width): width
+            }
+        }
+
+        var reservedWidth: CGFloat {
+            switch self {
+            case .inline(let width): width
+            case .overlay: 0
+            }
+        }
+    }
+
+    static func inspector(availableWidth: CGFloat, showsWeek: Bool) -> Inspector {
+        let preferred = min(
+            showsWeek ? 680 : 520,
+            max(minimumInspectorWidth, availableWidth * (showsWeek ? 0.42 : 0.34))
+        )
+        let remaining = availableWidth - minimumBoardWidth
+        if remaining >= minimumInspectorWidth {
+            return .inline(width: min(preferred, remaining))
+        }
+        // Keep tasks draggable onto the calendar, even if the lanes have to scroll.
+        if showsWeek { return .inline(width: preferred) }
+        return .overlay(width: min(460, availableWidth))
+    }
+}
+
 enum WorkspaceMode: String, CaseIterable, Identifiable {
-    case board
+    case workspace
+    // A previous "board" default falls back to Workspace until Kanban is chosen explicitly.
+    case board = "kanban"
     case planner
 
     var id: String { rawValue }
 
+    static func preferred(_ stored: String) -> Self {
+        Self(rawValue: stored) ?? .workspace
+    }
+
     var title: String {
         switch self {
+        case .workspace:
+            return "Workspace"
         case .board:
-            return "Board"
+            return "Kanban"
         case .planner:
             return "Planner"
         }
@@ -75,57 +125,6 @@ enum ContentCalendarVisibilitySelection {
         }
 
         return sanitizedIdentifiers.sorted().joined(separator: ",")
-    }
-}
-
-@MainActor
-struct WindowTitleSyncView: NSViewRepresentable {
-    let title: String
-
-    final class TrackingView: NSView {
-        var onWindowChange: ((NSWindow?) -> Void)?
-
-        override func viewDidMoveToWindow() {
-            super.viewDidMoveToWindow()
-            onWindowChange?(window)
-        }
-    }
-
-    @MainActor
-    final class Coordinator {
-        weak var window: NSWindow?
-        var title = ""
-
-        func applyTitle() {
-            guard let window else { return }
-            window.titleVisibility = .visible
-            if window.title != title {
-                window.title = title
-            }
-        }
-    }
-
-    func makeCoordinator() -> Coordinator {
-        Coordinator()
-    }
-
-    func makeNSView(context: Context) -> TrackingView {
-        let view = TrackingView()
-        view.onWindowChange = { [coordinator = context.coordinator] window in
-            coordinator.window = window
-            coordinator.applyTitle()
-        }
-        return view
-    }
-
-    func updateNSView(_ nsView: TrackingView, context: Context) {
-        context.coordinator.title = title
-        context.coordinator.window = nsView.window
-        context.coordinator.applyTitle()
-        nsView.onWindowChange = { [coordinator = context.coordinator] window in
-            coordinator.window = window
-            coordinator.applyTitle()
-        }
     }
 }
 
@@ -203,68 +202,5 @@ struct ShortcutSequenceView: View {
                 .stroke(borderColor, lineWidth: 1)
         )
         .foregroundStyle(foregroundColor)
-    }
-}
-
-@MainActor
-struct WindowChromeInsetReader: NSViewRepresentable {
-    let onTopInsetChange: (CGFloat) -> Void
-
-    final class TrackingView: NSView {
-        var onTopInsetChange: ((CGFloat) -> Void)?
-
-        override func viewDidMoveToWindow() {
-            super.viewDidMoveToWindow()
-            reportTopInset()
-        }
-
-        override func layout() {
-            super.layout()
-            reportTopInset()
-        }
-
-        override func viewDidEndLiveResize() {
-            super.viewDidEndLiveResize()
-            reportTopInset()
-        }
-
-        private func reportTopInset() {
-            guard let window else { return }
-            let topInset = max(0, window.frame.height - window.contentLayoutRect.maxY)
-            onTopInsetChange?(topInset)
-        }
-    }
-
-    @MainActor
-    final class Coordinator {
-        private var lastReportedInset: CGFloat = -1
-
-        func update(topInset: CGFloat, onTopInsetChange: @escaping (CGFloat) -> Void) {
-            guard abs(topInset - lastReportedInset) > 0.5 else { return }
-            lastReportedInset = topInset
-
-            DispatchQueue.main.async {
-                onTopInsetChange(topInset)
-            }
-        }
-    }
-
-    func makeCoordinator() -> Coordinator {
-        Coordinator()
-    }
-
-    func makeNSView(context: Context) -> TrackingView {
-        let view = TrackingView()
-        view.onTopInsetChange = { topInset in
-            context.coordinator.update(topInset: topInset, onTopInsetChange: onTopInsetChange)
-        }
-        return view
-    }
-
-    func updateNSView(_ nsView: TrackingView, context: Context) {
-        nsView.onTopInsetChange = { topInset in
-            context.coordinator.update(topInset: topInset, onTopInsetChange: onTopInsetChange)
-        }
-        nsView.layoutSubtreeIfNeeded()
     }
 }

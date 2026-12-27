@@ -10,10 +10,12 @@ struct ContentView: View {
     @EnvironmentObject private var presentationState: AppPresentationState
     @EnvironmentObject private var dynamicIslandController: GlobalDynamicIslandController
     @EnvironmentObject private var purchaseManager: TodayMdPurchaseManager
-    @AppStorage(TodayMdPreferenceKey.workspaceMode) private var workspaceModeRawValue = WorkspaceMode.board.rawValue
+    @AppStorage(TodayMdPreferenceKey.workspaceMode) private var workspaceModeRawValue = WorkspaceMode.workspace.rawValue
     @AppStorage(TodayMdPreferenceKey.calendarDefaultDurationMinutes) private var calendarDefaultDurationMinutes = 60
     @AppStorage(TodayMdPreferenceKey.calendarDefaultIdentifier) private var calendarDefaultIdentifier = ""
 
+    @State private var workspace = WorkspaceSession()
+    @State private var searchPresented = false
     @State private var selection: SidebarSelection = .all
     @State private var selectedTaskID: UUID?
     @State private var selectedTaskIDs: Set<UUID> = []
@@ -21,12 +23,10 @@ struct ContentView: View {
     @State private var focusedBlock: TimeBlock?
     @State private var expandedDoneBlocks: Set<TimeBlock> = []
     @State private var allTasksDoneSectionExpanded = false
-    @State private var auxiliaryPanelMode: AuxiliaryPanelMode = .details
+    @State private var showsWeek = false
     @State private var columnVisibility: NavigationSplitViewVisibility = .all
+    @State private var visibilityBeforeWriting: NavigationSplitViewVisibility?
     @State private var windowIsNarrow = false
-    @State private var windowChromeTopInset: CGFloat = 0
-    @State private var showOverlaySidebar = false
-    @State private var plannerShowsSidebar = true
     @State private var showingCalendarDestinationDialog = false
     @State private var shouldPromptForCalendarDestinationAfterConnect = false
     @State private var transferAlert: TransferAlert?
@@ -51,12 +51,8 @@ struct ContentView: View {
         activeWorkspaceMode == .board && !store.hasActiveSearch
     }
 
-    private var isListBoardSelectionActive: Bool {
-        !store.hasActiveSearch && selectedList != nil
-    }
-
     private var workspaceMode: WorkspaceMode {
-        WorkspaceMode(rawValue: workspaceModeRawValue) ?? .board
+        WorkspaceMode.preferred(workspaceModeRawValue)
     }
 
     private var workspaceModeSelection: Binding<WorkspaceMode> {
@@ -74,19 +70,18 @@ struct ContentView: View {
     }
 
     private var activeWorkspaceMode: WorkspaceMode {
-        purchaseManager.hasProAccess ? workspaceMode : .board
+        workspaceMode == .planner && !purchaseManager.hasProAccess ? .workspace : workspaceMode
     }
 
-    private var auxiliaryPanelModeSelection: Binding<AuxiliaryPanelMode> {
+    private var weekSelection: Binding<Bool> {
         Binding(
-            get: { purchaseManager.hasProAccess ? auxiliaryPanelMode : .details },
-            set: { newMode in
-                if newMode == .week, !purchaseManager.hasProAccess {
+            get: { purchaseManager.hasProAccess && showsWeek },
+            set: { visible in
+                if visible && !purchaseManager.hasProAccess {
                     purchaseManager.presentPaywall(message: "The Week calendar is included with the lifetime Pro unlock.")
                     return
                 }
-
-                auxiliaryPanelMode = newMode
+                showsWeek = visible
             }
         )
     }
@@ -137,10 +132,19 @@ struct ContentView: View {
     }
 
     private var currentVisibleTasks: [TaskItem] {
-        activeWorkspaceMode == .planner ? plannerVisibleTasks : preferredVisibleTasks
+        switch activeWorkspaceMode {
+        case .workspace: workspace.tasks(store: store, selection: selection)
+        case .board: preferredVisibleTasks
+        case .planner: plannerVisibleTasks
+        }
     }
 
     private var visibleFlatTasks: [TaskItem] {
+        if activeWorkspaceMode == .workspace {
+            return currentVisibleTasks.filter {
+                store.hasActiveSearch || ($0.isDone ? workspace.doneExpanded : !workspace.collapsed.contains($0.workspaceGroup))
+            }
+        }
         let activeTasks = currentVisibleTasks.filter { !$0.isDone }
         guard allTasksDoneSectionExpanded else { return activeTasks }
         let doneTasks = currentVisibleTasks.filter(\.isDone)
@@ -162,6 +166,16 @@ struct ContentView: View {
             self.selectedTaskID = visibleTasks.first(where: { retainedIDs.contains($0.id) })?.id
         }
 
+        if activeWorkspaceMode == .workspace, retainedIDs.isEmpty {
+            let first = visibleTasks.first(where: { !$0.isDone }) ?? visibleTasks.first
+            if let first {
+                selectedTaskID = first.id
+                retainedIDs = [first.id]
+                selectionAnchorTaskID = first.id
+            } else {
+                workspace.writing = false
+            }
+        }
         selectedTaskIDs = retainedIDs
         if let selectionAnchorTaskID, !visibleIDs.contains(selectionAnchorTaskID) {
             self.selectionAnchorTaskID = nil
@@ -242,8 +256,9 @@ struct ContentView: View {
 
     private var workspaceCommandActions: WorkspaceCommandActions {
         WorkspaceCommandActions(
-            canCreateTask: !isModalUIActive && canCreateTaskInFocusedLane,
+            canCreateTask: !isModalUIActive && (activeWorkspaceMode == .workspace || canCreateTaskInFocusedLane),
             canMarkTasksDone: !isModalUIActive && canMarkSelectedTasksDone,
+            findTasks: { searchPresented = true },
             createTask: performCreateTaskCommand,
             markTasksDone: performMarkTasksDoneCommand
         )
@@ -266,6 +281,14 @@ struct ContentView: View {
     }
 
     private func performCreateTaskCommand() {
+        if activeWorkspaceMode == .workspace {
+            if workspace.page == .logbook && selection == .all { workspace.page = .inbox }
+            workspace.writing = false
+            store.searchText = ""
+            searchPresented = false
+            workspace.focus = .capture
+            return
+        }
         guard !isModalUIActive, !isEditingText, canCreateTaskInFocusedLane else { return }
         createTaskInFocusedLane()
     }
@@ -446,12 +469,6 @@ struct ContentView: View {
         return "calendar-ready"
     }
 
-    private var plannerShowsTaskColumns: Bool {
-        true
-    }
-
-
-
     private func presentCalendarDestinationSelectionIfNeeded() {
         guard purchaseManager.hasProAccess else {
             showingCalendarDestinationDialog = false
@@ -506,203 +523,79 @@ struct ContentView: View {
     }
 
 
-    private var calendarDestinationDialogOverlay: some View {
-        ZStack {
-            Color.black.opacity(0.16)
-                .ignoresSafeArea()
-
-            VStack(alignment: .leading, spacing: 18) {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("Choose Calendar for Entries")
-                        .font(.system(size: 22, weight: .bold))
-
-                    Text("Select the calendar where today-md should create task blockers.")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-
-                VStack(alignment: .leading, spacing: 10) {
-                    ForEach(writableCalendars) { calendar in
-                        Button {
-                            selectCalendarDestination(calendar.id)
-                        } label: {
-                            HStack(spacing: 12) {
-                                Circle()
-                                    .fill(Color(nsColor: calendar.nsColor))
-                                    .frame(width: 10, height: 10)
-
-                                VStack(alignment: .leading, spacing: 3) {
-                                    Text(calendar.displayTitle)
-                                        .font(.subheadline.weight(.semibold))
-                                        .foregroundStyle(.primary)
-                                        .lineLimit(1)
-
-                                    Text(calendar.subtitle)
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                        .lineLimit(1)
-                                }
-
-                                Spacer(minLength: 8)
-                            }
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 12)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(
-                                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                    .fill(Color(nsColor: .controlBackgroundColor).opacity(0.94))
-                            )
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                    .stroke(Color(nsColor: calendar.nsColor).opacity(0.26), lineWidth: 1)
-                            )
+    private var calendarDestinationSheet: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Text("Choose a calendar").font(.title2.bold())
+            Text("New task blocks will appear on this calendar.")
+                .foregroundStyle(.secondary)
+            List(writableCalendars) { calendar in
+                Button {
+                    selectCalendarDestination(calendar.id)
+                } label: {
+                    HStack(spacing: 12) {
+                        Circle().fill(calendar.accentColor).frame(width: 10, height: 10)
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(calendar.displayTitle).font(.headline).lineLimit(1)
+                            Text(calendar.subtitle).font(.callout).foregroundStyle(.secondary)
                         }
-                        .buttonStyle(.plain)
-                    }
-                }
-
-                if !needsCalendarDestinationSelection {
-                    HStack {
                         Spacer()
-
-                        Button("Cancel") {
-                            showingCalendarDestinationDialog = false
-                        }
-                        .buttonStyle(.bordered)
                     }
+                    .padding(.vertical, 6)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+            .scrollContentBackground(.hidden)
+            .frame(height: min(320, CGFloat(writableCalendars.count) * 55 + 12))
+            if !needsCalendarDestinationSelection {
+                HStack {
+                    Spacer()
+                    Button("Cancel") { showingCalendarDestinationDialog = false }
+                        .keyboardShortcut(.cancelAction)
                 }
             }
-            .padding(24)
-            .frame(width: 460)
-            .background(
-                RoundedRectangle(cornerRadius: 24, style: .continuous)
-                    .fill(Color(nsColor: .windowBackgroundColor).opacity(0.98))
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 24, style: .continuous)
-                    .stroke(Color(nsColor: .separatorColor).opacity(0.18), lineWidth: 1)
-            )
-            .shadow(color: .black.opacity(0.16), radius: 20, y: 8)
-            .padding(24)
         }
-        .transition(.opacity)
-        .zIndex(2)
+        .padding(24)
+        .frame(width: 450)
+        .interactiveDismissDisabled(needsCalendarDestinationSelection)
     }
-
 
     private var shortcutsSheetView: some View {
-        ZStack {
-            LinearGradient(
-                colors: [
-                    Color.orange.opacity(0.08),
-                    Color.blue.opacity(0.06),
-                    Color(nsColor: .windowBackgroundColor)
-                ],
-                startPoint: .topLeading,
-                endPoint: .bottomTrailing
-            )
-            .ignoresSafeArea()
-
-            VStack(alignment: .leading, spacing: 20) {
-                HStack(alignment: .top, spacing: 16) {
-                    ZStack {
-                        RoundedRectangle(cornerRadius: 18, style: .continuous)
-                            .fill(
-                                LinearGradient(
-                                    colors: [Color.blue.opacity(0.92), Color.teal.opacity(0.72)],
-                                    startPoint: .topLeading,
-                                    endPoint: .bottomTrailing
-                                )
-                            )
-
-                        Image(systemName: "command.square.fill")
-                            .font(.system(size: 24, weight: .semibold))
-                            .foregroundStyle(.white)
-                    }
-                    .frame(width: 58, height: 58)
-                    .shadow(color: Color.blue.opacity(0.18), radius: 10, y: 4)
-
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text("Keyboard Shortcuts")
-                            .font(.system(size: 28, weight: .bold))
-
-                        Text("Selection, editor, board, and app shortcuts that are currently available in today-md.")
-                            .foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-
-                    Spacer()
-                }
-
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 16) {
-                        ForEach(ShortcutCheatsheet.sections) { section in
-                            VStack(alignment: .leading, spacing: 12) {
-                                Text(section.title)
-                                    .font(.headline)
-
-                                VStack(spacing: 10) {
-                                    ForEach(section.items) { item in
-                                        shortcutRow(item)
-                                    }
+        VStack(alignment: .leading, spacing: 14) {
+            Text("Keyboard Shortcuts").font(.title.bold())
+            Text("Press Escape to leave the editor before using single-key shortcuts.")
+                .foregroundStyle(.secondary)
+            Divider()
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 14) {
+                    ForEach(ShortcutCheatsheet.sections) { section in
+                        Text(section.title)
+                            .font(.title3.bold())
+                            .padding(.top, 8)
+                        ForEach(section.items) { item in
+                            HStack(alignment: .firstTextBaseline, spacing: 16) {
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(item.title).fontWeight(.medium)
+                                    Text(item.detail).font(.callout).foregroundStyle(.secondary)
+                                        .fixedSize(horizontal: false, vertical: true)
                                 }
+                                Spacer(minLength: 0)
+                                ShortcutSequenceView(shortcut: item.shortcut, tone: .secondary)
                             }
-                            .padding(18)
-                            .background(
-                                RoundedRectangle(cornerRadius: 20, style: .continuous)
-                                    .fill(Color(nsColor: .controlBackgroundColor).opacity(0.86))
-                            )
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 20, style: .continuous)
-                                    .stroke(Color(nsColor: .separatorColor).opacity(0.18), lineWidth: 1)
-                            )
                         }
+                        Divider()
                     }
-                    .padding(.trailing, 4)
                 }
-
-                HStack(spacing: 6) {
-                    Text("Open from the menu with")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    ShortcutSequenceView(
-                        shortcut: "Cmd-/",
-                        tone: .secondary,
-                        font: .system(size: 11, weight: .semibold, design: .rounded)
-                    )
-                    Spacer()
-                    Button("Close") {
-                        presentationState.showingKeyboardShortcuts = false
-                    }
+                .padding(.trailing, 10)
+            }
+            HStack {
+                Spacer()
+                Button("Close") { presentationState.showingKeyboardShortcuts = false }
                     .keyboardShortcut(.cancelAction)
-                }
             }
-            .padding(28)
-            .frame(width: 620, height: 640)
         }
-    }
-
-    private func shortcutRow(_ item: ShortcutItem) -> some View {
-        HStack(alignment: .top, spacing: 16) {
-            VStack(alignment: .leading, spacing: 4) {
-                Text(item.title)
-                    .font(.headline)
-                Text(item.detail)
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-
-            Spacer(minLength: 16)
-
-            ShortcutSequenceView(shortcut: item.shortcut)
-        }
-        .padding(14)
-        .background(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .fill(Color(nsColor: .windowBackgroundColor).opacity(0.92))
-        )
+        .padding(24)
+        .frame(width: 610, height: 560)
     }
 
     @ViewBuilder
@@ -710,9 +603,9 @@ struct ContentView: View {
         if store.hasActiveSearch {
             AllTasksView(
                 tasks: preferredVisibleTasks,
-                selectedTaskID: $selectedTaskID,
-                selectedTaskIDs: $selectedTaskIDs,
+                selectedTaskIDs: selectedTaskIDs,
                 doneSectionExpanded: $allTasksDoneSectionExpanded,
+                showsWeek: weekSelection,
                 onSelect: selectTask,
                 onMove: moveTask,
                 onMarkDone: markDraggedSelectionDone,
@@ -724,8 +617,7 @@ struct ContentView: View {
             BoardView(
                 tasks: boardTasks,
                 doneSectionExpanded: doneSectionExpandedBinding,
-                selectedTaskID: $selectedTaskID,
-                selectedTaskIDs: $selectedTaskIDs,
+                selectedTaskIDs: selectedTaskIDs,
                 focusedBlock: $focusedBlock,
                 onSelect: selectTask,
                 onAdd: addTask,
@@ -734,100 +626,67 @@ struct ContentView: View {
                 onReorderInBlock: reorderTaskInVisibleBoard,
                 onDelete: deleteTask,
                 onToggle: toggleTask,
-                allowsAdding: selection == .all || selectedList != nil,
-                showsListBadge: selection == .all
+                showsListBadge: selection == .all,
+                showsWeek: weekSelection
             )
         }
     }
 
     private var plannerWorkspaceView: some View {
         HStack(alignment: .top, spacing: 0) {
-            if plannerShowsTaskColumns {
-                plannerTaskShelf
-                    .id(plannerShelfPhaseKey)
-                    .frame(minWidth: 280, idealWidth: 320, maxWidth: 380, maxHeight: .infinity, alignment: .top)
+            plannerTaskShelf
+                .id(plannerShelfPhaseKey)
+                .frame(minWidth: 280, idealWidth: 320, maxWidth: 380, maxHeight: .infinity, alignment: .top)
+            Divider()
 
-                Divider()
-            }
-
-            WeekCalendarPanelView(displayMode: .week)
+            WeekCalendarPanelView(displayMode: .week, suggestedTask: hasMultipleSelectedTasks ? nil : selectedTask)
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                 .layoutPriority(1)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .padding(.top, 8)
-        .padding(.horizontal, 8)
-        .padding(.bottom, 8)
+        .padding(8)
     }
 
     private var plannerTaskShelf: some View {
-        VStack(spacing: 0) {
-            Color.clear
-                .frame(height: 18)
-
-            ScrollView {
-                VStack(alignment: .leading, spacing: 18) {
-                    HStack(alignment: .top, spacing: 12) {
-                        VStack(alignment: .leading, spacing: 6) {
-                            Text("Tasks")
-                                .font(.title3.weight(.semibold))
-
-                            Text(plannerShelfSubtitle)
-                                .font(.subheadline)
-                                .foregroundStyle(.secondary)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-
-                        Spacer(minLength: 12)
-
-                        Button {
-                            presentPlannerTaskCreationSheet()
-                        } label: {
-                            Image(systemName: "plus")
-                                .font(.system(size: 13, weight: .semibold))
-                                .frame(width: 30, height: 30)
-                        }
-                        .buttonStyle(.bordered)
-                        .help("Create a new task")
+        ScrollView {
+            VStack(alignment: .leading, spacing: 18) {
+                HStack(spacing: 12) {
+                    Text("Tasks")
+                        .font(.title2.bold())
+                    Spacer(minLength: 12)
+                    Button {
+                        presentPlannerTaskCreationSheet()
+                    } label: {
+                        Image(systemName: "plus")
+                            .font(.system(size: 13, weight: .semibold))
+                            .frame(width: 30, height: 30)
                     }
-
-                    if currentSelectionTaskIDs.count > 1 {
-                        selectionActionBar
-                    }
-
-                    if plannerTaskSections.isEmpty {
-                        ContentUnavailableView(
-                            "No Active Tasks",
-                            systemImage: "checkmark.circle",
-                            description: Text(store.hasActiveSearch
-                                ? "Adjust the search to surface tasks you can drag onto the calendar."
-                                : "Add a task, then drag it into the calendar to place a time block.")
-                        )
-                        .frame(maxWidth: .infinity)
-                        .padding(.top, 28)
-                    } else {
-                        ForEach(plannerTaskSections, id: \.block.id) { section in
-                            plannerTaskSection(block: section.block, tasks: section.tasks)
-                        }
+                    .buttonStyle(.bordered)
+                    .help("Create a new task")
+                }
+                if currentSelectionTaskIDs.count > 1 {
+                    selectionActionBar
+                }
+                if plannerTaskSections.isEmpty {
+                    ContentUnavailableView(
+                        "No Active Tasks",
+                        systemImage: "checkmark.circle",
+                        description: Text(store.hasActiveSearch
+                            ? "Adjust the search to surface tasks you can drag onto the calendar."
+                            : "Add a task, then drag it into the calendar to place a time block.")
+                    )
+                    .frame(maxWidth: .infinity)
+                    .padding(.top, 28)
+                } else {
+                    ForEach(plannerTaskSections, id: \.block.id) { section in
+                        plannerTaskSection(block: section.block, tasks: section.tasks)
                     }
                 }
-                .padding(.horizontal, 20)
-                .padding(.top, 12)
-                .padding(.bottom, 18)
             }
+            .padding(.horizontal, 12)
+            .padding(.top, 12)
+            .padding(.bottom, 18)
         }
-    }
-
-    private var plannerShelfSubtitle: String {
-        if store.hasActiveSearch {
-            return "Filtered tasks stay beside the calendar so you can schedule them without switching back."
-        }
-
-        if selectedList != nil {
-            return "This list stays beside the calendar so you can schedule it without switching back."
-        }
-
-        return "Keep the task shelf open while you block time on the calendar."
     }
 
     private var plannerDefaultNewTaskBlock: TimeBlock {
@@ -851,7 +710,7 @@ struct ContentView: View {
                 Text("New Task")
                     .font(.title3.weight(.semibold))
 
-                Text("Choose the title, list, and lane before placing the task on the calendar.")
+                Text("Choose a project and time frame. You can schedule the task after creating it.")
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -899,6 +758,7 @@ struct ContentView: View {
                     }
                 }
                 .pickerStyle(.segmented)
+                .labelsHidden()
             }
 
             HStack {
@@ -946,9 +806,8 @@ struct ContentView: View {
                 }
             } label: {
                 HStack(spacing: 8) {
-                    Label(block.label, systemImage: block.icon)
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.secondary)
+                    Image(systemName: block.icon).foregroundStyle(block.tint)
+                    Text(block.label).font(.headline)
 
                     Text("\(tasks.count)")
                         .font(.caption.weight(.semibold))
@@ -971,7 +830,7 @@ struct ContentView: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .disabled(!isCollapsible)
+            .allowsHitTesting(isCollapsible)
 
             if !isCollapsed {
                 VStack(spacing: 8) {
@@ -984,72 +843,18 @@ struct ContentView: View {
     }
 
     private func plannerTaskRow(_ task: TaskItem) -> some View {
-        let isSelected = selectedTaskIDs.contains(task.id)
-
-        return HStack(alignment: .top, spacing: 12) {
-            Button(action: { toggleTask(task) }) {
-                Image(systemName: task.isDone ? "checkmark.circle.fill" : "circle")
-                    .font(.title3)
-                    .foregroundStyle(task.isDone ? .green : .secondary)
-            }
-            .buttonStyle(.plain)
-
-            VStack(alignment: .leading, spacing: 6) {
-                Text(task.title.isEmpty ? "Untitled" : task.title)
-                    .font(.headline)
-                    .foregroundStyle(.primary)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .multilineTextAlignment(.leading)
-
-                HStack(spacing: 10) {
-                    if task.isScheduled {
-                        Image(systemName: "calendar.badge.clock")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.orange)
-                    }
-
-                    if let list = task.list {
-                        Label(list.name, systemImage: list.icon)
-                            .font(.caption)
-                            .foregroundStyle(list.listColor.color)
-                    }
-
-                    if task.checkboxTotal > 0 {
-                        Label("\(task.checkboxDone)/\(task.checkboxTotal)", systemImage: "checklist")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-
-                    if task.note != nil {
-                        Image(systemName: "note.text")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-            }
-
-            Spacer(minLength: 0)
+        TaskCardView(
+            task: task,
+            context: .planner,
+            isSelected: selectedTaskIDs.contains(task.id),
+            onToggle: { toggleTask(task) },
+            onMove: { moveTask(id: task.id, to: $0) },
+            onDelete: { deleteTask(task) }
+        )
+        .onTapGesture(count: 2) {
+            workspaceModeSelection.wrappedValue = .workspace
+            openWorkspaceTask(task)
         }
-        .padding(12)
-        .background(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .fill(
-                    isSelected
-                        ? Color.orange.opacity(0.12)
-                        : Color(nsColor: .controlBackgroundColor).opacity(0.84)
-                )
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .stroke(
-                    isSelected
-                        ? Color.orange.opacity(0.42)
-                        : Color(nsColor: .separatorColor).opacity(0.24),
-                    lineWidth: 1.2
-                )
-        )
-        .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
         .onTapGesture {
             let extendingRange = NSEvent.modifierFlags.contains(.shift)
             selectTask(task, extendingRange: extendingRange)
@@ -1058,63 +863,37 @@ struct ContentView: View {
     }
 
     private var selectionActionBar: some View {
-        HStack(spacing: 12) {
-            Text(selectionSummaryText)
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(.secondary)
-
-            Spacer()
-
-            Button {
-                markSelectedTasksDone()
-            } label: {
-                Label("Done", systemImage: "checkmark.circle.fill")
-                    .font(.subheadline.weight(.semibold))
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 8)
+        ViewThatFits(in: .horizontal) {
+            HStack {
+                selectionCount
+                Spacer()
+                selectionActions
             }
-            .buttonStyle(.plain)
-            .foregroundStyle(canMarkSelectedTasksDone ? Color.green : Color.secondary.opacity(0.5))
-            .background(
-                Capsule()
-                    .fill(Color.green.opacity(canMarkSelectedTasksDone ? 0.14 : 0.06))
-            )
-            .disabled(!canMarkSelectedTasksDone)
-
-            Button(role: .destructive) {
-                deleteSelectedTasks()
-            } label: {
-                Label("Delete", systemImage: "trash.fill")
-                    .font(.subheadline.weight(.semibold))
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 8)
+            VStack(alignment: .leading, spacing: 8) {
+                selectionCount
+                selectionActions
             }
-            .buttonStyle(.plain)
-            .foregroundStyle(.red)
-            .background(
-                Capsule()
-                    .fill(Color.red.opacity(0.12))
-            )
         }
-        .padding(14)
-        .background(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .fill(Color(nsColor: .controlBackgroundColor).opacity(0.88))
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .stroke(Color(nsColor: .separatorColor).opacity(0.18), lineWidth: 1)
-        )
+        .padding(12)
+        .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 10))
     }
 
-    private var selectionSummaryText: String {
-        let count = currentSelectionTaskIDs.count
-        if count == 1 {
-            return "1 selected"
-        }
-        return "\(count) selected"
+    private var selectionCount: some View {
+        Text("\(currentSelectionTaskIDs.count) selected")
+            .font(.headline)
+            .fixedSize()
     }
 
+    @ViewBuilder
+    private var selectionActions: some View {
+        Button(action: markSelectedTasksDone) {
+            Label("Done", systemImage: "checkmark")
+        }
+        .disabled(!canMarkSelectedTasksDone)
+        Button(role: .destructive, action: deleteSelectedTasks) {
+            Label("Delete", systemImage: "trash")
+        }
+    }
 
     private var hasDetailContent: Bool {
         selectedTask != nil || hasMultipleSelectedTasks
@@ -1130,220 +909,189 @@ struct ContentView: View {
                 onToggle: toggleTask,
                 onDelete: deleteTask
             )
+            .id(task.id)
         }
     }
 
     private var inlineContentWithDetail: some View {
-        HStack(spacing: 0) {
-            contentColumn
-                .frame(maxWidth: .infinity)
-                .layoutPriority(1)
+        GeometryReader { proxy in
+            let week = weekSelection.wrappedValue
+            let layout = BoardLayout.inspector(availableWidth: proxy.size.width, showsWeek: week)
+            let presented = week || hasDetailContent
+            ZStack(alignment: .trailing) {
+                contentColumn
+                    .padding(.trailing, presented ? layout.reservedWidth : 0)
+                    .accessibilityHidden(presented && layout.reservedWidth == 0)
 
-            if !windowIsNarrow {
-                Divider()
-                inlineDetailColumn
-                    .frame(minWidth: 500, idealWidth: 640, maxWidth: 760)
-                    .clipped()
-            }
-        }
-    }
-
-    private var plannerContentWithDetail: some View {
-        plannerWorkspaceView
-            .frame(maxWidth: .infinity)
-            .layoutPriority(1)
-    }
-
-    @ViewBuilder
-    private var inlineDetailColumn: some View {
-        VStack(spacing: 0) {
-            Picker("Workspace", selection: auxiliaryPanelModeSelection) {
-                ForEach(AuxiliaryPanelMode.allCases) { mode in
-                    Text(mode.title)
-                        .tag(mode)
-                }
-            }
-            .pickerStyle(.segmented)
-            .padding(.horizontal, 20)
-            .padding(.top, 16)
-            .padding(.bottom, 12)
-
-            Divider()
-
-            if auxiliaryPanelModeSelection.wrappedValue == .week {
-                WeekCalendarPanelView(displayMode: .upcomingWeek)
-            } else if hasDetailContent {
-                detailPanel
-            } else {
-                ContentUnavailableView(
-                    "Select a Task",
-                    systemImage: "checkmark.circle",
-                    description: Text("Click a task to view details.")
-                )
-            }
-        }
-    }
-
-    @ViewBuilder
-    private var mainWorkspaceSurface: some View {
-        if activeWorkspaceMode == .planner {
-            HStack(spacing: 0) {
-                if plannerShowsSidebar && !windowIsNarrow {
-                    SidebarView(
-                        selection: $selection,
-                        workspaceMode: workspaceModeSelection
-                    )
-                        .frame(minWidth: 220, idealWidth: 240, maxWidth: 280, maxHeight: .infinity, alignment: .topLeading)
-
-                    Divider()
-                }
-
-                plannerContentWithDetail
-            }
-        } else {
-            NavigationSplitView(columnVisibility: $columnVisibility) {
-                SidebarView(
-                    selection: $selection,
-                    workspaceMode: workspaceModeSelection
-                )
-            } detail: {
-                inlineContentWithDetail
-            }
-            .navigationSplitViewStyle(.prominentDetail)
-        }
-    }
-
-    var body: some View {
-        ZStack(alignment: .topLeading) {
-            mainWorkspaceSurface
-            .frame(minWidth: 900, minHeight: 500)
-            .background(
-                GeometryReader { geo in
-                    Color.clear
-                        .onChange(of: geo.size.width, initial: true) { _, newWidth in
-                            let narrow = newWidth < 1200
-                            if narrow != windowIsNarrow {
-                                windowIsNarrow = narrow
-                            }
-
-                            withAnimation(.easeInOut(duration: 0.2)) {
-                                columnVisibility = resolvedColumnVisibility(forNarrowWindow: narrow)
-                                if !narrow {
-                                    showOverlaySidebar = false
-                                }
-                            }
-                        }
-                }
-            )
-            .background(
-                WindowTitleSyncView(title: boardTitle)
-                    .allowsHitTesting(false)
-            )
-            .background(
-                WindowChromeInsetReader { topInset in
-                    windowChromeTopInset = max(windowChromeTopInset, topInset)
-                }
-                .allowsHitTesting(false)
-            )
-
-            // Floating sidebar overlay for narrow windows
-            if showOverlaySidebar {
-                Color.black.opacity(0.15)
-                    .ignoresSafeArea()
-                    .onTapGesture {
-                        withAnimation(.easeInOut(duration: 0.2)) {
-                            showOverlaySidebar = false
-                        }
+                if presented {
+                    if case .overlay = layout {
+                        Color.clear.contentShape(Rectangle())
+                            .onTapGesture(perform: closeInspector)
                     }
-
-                SidebarView(
-                    selection: $selection,
-                    workspaceMode: workspaceModeSelection
-                )
-                    .frame(width: 260)
-                    .frame(maxHeight: .infinity, alignment: .top)
-                    .background(.ultraThickMaterial)
-                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                    .shadow(color: .black.opacity(0.2), radius: 12, x: 4)
-                    .padding(.vertical, 8)
-                    .padding(.leading, 6)
-                    .transition(.move(edge: .leading))
-            }
-
-            // Floating detail overlay for narrow windows
-            if windowIsNarrow && hasDetailContent {
-                Color.black.opacity(0.15)
-                    .ignoresSafeArea()
-                    .onTapGesture {
-                        withAnimation(.easeInOut(duration: 0.2)) {
-                            selectedTaskID = nil
-                            selectedTaskIDs.removeAll()
-                        }
-                    }
-
-                HStack(spacing: 0) {
-                    Spacer(minLength: 0)
-                    detailPanel
-                        .frame(width: 520)
+                    inspector
+                        .frame(width: layout.width)
                         .frame(maxHeight: .infinity, alignment: .top)
-                        .background(.ultraThickMaterial)
-                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                        .shadow(color: .black.opacity(0.2), radius: 12, x: -4)
-                        .padding(.vertical, 8)
-                        .padding(.trailing, 6)
+                        .background(.background)
+                        .overlay(alignment: .leading) { Rectangle().fill(.separator).frame(width: 1) }
+                        .shadow(color: .black.opacity(layout.reservedWidth == 0 ? 0.1 : 0), radius: 16, x: -4)
                 }
-                .transition(.move(edge: .trailing))
-            }
-
-            if showingCalendarDestinationDialog, !writableCalendars.isEmpty {
-                calendarDestinationDialogOverlay
             }
         }
-        .toolbar {
-            ToolbarItem(placement: .navigation) {
-                if activeWorkspaceMode == .planner {
-                    Button(action: togglePlannerSidebar) {
-                        Image(systemName: "sidebar.leading")
-                    }
-                    .help("Show or hide the sidebar")
+    }
+
+    private var inspector: some View {
+        VStack(spacing: 0) {
+            HStack {
+                if weekSelection.wrappedValue {
+                    Label("Week", systemImage: "calendar")
+                } else if hasMultipleSelectedTasks {
+                    Label("Selection", systemImage: "square.stack")
+                } else if let task = selectedTask {
+                    Image(systemName: task.block.icon).foregroundStyle(task.block.tint)
+                    Text(task.block.label)
+                }
+                Spacer()
+                Button(action: closeInspector) {
+                    Image(systemName: "xmark")
+                        .foregroundStyle(.secondary)
+                        .frame(width: 24, height: 24)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Close panel")
+                .help("Close panel")
+            }
+            .font(.body.weight(.medium))
+            .padding(.horizontal, 20)
+            .frame(height: 52)
+            Divider()
+            if weekSelection.wrappedValue {
+                WeekCalendarPanelView(displayMode: .upcomingWeek)
+            } else {
+                detailPanel
+            }
+        }
+    }
+
+    private func closeInspector() {
+        if showsWeek {
+            showsWeek = false
+        } else {
+            selectedTaskID = nil
+            selectedTaskIDs.removeAll()
+            selectionAnchorTaskID = nil
+        }
+    }
+
+    private var workspaceView: some View {
+        WorkspaceView(
+            session: workspace,
+            selection: $selection,
+            tasks: currentVisibleTasks,
+            selectedTask: selectedTask,
+            selectedIDs: selectedTaskIDs,
+            onSelect: selectTask,
+            onOpen: openWorkspaceTask,
+            onToggle: toggleTask,
+            onDelete: deleteTask,
+            onMove: planWorkspaceTasks,
+            onSchedule: { workspaceModeSelection.wrappedValue = .planner },
+            multipleSelection: { multiSelectionDetailView }
+        )
+    }
+
+    private func openWorkspaceTask(_ task: TaskItem) {
+        searchPresented = false
+        store.searchText = ""
+        if selectedList == nil || selectedList?.id != task.list?.id {
+            selection = .all
+            workspace.page = .page(for: task.workspaceGroup)
+        }
+        workspace.reveal(task)
+        setSingleSelection(task.id)
+    }
+
+    private func planWorkspaceTasks(_ ids: Set<UUID>, in group: WorkspaceGroup, before target: UUID?) {
+        guard !ids.isEmpty, !ids.contains(where: { $0 == target }) else { return }
+        clearManagedCalendarBlocksForTasksMovingAcrossLanes(Array(ids), to: group.block)
+        store.planTasks(ids, in: group, before: target)
+        workspace.collapsed.remove(group)
+    }
+
+    private var viewPicker: some View {
+        Picker("View", selection: workspaceModeSelection) {
+            ForEach(WorkspaceMode.allCases) { mode in
+                Text(mode.title).tag(mode)
+            }
+        }
+        .labelsHidden()
+        .pickerStyle(.segmented)
+        .fixedSize()
+        .help("Switch between Workspace, Kanban and Planner")
+    }
+
+    private var splitView: some View {
+        NavigationSplitView(columnVisibility: $columnVisibility) {
+            SidebarView(
+                selection: $selection,
+                workspaceMode: activeWorkspaceMode,
+                session: workspace,
+                move: { taskID, group in
+                    planWorkspaceTasks(Set(draggedSelectionTaskIDs(for: taskID)), in: group, before: nil)
+                }
+            )
+        } detail: {
+            switch activeWorkspaceMode {
+            case .workspace:
+                workspaceView
+            case .board:
+                inlineContentWithDetail
+            case .planner:
+                GeometryReader { proxy in
+                    plannerWorkspaceView
+                        .frame(width: proxy.size.width, height: proxy.size.height)
                 }
             }
+        }
+        .navigationSplitViewStyle(.balanced)
+        .navigationTitle(activeWorkspaceMode == .workspace ? "today.md" : boardTitle)
+        .modifier(WorkspaceSearch(store: store, presented: $searchPresented))
+        .onGeometryChange(for: Bool.self) { $0.size.width < BoardLayout.minimumWindowWithSidebar } action: { narrow in
+            windowIsNarrow = narrow
+            columnVisibility = narrow || workspace.writing ? .detailOnly : .all
+        }
+    }
 
-            ToolbarItem(placement: .principal) {
-                toolbarSearchField
-            }
+    private var windowContent: some View {
+        splitView
+        .toolbar {
+            ToolbarItem(placement: .principal) { viewPicker }
 
-            ToolbarItemGroup {
-                Button {
-                    undoController.undo()
-                } label: {
+            ToolbarItemGroup(placement: .primaryAction) {
+                Button(action: undoController.undo) {
                     Label("Undo", systemImage: "arrow.uturn.backward")
                 }
-                .help("Undo the last change")
-
-                Button {
-                    undoController.redo()
-                } label: {
+                Button(action: undoController.redo) {
                     Label("Redo", systemImage: "arrow.uturn.forward")
                 }
-                .help("Redo the last undone change")
-
-                Button {
-                    openShortcutCheatsheet()
-                } label: {
+            }
+            if #available(macOS 26, *) {
+                ToolbarSpacer(.fixed, placement: .primaryAction)
+            }
+            ToolbarItemGroup(placement: .primaryAction) {
+                Button(action: openShortcutCheatsheet) {
                     Label("Keyboard Shortcuts", systemImage: "command")
                 }
-                .help("Open the keyboard shortcuts cheatsheet")
-
-                SettingsLink {
-                    Label("Settings", systemImage: "gearshape")
-                }
-                .help("Open settings and app actions")
+                .help("Keyboard Shortcuts (⌘/)")
+                SettingsLink { Label("Settings", systemImage: "gearshape") }
             }
         }
         .focusedSceneValue(\.workspaceCommandActions, workspaceCommandActions)
         .onCommand(#selector(NSText.selectAll(_:)), perform: performSelectAllCommand)
         .onDeleteCommand(perform: performDeleteCommand)
+        .sheet(isPresented: $showingCalendarDestinationDialog) {
+            calendarDestinationSheet
+        }
         .sheet(isPresented: $showingPlannerTaskCreationSheet) {
             plannerTaskCreationSheet
         }
@@ -1371,6 +1119,10 @@ struct ContentView: View {
         } message: { conflict in
             Text(syncConflictMessage(conflict))
         }
+    }
+
+    var body: some View {
+        windowContent
         .onAppear {
             Task {
                 await purchaseManager.prepare()
@@ -1383,13 +1135,17 @@ struct ContentView: View {
             syncMarkdownArchive()
             presentCalendarDestinationSelectionIfNeeded()
         }
-        .onChange(of: selection, initial: true) { _, _ in
-            syncSelectedTask()
-            if showOverlaySidebar {
-                withAnimation(.easeInOut(duration: 0.2)) {
-                    showOverlaySidebar = false
-                }
+        .onChange(of: store.searchText) { _, _ in
+            if store.hasActiveSearch {
+                workspace.writing = false
+                let results = preferredVisibleTasks
+                allTasksDoneSectionExpanded = !results.isEmpty && results.allSatisfy(\.isDone)
             }
+            syncSelectedTask()
+        }
+        .onChange(of: selection, initial: true) { _, _ in
+            workspace.writing = false
+            syncSelectedTask()
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             handleApplicationDidBecomeActive()
@@ -1399,6 +1155,7 @@ struct ContentView: View {
             syncSelectedTask()
         }
         .onChange(of: calendarService.refreshRevision, initial: true) { _, _ in
+            if writableCalendars.isEmpty { showingCalendarDestinationDialog = false }
             syncScheduledTasksIntoToday()
             presentCalendarDestinationSelectionIfNeeded()
         }
@@ -1412,27 +1169,32 @@ struct ContentView: View {
             guard let request else { return }
             openTaskFromMenuBar(request.taskID)
         }
-        .onDeleteCommand {
-            deleteSelectedTasks()
-        }
-        .onChange(of: columnVisibility) { _, newValue in
-            if workspaceMode == .board && windowIsNarrow && newValue != .detailOnly {
+        .onChange(of: workspace.writing) { _, writing in
+            if writing {
+                visibilityBeforeWriting = columnVisibility
                 columnVisibility = .detailOnly
-                withAnimation(.easeInOut(duration: 0.2)) {
-                    showOverlaySidebar.toggle()
-                }
+            } else if let previous = visibilityBeforeWriting {
+                columnVisibility = windowIsNarrow ? .detailOnly : previous
+                visibilityBeforeWriting = nil
             }
         }
-        .onChange(of: workspaceMode) { _, _ in
-            withAnimation(.easeInOut(duration: 0.2)) {
-                columnVisibility = resolvedColumnVisibility(forNarrowWindow: windowIsNarrow)
-                if !windowIsNarrow {
-                    showOverlaySidebar = false
-                }
-                if workspaceMode == .planner && !windowIsNarrow {
-                    plannerShowsSidebar = true
-                }
+        .onChange(of: workspace.page) { _, _ in
+            workspace.writing = false
+            syncSelectedTask()
+        }
+        .onChange(of: workspaceMode) { old, mode in
+            if mode == .workspace, selection == .all, let task = selectedTask, !store.hasActiveSearch {
+                workspace.page = .page(for: task.workspaceGroup)
+                workspace.reveal(task)
             }
+            if old == .workspace, mode == .board {
+                selectedTaskID = nil
+                selectedTaskIDs.removeAll()
+                selectionAnchorTaskID = nil
+            }
+            showsWeek = false
+            workspace.writing = false
+            workspace.focus = nil
             syncSelectedTask()
         }
         .onChange(of: purchaseManager.accessState) { _, accessState in
@@ -1442,69 +1204,23 @@ struct ContentView: View {
             }
 
             if accessState == .free, workspaceMode == .planner {
-                workspaceModeRawValue = WorkspaceMode.board.rawValue
+                workspaceModeRawValue = WorkspaceMode.workspace.rawValue
             }
 
-            if accessState == .free, auxiliaryPanelMode == .week {
-                auxiliaryPanelMode = .details
-            }
+            if accessState == .free { showsWeek = false }
         }
-    }
-
-    private func togglePlannerSidebar() {
-        withAnimation(.easeInOut(duration: 0.2)) {
-            if windowIsNarrow {
-                showOverlaySidebar.toggle()
-            } else {
-                plannerShowsSidebar.toggle()
-            }
-        }
-    }
-
-    private func resolvedColumnVisibility(forNarrowWindow narrow: Bool) -> NavigationSplitViewVisibility {
-        if narrow {
-            return .detailOnly
-        }
-
-        return .all
-    }
-
-    private var toolbarSearchField: some View {
-        HStack(spacing: 8) {
-            Image(systemName: "magnifyingglass")
-                .foregroundStyle(.secondary)
-
-            TextField(
-                "Search tasks, notes, and checklist items",
-                text: Binding(
-                    get: { store.searchText },
-                    set: { store.searchText = $0 }
-                )
-            )
-            .textFieldStyle(.plain)
-
-            if store.hasActiveSearch {
-                Button {
-                    store.searchText = ""
-                } label: {
-                    Image(systemName: "xmark.circle.fill")
-                        .foregroundStyle(.tertiary)
-                }
-                .buttonStyle(.plain)
-            }
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-        .frame(minWidth: 280, idealWidth: 360, maxWidth: 420)
-        .background(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .fill(Color(nsColor: .controlBackgroundColor))
-        )
     }
 
     private func openTaskFromMenuBar(_ taskID: UUID) {
         guard let task = store.task(id: taskID) else { return }
 
+        if activeWorkspaceMode != .board {
+            workspaceModeSelection.wrappedValue = .workspace
+            openWorkspaceTask(task)
+            NSApp.activate(ignoringOtherApps: true)
+            return
+        }
+        showsWeek = false
         store.searchText = ""
         selection = .all
         allTasksDoneSectionExpanded = false
@@ -1515,7 +1231,7 @@ struct ContentView: View {
 
     private var boardTitle: String {
         if store.hasActiveSearch {
-            return store.hasActiveSearch ? "Search Results" : "All Tasks"
+            return "Search Results"
         }
 
         switch selection {
@@ -1542,6 +1258,7 @@ struct ContentView: View {
         }
 
         guard let task else { return }
+        showsWeek = false
         setSingleSelection(task.id, focusedBlock: block)
     }
 
@@ -1601,6 +1318,8 @@ struct ContentView: View {
     }
 
     private func selectTask(_ task: TaskItem, extendingRange: Bool) {
+        // A gesture on a card does not automatically resign the search or notes editor.
+        if isEditingText { NSApp.keyWindow?.makeFirstResponder(nil) }
         if isBoardLayoutActive && isTaskVisibleOnCurrentBoard(task) {
             selectTask(task.id, in: orderedTaskIDsForLane(task.block), focusedBlock: task.block, extendingRange: extendingRange)
         } else {

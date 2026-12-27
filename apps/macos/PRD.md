@@ -10,7 +10,7 @@
 
 ## 1. Product Overview
 
-today-md is a native macOS task planner built around a Kanban board with three time-based lanes: **Today**, **This Week**, and **Backlog**. It is local-first, stores all data in a SQLite database on disk, and optionally syncs via a user-chosen cloud folder (iCloud Drive, OneDrive, etc.).
+today-md is a native macOS task planner. Workspace opens a daily list beside a Markdown document. Kanban and Planner offer two other views of the same tasks. The app stores data locally in SQLite and optionally syncs through a folder the user chooses.
 
 The app targets individuals who want a lightweight, keyboard-driven planning tool with Markdown notes and no account or subscription requirement.
 
@@ -44,7 +44,8 @@ The Mac App Store edition provides the task board, one list, up to five total ta
 | sortOrder | Int | Display order within block/list |
 | creationDate | Date | ISO8601 timestamp |
 | subtasks | [SubTask] | Nested subtasks (1:N) |
-| note | TaskNote? | Optional Markdown note |
+| note | TaskNote? | Markdown body and optional timestamped work log |
+| plan | TaskPlan | Optional placement, estimate in minutes, completion date, and source task ID |
 | list | TaskList? | Parent list (nil = unassigned) |
 
 **SubTask**
@@ -69,7 +70,7 @@ Subtasks are bidirectionally mapped to Markdown checklist items (`- [ ]` / `- [x
 
 ```sql
 task_lists     (id, name, icon, color_name, sort_order)
-tasks          (id, list_id, title, is_done, block_raw, sort_order, creation_date)
+tasks          (id, list_id, title, is_done, block_raw, sort_order, creation_date, scheduling_state_raw, plan_json)
 task_notes     (task_id, content, last_modified)
 subtasks       (id, task_id, title, is_completed, sort_order)
 tasks_fts      (task_id UNINDEXED, title, note_markdown, subtask_text)  -- FTS5 virtual table
@@ -81,7 +82,19 @@ Foreign keys use `ON DELETE CASCADE`. Indexes exist on sort order and list/block
 
 ## 3. Core Features
 
-### 3.1 Kanban Board
+### 3.1 Workspace and Kanban
+
+Workspace is the default for new installations and the previous Board preference. An explicit choice of Kanban or Planner persists across launches. The app uses the system split view, search, toolbar, and sheets. On macOS 26 or later, the floating editor controls use Liquid Glass.
+
+| Workspace | Kanban |
+|---|---|
+| Up next, Later | Today |
+| This Week | This Week |
+| Backlog, Inbox | Backlog |
+
+The project filter uses the existing list ID. Work log updates live in a Markdown section at the end of the task. Logbook groups those updates and task completions by day. Older completions without a date appear separately.
+
+#### Kanban
 
 Three lanes corresponding to the `TimeBlock` enum:
 
@@ -91,13 +104,16 @@ Three lanes corresponding to the `TimeBlock` enum:
 
 Each lane has an active section and a collapsible done section. Tasks are ordered by `sortOrder` within each lane.
 
+Each lane shows its open task count. **Add Task** creates a task in that lane. Drag a card onto **Done** to complete it.
+
 **Focus Today** collapses This Week and Backlog to show only the Today lane.
 
 ### 3.2 Task Operations
 
 | Operation | Trigger | Behavior |
 |-----------|---------|----------|
-| Create | Cmd+N, menu bar quick-add, Dynamic Island | Creates task with sortOrder=0, shifts others down |
+| Capture | N or Cmd+N in Workspace | Return adds one or more tasks. Shift+Return opens the first task for writing. |
+| Create in Kanban | Cmd+N | Adds a task to the focused lane |
 | Edit title | Inline text field | Debounced save |
 | Move lane | Drag to another lane | Updates blockRaw, normalizes sort order |
 | Complete | Checkbox, Cmd+Shift+D | Toggles isDone |
@@ -284,7 +300,7 @@ Import sanitizes UUIDs, clears stale references, and normalizes sort orders.
 
 ## 10. Settings
 
-Accessible via modal sheet (760x680pt), divided into sections:
+The Settings window has a sidebar with the following sections.
 
 ### 10.1 Interface
 
@@ -317,6 +333,14 @@ Accessible via modal sheet (760x680pt), divided into sections:
 
 | Action | Shortcut |
 |--------|----------|
+| Search tasks, notes, and updates | Cmd+F or Cmd+K |
+| Move through Workspace | J or K |
+| Reorder a task within its group | Shift+Up or Shift+Down |
+| Edit notes or log an update | E or L |
+| Complete or reopen a task | X |
+| Toggle Up next and Later | P |
+| Create an Inbox task from selected note text | Cmd+Shift+Return |
+| Clear search while the search field has focus | Escape |
 | Select All Visible | Cmd+A |
 | Delete Selection | Delete |
 | Mark Done | Cmd+Shift+D |
@@ -336,11 +360,11 @@ See Section 4.1 for full toolbar shortcut table. Tab/Shift+Tab for list indentat
 | Window | Size | Behavior |
 |--------|------|----------|
 | Main | 1500x920 default, 900x600 min | Centered on first launch, NavigationSplitView |
-| Settings | 760x680 | Modal sheet |
-| Shortcuts | 620x640 | Modal sheet |
+| Settings | 760x630 content | Settings window |
+| Shortcuts | 610x560 | Modal sheet |
 | Menu Bar | Status bar level | Floats above all windows, all spaces |
 
-Sidebar uses overlay mode when window width is narrow.
+In Workspace, focus mode hides the sidebar and task list while you write. In Kanban, the board fills the workspace until you select a task or open **Week**. A narrow window shows task details as an overlay. The week calendar stays beside the board so you can drag tasks onto it.
 
 ---
 
