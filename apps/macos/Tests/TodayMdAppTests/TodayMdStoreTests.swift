@@ -380,19 +380,60 @@ final class TodayMdStoreTests: XCTestCase {
         XCTAssertEqual(task.subtasks.map(\.title), ["Follow up with design"])
     }
 
+    func testFirstEditOfEmptyNoteNeedsSavingEvenWhenLoadingDidNotChangeTheEditor() {
+        XCTAssertFalse(MarkdownNoteDraftPersistence.hasChanges(editorText: "", storedMarkdown: ""))
+        XCTAssertTrue(MarkdownNoteDraftPersistence.hasChanges(editorText: "x", storedMarkdown: ""))
+        XCTAssertTrue(MarkdownNoteDraftPersistence.hasChanges(editorText: "", storedMarkdown: "x"))
+        XCTAssertFalse(MarkdownNoteDraftPersistence.hasChanges(editorText: "☐ Call", storedMarkdown: "- [ ] Call"))
+    }
+
+    func testNoteFlushWritesLatestEditorTextToDatabaseAndMarkdownBeforeReturning() throws {
+        let databaseURL = try makeDatabaseURL()
+        let archiveURL = databaseURL.deletingLastPathComponent().appendingPathComponent("Markdown Archive")
+        let store = TodayMdStore(databaseURL: databaseURL, shouldSeedShowcaseData: false)
+        store.configureMarkdownArchiveSyncHandler { [unowned store] in
+            do {
+                try TodayMdMarkdownArchiveService.syncNotes(for: store.allTasks, to: archiveURL)
+            } catch {
+                XCTFail("Could not write notes: \(error)")
+            }
+        }
+        let task = store.addUnassignedTask(title: "Trip", block: .today)
+        let files = try FileManager.default.contentsOfDirectory(at: archiveURL, includingPropertiesForKeys: nil)
+        let file = try XCTUnwrap(files.first { $0.pathExtension == "md" })
+        var pendingSave: DispatchWorkItem?
+
+        for text in ["Map out route", "z", ""] {
+            MarkdownNoteDraftPersistence.flush(
+                saveTask: &pendingSave,
+                editorText: text,
+                taskID: task.id,
+                store: store
+            )
+
+            let reloaded = TodayMdStore(databaseURL: databaseURL, shouldSeedShowcaseData: false)
+            let persisted = try XCTUnwrap(reloaded.task(id: task.id))
+            XCTAssertEqual(persisted.note?.content ?? "", text)
+            let markdown = try String(contentsOf: file, encoding: .utf8)
+            XCTAssertTrue(markdown.hasSuffix("\n---\n\n" + text))
+        }
+    }
+
     func testMarkdownNoteDraftPersistenceFlushesPendingDraft() throws {
         let store = try makeStore()
         let task = store.addUnassignedTask(title: "Parent", block: .today)
-        var pendingSave: DispatchWorkItem? = DispatchWorkItem {}
+        let work = DispatchWorkItem {}
+        var pendingSave: DispatchWorkItem? = work
 
         MarkdownNoteDraftPersistence.flush(
             saveTask: &pendingSave,
-            markdownText: "- [ ] Follow up with design",
+            editorText: "☐ Follow up with design",
             taskID: task.id,
             store: store
         )
 
         XCTAssertNil(pendingSave)
+        XCTAssertTrue(work.isCancelled)
         XCTAssertEqual(task.note?.content, "- [ ] Follow up with design")
         XCTAssertEqual(task.checklistItems.map(\.title), ["Follow up with design"])
     }
