@@ -22,15 +22,19 @@ priv fn group_actions(mut ui: UI, x: f64, y: f64, w: f64, reopen: bool) needs { 
         tint(ui.theme, .Coral), .ApplyToSelection(.Delete), 15.0)
 }
 
-priv fn selection_controls(mut ui: UI, app: App, group: Selection, w: f64) needs { Mac } {
-    let t = ui.theme
-    let b = app.store.board
+priv fn group_done(b: Board, group: Selection) -> u64 {
     let positions = task_positions(b)
-    let count = group.ids.len()
     let done = 0u64
     for id in group.ids {
         if positions.get_cloned(id.raw) is .Some(i) && b.tasks[i].done { done += 1 }
     }
+    done
+}
+
+priv fn selection_controls(mut ui: UI, app: App, group: Selection, w: f64) needs { Mac } {
+    let t = ui.theme
+    let count = group.ids.len()
+    let done = group_done(app.store.board, group)
     // A sheet would prevent adding more cards to the selection in a narrow window.
     if !app.docked {
         Mac.glass(rect((ui.w - 620.0) / 2.0, ui.h - 80.0, 620.0, 62.0), 24.0, 0, 0)
@@ -41,7 +45,16 @@ priv fn selection_controls(mut ui: UI, app: App, group: Selection, w: f64) needs
         Mac.end()
         return
     }
-    let h = begin_details(mut ui, w, 0)
+    group_panel(mut ui, app, group, w)
+}
+
+priv fn group_panel(mut ui: UI, app: App, group: Selection, w: f64) needs { Mac } {
+    let t = ui.theme
+    let b = app.store.board
+    let positions = task_positions(b)
+    let count = group.ids.len()
+    let done = group_done(b, group)
+    let h = begin_details(mut ui, w, 0, !working(app))
     text(22.0, 20.0, w - 78.0, "$count selected", 22.0, t.text, BOLD)
     text(22.0, 52.0, w - 44.0, "${count - done} open  ·  $done done", 13.5, t.sub)
     icon_button(mut ui, w - 48.0, 14.0, 34.0, "xmark", "Clear selection", t.sub, .Dismiss, 13.0)
@@ -61,7 +74,7 @@ priv fn selection_controls(mut ui: UI, app: App, group: Selection, w: f64) needs
         icon(3.0, y + 4.0, 27.0, if task.done { "checkmark.circle.fill" } else { lane_icon(task.lane) },
             14.0, if task.done { tint(t, .Green) } else { tint(t, lane_color(task.lane)) }, MEDIUM)
         text(37.0, y + 8.0, inner - 78.0, task.title, 14.0, t.text, MEDIUM, if task.done { STRIKE } else { 0 })
-        text(37.0, y + 30.0, inner - 78.0, "${lane_name(task.lane)}  ·  ${list_name(b, task.list)}", 12.5, t.sub)
+        text(37.0, y + 30.0, inner - 78.0, "${if working(app) { group_name(plan_group(task)) } else { lane_name(task.lane) }}  ·  ${list_label(b, task.list)}", 12.5, t.sub)
         hit(mut ui, rect(0.0, y, inner - 39.0, 55.0), "Open ${task.title}", .Open(id))
         icon_button(mut ui, inner - 35.0, y + 12.0, 30.0, "minus.circle", "Deselect ${task.title}", t.faint, .Pick(id), 15.0)
     }

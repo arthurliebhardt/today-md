@@ -1,0 +1,57 @@
+namespace today
+
+test "merging a Swift backup adds tasks once and leaves existing tasks alone" {
+    provide { std.sys.Host } {
+        let data = read_file("../macos/ExampleBackup/today-md-eport-2026-03-22-0839/today-md-backup-2026-03-22-0839.json")?
+        let current = samples()
+        let merged = merge_backup(data, current)?
+        assert merged.tasks == 8 && merged.skipped == 0
+        assert merged.board.tasks.len() == current.tasks.len() + 8
+        for i in 0..current.tasks.len() { assert merged.board.tasks[i] == current.tasks[i] }
+        // Lists with the same name are shared instead of duplicated.
+        let names = Set.new<str>()
+        for item in merged.board.lists { assert names.insert(std.text.lower(item.name)) }
+        let again = merge_backup(data, merged.board)?
+        assert again.tasks == 0 && again.lists == 0 && again.skipped == 8 && again.board == merged.board
+        let next = merged.board.clone()
+        next.tasks[12].title = "Changed here"
+        assert merge_backup(data, next)?.tasks == 1
+    }
+}
+
+test "merging counts duplicate tasks and never imports calendar links" {
+    let current = empty_board()
+    let task = Task { title: "Same", ..new_task(current, .Inbox, .Today) }
+    current.tasks.push(task.clone())
+    current.next_id = 2
+    let other = current.clone()
+    other.tasks.push(Task { id: .{ raw: 2 }, ..task.clone() })
+    let start = parse_block_date("2026-12-30T09:15") ?? 0
+    other.tasks.push(Task { id: .{ raw: 3 }, title: "Linked", starred: true
+        block: .Some(TimeBlock { start, minutes: 30, key: "k", calendar: "c" }), ..task.clone() })
+    other.next_id = 4
+    let merged = merge_backup(std.json.encode(other), current)?
+    assert merged.skipped == 1 && merged.tasks == 2
+    let last = merged.board.tasks[2]
+    assert last.title == "Linked" && last.starred
+    assert last.block is .Some(block) && block.key.is_empty() && block.calendar.is_empty() && block.minutes == 30
+    let refused: Option<MergedBackup> = try merge_backup("{\"version\":9}", current)
+    assert refused.is_none()
+}
+
+test "a merge saves the previous board and undoes in one step" {
+    provide { std.sys.MemFs } {
+        let s = open_store("/workspace.json")?
+        let before = s.board.clone()
+        let saved = s.saved.clone()
+        let other = empty_board()
+        other.tasks.push(Task { title: "Imported", ..new_task(other, .Inbox, .Week) })
+        other.next_id = 2
+        let merged = merge_backup(std.json.encode(other), s.board)?
+        publish(mut s, merged.board.clone(), .Import)?
+        assert s.board.tasks.len() == 13 && read_file(recovery_path(s))? == saved
+        assert !note_path(s, s.board.tasks[12].id)?.is_empty()
+        undo(mut s)?
+        assert s.board == before
+    }
+}

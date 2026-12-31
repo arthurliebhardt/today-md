@@ -1,0 +1,167 @@
+namespace today
+
+priv fn work_app(path: str) -> App needs { Mac, std.sys.Fs } fails { StoreError } {
+    let app = blank_app(path)?
+    app.prefs.layout = .Workspace
+    app.store.clock = 1798350000
+    clock_update(mut app.planner, 20814 * DAY + 600)
+    move app
+}
+
+priv fn press(mut app: App, action: Intent, value: str = "", source: u64 = 0) needs { Mac, std.sys.Fs }
+    fails { StoreError, EditError } { act(mut app, action, source, value.clone())? }
+
+priv fn capture_text(mut app: App, value: str, write: bool = false) needs { Mac, std.sys.Fs } fails { StoreError, EditError } {
+    press(mut app, .Work(.Draft), value)?
+    press(mut app, .Work(.Add), "", if write { 1 } else { 0 })?
+}
+
+priv fn open_title(app: App) -> str { if app.editor is .Task(e) { e.draft.title.clone() } else { "" } }
+
+priv fn listed(app: App) -> Vec<str> needs { Mac } {
+    let rows: Vec<str> = []
+    for id in work_ids(app) { if task_index(app.store.board, id) is .Some(i) { rows.push(app.store.board.tasks[i].title.clone()) } }
+    move rows
+}
+
+test "a new Mac opens Workspace and a saved choice of view is kept" {
+    provide { std.sys.MemFs } {
+        let s = open_store("/workspace.json")?
+        assert preferences(s).layout == .Workspace
+        save(prefs_path(s), "{\"layout\":\"Board\"}")?
+        assert preferences(s).layout == .Board && preferences(s).list_width == 0
+    }
+}
+
+test "capture adds to the page, opens notes on request and reports tasks sent elsewhere" {
+    provide { Mac, std.sys.MemFs } {
+        let app = work_app("/a/workspace.json")?
+        press(mut app, .Work(.Draft), "First\nSecond 20m @next\n")?
+        assert work_hint(app) == "Return to add 2 tasks" && unfinished_work(app)
+        press(mut app, .Work(.Add))?
+        assert listed(app) == ["Second", "First"] && open_title(app) == "First" && app.focus == "add" && !unfinished_work(app)
+        capture_text(mut app, "Elsewhere @week")?
+        assert open_title(app) == "First" && work_hint(app) == "Added to This Week"
+        capture_text(mut app, "Write this @backlog", true)?
+        assert open_title(app) == "Write this" && app.focus == "notes" && app.workspace.page == .Backlog
+        assert work_hint(app).starts_with("Try")
+        press(mut app, .Work(.Page(.Logbook)))?
+        press(mut app, .Add(.Today))?
+        assert app.workspace.page == .Inbox && app.focus == "add"
+    }
+}
+
+test "keyboard steps, reordering, priorities and undo use the visible sections" {
+    provide { Mac, std.sys.MemFs } {
+        let app = work_app("/a/workspace.json")?
+        capture_text(mut app, "A\nB\nC\nD @next")?
+        assert listed(app) == ["D", "A", "B", "C"]
+        press(mut app, .Work(.Step(true)))?
+        assert open_title(app) == "B"
+        press(mut app, .Work(.Shift(false)))?
+        assert listed(app) == ["D", "B", "A", "C"] && open_title(app) == "B"
+        press(mut app, .Work(.Shift(true)))?
+        press(mut app, .Work(.Shift(true)))?
+        assert listed(app) == ["D", "A", "C", "B"]
+        press(mut app, .Work(.Shift(true)))?
+        assert listed(app) == ["D", "A", "C", "B"]
+        press(mut app, .Work(.Prioritize))?
+        assert listed(app) == ["D", "B", "A", "C"]
+        press(mut app, .Work(.Fold(.Later)))?
+        assert listed(app) == ["D", "B"]
+        press(mut app, .Undo)?
+        press(mut app, .Work(.Fold(.Later)))?
+        assert listed(app) == ["D", "A", "C", "B"]
+        press(mut app, .Work(.Finish))?
+        assert listed(app) == ["D", "A", "C", "B"] && app.store.board.tasks[1].done == false
+        press(mut app, .Work(.FoldDone))?
+        assert listed(app) == ["D", "A", "C"]
+        // Opening a hidden task brings its section back.
+        let id = app.workspace.current
+        assert id is .Some(b) && task_index(app.store.board, b) is .Some(i) && app.store.board.tasks[i].plan.completed == .Some(1798350000)
+        if id is .Some(b) { press(mut app, .Open(b))? }
+        assert listed(app) == ["D", "A", "C", "B"]
+    }
+}
+
+test "a drag moves the selection, keeps completion and clears a block only between lanes" {
+    provide { Mac, std.sys.MemFs } {
+        let app = work_app("/a/workspace.json")?
+        capture_text(mut app, "A\nB\nC")?
+        let ids = work_ids(app)
+        press(mut app, .Pick(ids[0]))?
+        press(mut app, .Pick(ids[1]))?
+        assert app.editor is .Group(_)
+        press(mut app, .Work(.Drop(.Next, .None)), "", ids[1].raw)?
+        assert [plan_group(t) for t in app.store.board.tasks if t.title != "C"] == [PlanGroup.Next, .Next]
+        press(mut app, .Dismiss)?
+        assert app.editor is .Task(_)
+        press(mut app, .Work(.DropDone), "", ids[0].raw)?
+        press(mut app, .Work(.Drop(.Inbox, .None)), "", ids[0].raw)?
+        assert task_index(app.store.board, ids[0]) is .Some(i) && app.store.board.tasks[i].done && plan_group(app.store.board.tasks[i]) == .Inbox
+    }
+}
+
+test "updates, estimates and follow-ups belong to the open task" {
+    provide { Mac, std.sys.MemFs } {
+        let app = work_app("/a/workspace.json")?
+        capture_text(mut app, "Parent")?
+        press(mut app, .Prose, "Plan the launch")?
+        press(mut app, .Work(.UpdateText), "Called the venue")?
+        press(mut app, .Work(.Record))?
+        press(mut app, .Work(.UpdateText), "Half an")?
+        let .Some(parent) = app.workspace.current else { assert false; return }
+        capture_text(mut app, "Other")?
+        assert unfinished_work(app)
+        press(mut app, .Open(parent))?
+        assert app.workspace.updates.get_cloned(parent.raw) == .Some("Half an")
+        press(mut app, .Work(.Revise(0)))?
+        press(mut app, .Work(.ReviseText), "Booked the venue")?
+        press(mut app, .Work(.SaveRevision))?
+        press(mut app, .Work(.Estimate(.Some(45))))?
+        press(mut app, .Step, "Send invites")?
+        press(mut app, .AddStep)?
+        let .Task(e) = app.editor else { assert false; return }
+        assert e.draft.note == "Plan the launch\n- [ ] Send invites\n\n## Work log\n\n- 2026-12-27T05:40:00Z Booked the venue"
+        assert e.draft.plan.minutes == .Some(45) && app.workspace.revising.is_none()
+        assert open_store(app.store.path)?.board == app.store.board
+        apply(mut app.store, .Capture([CaptureDraft { title: "Child", group: .Inbox, source: .Some(parent) }]))?
+        press(mut app, .Work(.Page(.Logbook)))?
+        assert app.editor is .None && logbook(app.store.board).len() == 1
+        press(mut app, .Open(parent))?
+        assert app.workspace.page == .Today && open_title(app) == "Parent"
+    }
+    assert follow_title("- [ ] Call Mia") == "Call Mia" && follow_title("## Next steps\nand more") == "Next steps and more"
+    assert follow_title("- Bullet") == "Bullet" && follow_title("#tag stays") == "#tag stays"
+}
+
+test "sheets and deletions return to a task" {
+    provide { Mac, std.sys.MemFs } {
+        let app = work_app("/a/workspace.json")?
+        capture_text(mut app, "A\nB")?
+        press(mut app, .Settings)?
+        assert app.editor is .Settings
+        press(mut app, .CloseTask)?
+        assert open_title(app) == "A"
+        let .Some(id) = app.workspace.current else { assert false; return }
+        apply(mut app.store, .Delete(id))?
+        refresh_task(mut app)
+        press(mut app, .FolderSync)?
+        press(mut app, .CloseTask)?
+        assert open_title(app) == "B"
+        press(mut app, .Layout(.Board))?
+        assert open_title(app) == "B"
+        dismiss(mut app)
+        press(mut app, .Undo)?
+        assert app.editor is .None && app.store.board.tasks.len() == 2
+        press(mut app, .Scope(.Completed))?
+        press(mut app, .Layout(.Workspace))?
+        assert app.scope == .All && open_title(app) == "B"
+    }
+}
+
+test "list widths follow the window until they are dragged" {
+    assert list_pane_width(750.0, 0) == 324.0 && list_pane_width(1000.0, 0) == 405.0 && list_pane_width(1400.0, 0) == 490.0
+    assert list_pane_width(1200.0, 550) == 550.0 && list_pane_width(820.0, 550) == 820.0 - GUTTER - PAGE_MIN
+    assert work_list_width(1200.0, 634) == 550 && work_list_width(1200.0, 1190) == 280
+}

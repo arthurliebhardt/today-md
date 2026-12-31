@@ -3,18 +3,21 @@ namespace today
 // A task's portable export has no local identity. The live archive adds one
 // so changing the title or renaming the file cannot create another task.
 priv fn archive_name(task: Task) -> str {
+    "${note_slug(task.title, 96, "task")}--${task.id.raw}.md"
+}
+
+priv fn note_slug(title: str, limit: u64, fallback: str) -> str {
     let name = ""
     let separator = false
-    for ch in std.text.lower(task.title).chars() {
-        if name.len() >= 96 { break }
+    for ch in std.text.lower(title).chars() {
+        if name.len() >= limit { break }
         if (ch >= 97 && ch <= 122) || (ch >= 48 && ch <= 57) || ch >= 128 {
             if separator && !name.is_empty() { name.push("-") }
             name.push(std.text.from_scalar(ch))
             separator = false
         } else { separator = true }
     }
-    if name.is_empty() { name = "task" }
-    "$name--${task.id.raw}.md"
+    if name.is_empty() { fallback.clone() } else { move name }
 }
 
 priv fn fingerprint(value: view str) -> str {
@@ -30,6 +33,9 @@ priv struct Document {
     starred: Option<bool> = .None
     start: Option<u64> = .None
     minutes: Option<u64> = .None
+    placement: Option<Placement> = .None
+    estimate: Option<u64> = .None
+    completed: Option<u64> = .None
     header: str = ""
     newline: str = "\n"
     gap: bool = true
@@ -70,7 +76,8 @@ priv fn note_key(line: view str) -> str {
     let .Ok(end) = try line.find(":") else { return "" }
     match line[..end] {
         "today_md_id" | "title" | "list" | "lane" | "done" | "starred" |
-        "today_md_start" | "today_md_minutes" => line[..end].clone()
+        "today_md_start" | "today_md_minutes" |
+        "workspace_group" | "estimate_minutes" | "completed_at" => line[..end].clone()
         _ => ""
     }
 }
@@ -104,6 +111,19 @@ priv fn parse_properties(mut doc: Document) fails { StoreError } {
             "today_md_minutes" => {
                 let minutes = std.num.parse_u64(value) ?? 0u64
                 doc.minutes = .Some(minutes)
+            }
+            "workspace_group" => {
+                let .Some(placement) = parse_placement(std.text.lower(value)) else { fail .InvalidNote }
+                doc.placement = .Some(placement)
+            }
+            "estimate_minutes" => {
+                let minutes = std.num.parse_u64(value) ?? 0u64
+                if !valid_estimate(minutes) { fail .InvalidNote }
+                doc.estimate = .Some(minutes)
+            }
+            "completed_at" => {
+                let .Some(at) = log_time(value) else { fail .InvalidNote }
+                doc.completed = .Some(at)
             }
             _ => {}
         }
@@ -147,6 +167,9 @@ priv fn property_line(key: str, b: Board, task: Task) -> str {
         "starred" => "starred: ${task.starred}"
         "today_md_start" => if task.block is .Some(block) { "today_md_start: \"${block_date(block.start)}\"" } else { "" }
         "today_md_minutes" => if task.block is .Some(block) { "today_md_minutes: ${block.minutes}" } else { "" }
+        "workspace_group" => if task.plan.placement is .Some(p) { "workspace_group: ${placement_key(p)}" } else { "" }
+        "estimate_minutes" => if task.plan.minutes is .Some(n) { "estimate_minutes: $n" } else { "" }
+        "completed_at" => if task.plan.completed is .Some(at) { "completed_at: \"${log_stamp(at)}\"" } else { "" }
         _ => ""
     }
 }
@@ -161,7 +184,21 @@ priv fn property_matches(key: str, doc: Document, b: Board, task: Task) -> bool 
         "starred" => doc.starred == .Some(task.starred)
         "today_md_start" => task.block is .Some(block) && doc.start == .Some(block.start)
         "today_md_minutes" => task.block is .Some(block) && doc.minutes == .Some(block.minutes)
+        "workspace_group" => doc.placement == task.plan.placement
+        "estimate_minutes" => doc.estimate == task.plan.minutes
+        "completed_at" => doc.completed == task.plan.completed
         _ => true
+    }
+}
+
+// These properties exist only while the task has a value for them.
+priv fn property_absent(key: str, task: Task) -> bool {
+    match key {
+        "today_md_start" | "today_md_minutes" => task.block.is_none()
+        "workspace_group" => task.plan.placement.is_none()
+        "estimate_minutes" => task.plan.minutes.is_none()
+        "completed_at" => task.plan.completed.is_none()
+        _ => false
     }
 }
 
@@ -173,15 +210,16 @@ priv fn render_document(doc: Document, b: Board, task: Task) -> str {
     for row in doc.header.lines() {
         if row.starts_with("today_md_format:") { format = true }
         let key = note_key(row)
-        if task.block.is_none() && (key == "today_md_start" || key == "today_md_minutes") { continue }
+        if property_absent(key, task) { continue }
         if !key.is_empty() { let _ = existing.insert(key.clone()) }
         if property_matches(key, doc, b, task) { out.push(row) }
         else { out.push(property_line(key, b, task)) }
         out.push(nl)
     }
     if !format { out.push("today_md_format: 2$nl") }
-    for key in ["today_md_id", "title", "list", "lane", "starred", "done", "today_md_start", "today_md_minutes"] {
-        if task.block.is_none() && (key == "today_md_start" || key == "today_md_minutes") { continue }
+    for key in ["today_md_id", "title", "list", "lane", "starred", "done", "today_md_start", "today_md_minutes",
+        "workspace_group", "estimate_minutes", "completed_at"] {
+        if property_absent(key, task) { continue }
         if !existing.contains(key) {
             out.push(property_line(key, b, task))
             out.push(nl)
@@ -230,6 +268,13 @@ priv fn import_document(mut b: Board, doc: Document, name: str, existing: Option
             task.block = .Some(TimeBlock { start, minutes })
         }
     } else if doc.id.is_some() { task.block = .None }
+    // Removing a property clears it. A completion made in another editor has
+    // no time of its own, so an unchanged task keeps the one it has.
+    if doc.id.is_some() || existing.is_none() {
+        task.plan.placement = doc.placement
+        task.plan.minutes = doc.estimate
+    }
+    if doc.completed.is_some() { task.plan.completed = doc.completed }
     task.note = doc.body.clone()
     if existing is .Some(i) {
         if task != b.tasks[i] {

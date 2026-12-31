@@ -1,0 +1,50 @@
+namespace today
+
+test "an exported backup restores every task in place, including plans and time blocks" {
+    provide { Mac, std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/out")?
+        let app = blank_app("/a/workspace.json")?
+        app.store.clock = 1798350000
+        apply(mut app.store, .SaveList(Project { name: "Recipes", icon: .Food, color: .Green, ..new_list(app.store.board) }))?
+        let list = app.store.board.lists[0].id
+        let parent = add_task(mut app, "Parent", .Backlog, "- [x] Done step")?
+        apply(mut app.store, .Capture([
+            CaptureDraft { title: "Follow up", group: .Inbox, list: .Some(list), minutes: .Some(25), source: .Some(parent) },
+            CaptureDraft { title: "Later", group: .Later }]))?
+        apply(mut app.store, .Complete(app.store.board.tasks[2].id))?
+        let start = parse_block_date("2026-12-30T09:15") ?? 0
+        let task = app.store.board.tasks[0].clone()
+        task.starred = true
+        task.block = .Some(TimeBlock { start, minutes: 45, calendar: "c", key: "k" })
+        apply(mut app.store, .SaveTask(move task))?
+        let ids = identify(app.store.board, mut app.sync.state.ids)
+        let folder = write_export("/out", app.store.board, ids, 20814 * DAY + 610)?
+        assert folder == "/out/today-md-export-2026-12-27-1010"
+        assert write_export("/out", app.store.board, ids, 20814 * DAY + 610)? == "$folder-2"
+        let files = std.sys.Fs.list("$folder/today-md-backup-2026-12-27-1010-markdown")?
+        assert files.len() == 3
+        for file in files {
+            let note = read_file("$folder/today-md-backup-2026-12-27-1010-markdown/${file.name}")?
+            assert !note.contains("today_md_baseline") && note.starts_with("---\ntask_id: ")
+        }
+        let data = read_file("$folder/today-md-backup-2026-12-27-1010.json")?
+        let before = stamped(app.store.board, ids)
+        let restored = restore_board(data, before)?
+        for old in before.tasks {
+            let .Some(i) = task_index(restored, old.id) else { assert false; return }
+            let next = restored.tasks[i]
+            assert next.title == old.title && next.lane == old.lane && next.note == old.note && next.done == old.done
+            assert next.plan == old.plan && next.created == old.created && next.starred == old.starred
+            // The calendar link belongs to this workspace, so it survives.
+            assert next.block == old.block && next.list == old.list
+        }
+        assert restored.lists[0].icon == .Food && restored.lists[0].name == "Recipes"
+        // Elsewhere the same file never carries calendar access.
+        let away = import_board(data)?
+        assert away.tasks.find({ t => t.title == "Parent" }) is .Some(t) && t.block is .Some(block) && block.key.is_empty()
+        let merged = merge_backup(data, empty_board())?
+        let child = merged.board.tasks.find({ t => t.title == "Follow up" })
+        let origin = merged.board.tasks.find({ t => t.title == "Parent" })
+        assert child is .Some(c) && origin is .Some(o) && c.plan.source == .Some(o.id) && c.created == .Some(1798350000)
+    }
+}

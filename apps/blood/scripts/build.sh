@@ -1,8 +1,10 @@
 #!/bin/bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
-if [[ "$(uname -sm)" != 'Darwin arm64' ]] || (( $(sw_vers -productVersion | cut -d. -f1) < 26 )); then
-    echo "Today MD needs macOS 26 or newer on Apple silicon." >&2
+# The app runs on Apple silicon and Intel Macs. Building it needs the pinned
+# Apple silicon compiler and an SDK that knows about Liquid Glass.
+if [[ "$(uname -sm)" != 'Darwin arm64' ]] || (( $(xcrun --sdk macosx --show-sdk-version | cut -d. -f1) < 26 )); then
+    echo "Building Today MD needs an Apple silicon Mac with the macOS 26 SDK or newer." >&2
     exit 1
 fi
 
@@ -12,8 +14,19 @@ stage=$(mktemp -d .build/bundle.XXXXXX)
 trap 'rm -rf "$stage"' EXIT
 contents="$stage/Today MD.app/Contents"
 mkdir -p "$contents/MacOS" "$contents/Resources"
-bash scripts/blood.sh build today.main -o "$contents/MacOS/TodayMD" "$@"
 cp assets/Info.plist "$contents/"
+export MACOSX_DEPLOYMENT_TARGET
+MACOSX_DEPLOYMENT_TARGET=$(plutil -extract LSMinimumSystemVersion raw assets/Info.plist)
+bash scripts/blood.sh --print-path >/dev/null
+# Separate stores let both slices compile at the same time.
+slices=() jobs=()
+for arch in ${TODAY_MD_ARCHS:-arm64 x64}; do
+    bash scripts/blood.sh --db "$PWD/.build/store-$arch" build today.main --target "macos-$arch" -o "$stage/TodayMD-$arch" "$@" &
+    jobs+=($!)
+    slices+=("$stage/TodayMD-$arch")
+done
+for job in "${jobs[@]}"; do wait "$job"; done
+/usr/bin/lipo -create "${slices[@]}" -output "$contents/MacOS/TodayMD"
 cp assets/Daybreak.png assets/BlueHour.png "$contents/Resources/"
 if [[ ! -f .build/AppIcon.icns || assets/AppIcon.svg -nt .build/AppIcon.icns ]]; then
     icons="$stage/TodayMD.iconset"

@@ -207,3 +207,47 @@ test "all-day overlap remains inspectable on each affected day" {
     assert all_day_rows(slots, 20817).len() == 4 && all_day_rows(slots, 20818).len() == 4
     assert all_day_rows(slots, 20819).is_empty()
 }
+
+test "Swift time blocks link to matching open tasks once and never replace another time" {
+    let b = empty_board()
+    let ids = ["aaaaaaaa-0000-4000-8000-000000000001", "aaaaaaaa-0000-4000-8000-000000000002", "aaaaaaaa-0000-4000-8000-000000000003", "aaaaaaaa-0000-4000-8000-000000000004"]
+    for i in 0..4u64 {
+        b.tasks.push(Task { title: "Task $i", swift_id: ids[i].clone(), ..new_task(b, .All, .Backlog) })
+        b.next_id += 1
+    }
+    let day = 20817u64 * DAY
+    b.tasks[1].done = true
+    b.tasks[2].block = .Some(.{ start: day + 600, minutes: 30 })
+    b.tasks[3].block = .Some(.{ start: day + 660, minutes: 60 })
+    let row = SwiftBlock { identifier: "e", calendar: "cal", task: std.text.upper(ids[0]), title: "Event title", start: day + 900, end: day + 960 }
+    let rows = [
+        row.clone(), SwiftBlock { identifier: "past", start: day + 60, end: day + 120, ..row.clone() },
+        SwiftBlock { identifier: "first", start: day + 700, end: day + 730, ..row.clone() },
+        SwiftBlock { identifier: "done", task: ids[1].clone(), ..row.clone() },
+        SwiftBlock { identifier: "other", task: ids[2].clone(), ..row.clone() },
+        SwiftBlock { identifier: "same", task: ids[3].clone(), start: day + 660, end: day + 720, ..row.clone() },
+        SwiftBlock { identifier: "unknown", task: "aaaaaaaa-0000-4000-8000-000000000009", ..row.clone() }]
+    let all: Vec<SwiftBlock> = [r.clone() for r in rows]
+    let plan = plan_adoptions(b, all, day + 480)
+    assert plan.len() == 2
+    assert plan[0].record.identifier == "same" && plan[0].task == b.tasks[3].id
+    assert plan[1].record.identifier == "first" && plan[1].record.title == "Event title" && plan[1].record.block.minutes == 30
+}
+
+test "a new calendar event describes its task and later edits leave that text alone" {
+    let b = empty_board()
+    let list = new_list(b)
+    list.name = "Work"
+    b.next_id += 1
+    let id = list.id
+    b.lists.push(move list)
+    b.tasks.push(Task { title: "Write", list: .Some(id), note: "Bring the outline\n", block: .Some(.{ start: 20817 * DAY + 600, minutes: 30, calendar: "c", key: "k" })
+        ..new_task(b, .All, .Week) })
+    let book = LinkBook {}
+    let first = changed_links(b, book, "me")
+    assert first.len() == 1 && first[0].notes == "List: Work\nLane: This Week\n\nBring the outline"
+    let saved = linked_blocks(b)
+    b.tasks[0].title = "Rewrite"
+    let second = changed_links(b, saved, "me")
+    assert second.len() == 1 && second[0].notes.is_empty() && second[0].old.is_some()
+}

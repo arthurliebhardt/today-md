@@ -9,7 +9,7 @@ priv enum CaptureOption { MenuBar, Shortcut, Edge }
 @derive(Copy, Eq)
 priv enum CaptureAction {
     Menu, Quick, Preview, Dismiss, Cancel, Title, Create, ChooseList, Pick(Option<ListId>)
-    Complete(TaskId), Open(TaskId), Workspace, Quit
+    Complete(TaskId), Open(TaskId), Workspace, Sync, Quit
 }
 
 priv struct Capture {
@@ -127,7 +127,7 @@ priv fn capture_action(mut app: App, action: CaptureAction, move value: str)
             let selected_task = app.store.board.tasks[i].clone()
             app.capture.kind = .Hidden
             select_scope(mut app, .All)
-            app.editor = .Task(task_editor(move selected_task, .Details))
+            open_task(mut app, selected_task.id)?
             app.error = ""
             Mac.workspace(1)
         }
@@ -135,6 +135,17 @@ priv fn capture_action(mut app: App, action: CaptureAction, move value: str)
             app.capture.kind = .Hidden
             Mac.workspace(1)
         }
+        // A problem needs a decision in the main window. Otherwise just sync.
+        .Sync => if sync_attention(app) {
+            if app.editor is .List(_) | .Schedule(_) || (app.editor is .Task(e) && e.mode == .New) {
+                app.capture.error = "Finish your open draft in Today MD first."
+                return
+            }
+            save_edits(mut app, true)?
+            app.capture.kind = .Hidden
+            app.editor = .FolderSync
+            Mac.workspace(1)
+        } else { Mac.sync_after(0.0) }
         .Quit => Mac.quit()
         .ChooseList => fail .Invalid
     }

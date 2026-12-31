@@ -56,6 +56,18 @@ static BOOL editable(EKEvent *event) {
         !event.isDetached && !event.isAllDay;
 }
 
+// Matches the sections that TodayMdCalendarService writes into event notes.
+static NSString *swiftTask(EKEvent *event) {
+    NSString *notes = event.hasNotes ? event.notes : nil;
+    if (![notes containsString:@"Created from today-md"]) return nil;
+    for (NSString *line in [notes componentsSeparatedByCharactersInSet:NSCharacterSet.newlineCharacterSet]) {
+        if (![line hasPrefix:@"Task ID: "]) continue;
+        NSString *raw = [[line substringFromIndex:9] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+        return [[NSUUID alloc] initWithUUIDString:raw].UUIDString.lowercaseString;
+    }
+    return nil;
+}
+
 static NSDictionary *eventInfo(EKEvent *event, NSString *owner) {
     NSInteger start = localMinute(event.startDate), end = localMinute(event.endDate);
     if (start < 0 || end < 0 || event.status == EKEventStatusCanceled) return nil;
@@ -214,6 +226,21 @@ static BOOL matches(EKEvent *event, NSDictionary *record) {
         localMinute(event.endDate) == [b[@"start"] integerValue]+[b[@"minutes"] integerValue];
 }
 
+- (NSData *)swiftBlocksFrom:(uint64_t)today {
+    NSMutableArray *rows = [NSMutableArray array];
+    if (!_stopped && [EKEventStore authorizationStatusForEntityType:EKEntityTypeEvent] == EKAuthorizationStatusFullAccess) {
+        if (!_writer) _writer = [[EKEventStore alloc] init];
+        for (EKEvent *event in fetch(_writer,(NSInteger)today,366,[_writer calendarsForEntityType:EKEntityTypeEvent])) {
+            NSString *task = swiftTask(event);
+            if (!task || event.URL || !editable(event) || !event.eventIdentifier.length) continue;
+            NSInteger start = localMinute(event.startDate), end = localMinute(event.endDate);
+            if (start < 0 || end <= start) continue;
+            [rows addObject:@{@"identifier":event.eventIdentifier, @"calendar":event.calendar.calendarIdentifier,
+                @"task":task, @"title":event.title ?: @"", @"start":@(start), @"end":@(end)}];
+        }
+    }
+    return jsonData(@{@"events":rows});
+}
 - (NSData *)applyChange:(NSData *)data {
     if (_stopped || [EKEventStore authorizationStatusForEntityType:EKEntityTypeEvent] != EKAuthorizationStatusFullAccess) {
         return failure(@"Allow Calendar access to update this block.");
@@ -226,6 +253,21 @@ static BOOL matches(EKEvent *event, NSDictionary *record) {
     NSString *url = marker(request[@"owner"], b[@"key"]);
     if (!url.length) return failure(@"Could not identify the calendar block.");
     EKEvent *event = nil;
+    NSString *adopt = request[@"adopt"];
+    if (adopt.length) {
+        event = next ? [_writer eventWithIdentifier:next[@"identifier"]] : nil;
+        if (!event || event.URL || !editable(event) || ![swiftTask(event) isEqualToString:adopt] || !matches(event,next)) {
+            return failure(@"This event changed in Calendar. Refresh before linking.");
+        }
+        // Only add the link. The Swift app's notes stay in the event.
+        event.URL = [NSURL URLWithString:url];
+        NSError *problem = nil;
+        if (![_writer saveEvent:event span:EKSpanThisEvent commit:YES error:&problem]) {
+            [_writer reset];
+            return failure(@"Calendar could not link the block.");
+        }
+        return jsonData(@{@"ok":@YES,@"identifier":event.eventIdentifier});
+    }
     if (old) {
         event = [_writer eventWithIdentifier:old[@"identifier"]];
         if (!event || ![event.URL.absoluteString isEqualToString:url] || !editable(event)) {
@@ -257,6 +299,8 @@ static BOOL matches(EKEvent *event, NSDictionary *record) {
         }
         event = [EKEvent eventWithEventStore:_writer];
         event.URL = [NSURL URLWithString:url];
+        NSString *notes = request[@"notes"];
+        if (notes.length) event.notes = notes;
     }
     event.calendar = calendar;
     event.title = next[@"title"];

@@ -41,7 +41,13 @@ priv struct BlockSpec {
 
 priv extern service Mac {
     fn open(width: f64, height: f64, min_width: f64, min_height: f64) = "td_open"
-    fn next(idle: u64, refresh: u64) -> Event = "td_next"
+    fn next(idle: u64, refresh: u64, sync: u64) -> Event = "td_next"
+    fn watch_sync(path: [u8]) = "td_watch_sync"
+    fn sync_after(seconds: f64) = "td_sync_after"
+    fn unix_time() -> u64 = "td_unix_time"
+    fn civil_minute(seconds: u64) -> u64 = "td_civil_minute"
+    fn typing() -> u64 = "td_typing"
+    fn folder(message: [u8], prompt: [u8]) -> u64 = "td_folder"
     fn watch_archive(path: [u8]) = "td_watch_archive"
     fn integrations(bindings: CaptureBindings, menu: u64, shortcut: u64, hover: u64) -> u64 = "td_integrations"
     fn stop_capture() = "td_stop_capture"
@@ -49,6 +55,9 @@ priv extern service Mac {
     fn capture_finish(mode: u64, focus: u64) = "td_capture_finish"
     fn workspace(show: u64) = "td_workspace"
     fn quit() = "td_quit"
+    fn updates() -> u64 = "td_updates"
+    fn change_updates(action: u64) = "td_change_updates"
+    fn version() -> u64 = "td_version"
     fn toggle(frame: Rect, label: [u8], checked: u64, token: u64) = "td_switch"
     fn open_folder(path: [u8]) = "td_open_folder"
     fn obsidian(path: [u8]) -> u64 = "td_obsidian"
@@ -66,12 +75,14 @@ priv extern service Mac {
     fn scroll_top() = "td_scroll_top"
     fn local_minute() -> u64 = "td_local_minute"
     fn valid_time(start: u64, minutes: u64) -> u64 = "td_valid_time"
-    fn uuid() -> u64 = "td_uuid"
+    fn uuid(mut dest: [u8]) = "td_uuid"
     fn meeting_link(url: [u8]) = "td_meeting_link"
     fn calendar_privacy() = "td_calendar_privacy"
     fn stop_calendar() = "td_stop_calendar"
     fn query_calendar(request: [u8], changed: u64, feed: u64) = "td_query_calendar"
     fn write_calendar(change: [u8]) -> u64 = "td_write_calendar"
+    fn swift_blocks(today: u64) -> u64 = "td_swift_blocks"
+    fn swift_archive(path: [u8]) -> u64 = "td_swift_archive"
     fn plan_clock(tick: u64, active: u64) = "td_plan_clock"
     fn week_grid(frame: Rect, spec: GridSpec, scroll: u64) = "td_week_grid"
     fn week_block(frame: Rect, spec: BlockSpec, label: [u8], time: [u8]) = "td_week_block"
@@ -96,6 +107,7 @@ priv extern service Mac {
     fn shortcut(key: [u8], token: u64, notes: u64) = "td_shortcut"
     fn popup() -> u64 = "td_popup"
     fn alert(title: [u8], message: [u8], confirm: [u8]) -> u64 = "td_alert"
+    fn choose(title: [u8], message: [u8], first: [u8], second: [u8]) -> u64 = "td_choose"
     fn file(name: [u8], extension: [u8]) -> u64 = "td_file"
     fn reveal(path: [u8]) = "td_reveal"
 }
@@ -103,6 +115,12 @@ priv extern service Mac {
 priv fn payload(length: u64) -> str needs { Mac } {
     let buf = Vec.filled<u8>(length, 0)
     Mac.copy(mut buf)
+    buf.view_of().to_str() ?? ""
+}
+
+priv fn new_uuid() -> str needs { Mac } {
+    let buf = Vec.filled<u8>(36, 0)
+    Mac.uuid(mut buf)
     buf.view_of().to_str() ?? ""
 }
 

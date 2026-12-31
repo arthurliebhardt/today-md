@@ -29,7 +29,7 @@ priv fn footer(mut ui: UI, w: f64, h: f64, label: str, remove: Option<Intent>, e
 
 priv fn list_sheet(mut ui: UI, app: App, p: Project) needs { Mac } {
     let w = 502.0
-    let h = 394.0
+    let h = 436.0
     Mac.sheet(w, h)
     list_fields(mut ui, app, p, w, h)
     Mac.end()
@@ -54,14 +54,17 @@ priv fn list_fields(mut ui: UI, app: App, p: Project, w: f64, h: f64) needs { Ma
         hit(mut ui, rect(x, 178.0, 38.0, 38.0), names[i], .PickColor(c), 19.0)
     }
     text(28.0, 237.0, 200.0, "Icon", 13.5, t.sub, SEMI)
-    let icons = [Symbol.Folder, .Case, .Person, .House, .Plane, .Brush, .Heart, .Book, .Leaf, .Code]
-    let labels = ["Folder", "Work", "Personal", "Home", "Travel", "Design", "Heart", "Reading", "Plant", "Code"]
+    let icons = [Symbol.Folder, .Checklist, .Case, .Person, .House, .Calendar, .Book, .Study, .Heart, .Star, .Bolt,
+        .Cart, .Food, .Leaf, .Music, .Game, .Gym, .Plane, .Tag, .Palette, .Brush, .Code]
+    let labels = ["Folder", "Checklist", "Work", "Personal", "Home", "Calendar", "Reading", "Study", "Health", "Star", "Urgent",
+        "Shopping", "Food", "Nature", "Music", "Games", "Fitness", "Travel", "Tag", "Creative", "Design", "Code"]
     for i in 0..icons.len() {
         let s = icons[i]
-        let x = 27.0 + i.to_f64() * 45.0
+        let x = 26.0 + (i % 11).to_f64() * 41.0
+        let y = 262.0 + (i / 11).to_f64() * 43.0
         let color = if s == p.icon { tint(t, p.color) } else { t.sub }
-        if s == p.icon { fill(rect(x, 264.0, 38.0, 38.0), 12.0, t.control) }
-        icon_button(mut ui, x, 264.0, 38.0, symbol(s), labels[i], color, .PickIcon(s), 18.0)
+        if s == p.icon { fill(rect(x, y, 38.0, 38.0), 12.0, t.control) }
+        icon_button(mut ui, x, y, 38.0, symbol(s), labels[i], color, .PickIcon(s), 18.0)
     }
     let remove: Option<Intent> = if fresh { .None } else { .Some(.RemoveList(p.id)) }
     footer(mut ui, w, h, if fresh { "Create List" } else { "Save" }, remove, app.error)
@@ -77,7 +80,7 @@ priv fn settings_link(mut ui: UI, y: f64, icon_name: str, title: str, intent: In
 
 priv fn settings_sheet(mut ui: UI, app: App) needs { Mac } {
     let w = 508.0
-    let h = 488.0
+    let h = 527.0
     Mac.sheet(w, h)
     settings_fields(mut ui, app, w, h)
     Mac.end()
@@ -86,7 +89,9 @@ priv fn settings_sheet(mut ui: UI, app: App) needs { Mac } {
 priv fn settings_fields(mut ui: UI, app: App, w: f64, h: f64) needs { Mac } {
     let t = ui.theme
     sheet_header(mut ui, w, "Settings")
-    text(28.0, 65.0, w - 56.0, "Appearance", 13.5, t.sub, SEMI)
+    text(28.0, 65.0, 200.0, "Appearance", 13.5, t.sub, SEMI)
+    text(293.0, 65.0, 185.0, "Updates…", 13.0, t.accent, MEDIUM, RIGHT)
+    hit(mut ui, rect(396.0, 56.0, 86.0, 30.0), "Updates", .Updates)
     fill(rect(28.0, 89.0, 452.0, 40.0), 20.0, t.control)
     let choices = [Appearance.System, .Light, .Dark]
     let names = ["System", "Light", "Dark"]
@@ -101,14 +106,16 @@ priv fn settings_fields(mut ui: UI, app: App, w: f64, h: f64) needs { Mac } {
     text(293.0, 143.0, 185.0, "Calendar settings…", 13.0, t.accent, MEDIUM, RIGHT)
     hit(mut ui, rect(306.0, 134.0, 176.0, 32.0), "Calendar settings", .Plan(.Settings))
     let has_samples = app.store.board.tasks.any { task => task.sample }
-    Mac.panel(rect(28.0, 168.0, 452.0, if has_samples { 273.0 } else { 234.0 }), .{ fill: t.control, radius: 16.0 })
+    Mac.panel(rect(28.0, 168.0, 452.0, if has_samples { 312.0 } else { 273.0 }), .{ fill: t.control, radius: 16.0 })
     settings_link(mut ui, 0.0, "menubar.rectangle", "Menu Bar & Quick Add…", .CaptureSettings)
     settings_link(mut ui, 39.0, "folder", "Open Markdown Archive", .ShowArchive)
-    settings_link(mut ui, 78.0, "doc.text", "Export Markdown…", .Markdown)
-    settings_link(mut ui, 117.0, "square.and.arrow.up", "Export Backup…", .Export)
-    settings_link(mut ui, 156.0, "square.and.arrow.down", "Restore Backup…", .Import)
-    settings_link(mut ui, 195.0, "internaldrive", "Show Data in Finder", .Reveal)
-    if has_samples { settings_link(mut ui, 234.0, "eraser", "Remove Sample Tasks…", .ClearSamples) }
+    settings_link(mut ui, 78.0, "arrow.triangle.2.circlepath", "Folder Sync…", .FolderSync)
+    text(330.0, 90.0, 82.0, sync_label(app), 13.0, if sync_attention(app) { tint(t, .Coral) } else { t.sub }, MEDIUM, RIGHT)
+    settings_link(mut ui, 117.0, "doc.text", "Export Markdown…", .Markdown)
+    settings_link(mut ui, 156.0, "square.and.arrow.up", "Export Backup…", .Export)
+    settings_link(mut ui, 195.0, "square.and.arrow.down", "Import Backup…", .Import)
+    settings_link(mut ui, 234.0, "internaldrive", "Show Data in Finder", .Reveal)
+    if has_samples { settings_link(mut ui, 273.0, "eraser", "Remove Sample Tasks…", .ClearSamples) }
     Mac.end()
     let count = app.store.archive.records.len()
     let status = if app.store.archive_issue.is_some() { "Archive paused. Click to retry." }

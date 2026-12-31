@@ -92,7 +92,8 @@ priv fn note_revision(b: Board, task: Task) -> str {
 
 priv fn unchanged(before: Board, old: Task, after: Board, task: Task) -> bool {
     if old.title != task.title || old.done != task.done || old.starred != task.starred ||
-        old.lane != task.lane || old.list != task.list || old.note != task.note ||
+        old.lane != task.lane || old.plan.placement != task.plan.placement || old.plan.minutes != task.plan.minutes ||
+        old.plan.completed != task.plan.completed || old.list != task.list || old.note != task.note ||
         !same_schedule(old.block, task.block) { return false }
     if task.list.is_none() { return true }
     let .Some(a) = project(before, old.list) else { return false }

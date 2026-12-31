@@ -54,6 +54,7 @@ priv fn selection_ids(app: App) -> Vec<TaskId> {
 priv fn visible_ids(app: App, lane_only: bool) -> Vec<TaskId> needs { Mac } {
     let b = app.store.board
     let ids: Vec<TaskId> = []
+    if working(app) { return work_ids(app) }
     if app.prefs.layout == .Planner {
         if !app.planner.shelf { return move ids }
         let rows = visible(b, app.scope, app.query)
@@ -123,6 +124,7 @@ priv fn extend_selection(mut app: App, id: TaskId, range: bool) needs { Mac } fa
 priv enum Batch {
     Status(bool)
     Move(Lane, Option<TaskId>, bool)
+    Plan(PlanGroup, Option<TaskId>)
     Assign(Option<ListId>)
     Delete
 }
@@ -164,30 +166,50 @@ priv fn edit_many(mut b: Board, ids: Vec<TaskId>, action: Batch) fails { EditErr
         .Delete => b.tasks.retain { task => !picked.contains(task.id.raw) }
         .Move(lane, before, done) => {
             if before is .Some(id) && picked.contains(id.raw) { return }
-            if before is .Some(id) && !positions.contains(id.raw) { fail .Missing }
-            // Plan with IDs, then swap rows in the store's working copy. A
-            // drag should not allocate another copy of every Markdown note.
-            let order = Vec.with_capacity<TaskId>(b.tasks.len())
-            for task in b.tasks {
-                if picked.contains(task.id.raw) { continue }
-                if before == .Some(task.id) { order.append_copy(ids) }
-                order.push(task.id)
-            }
-            if before.is_none() { order.append_copy(ids) }
-            for i in indices {
-                if b.tasks[i].lane != lane { b.tasks[i].block = .None }
-                b.tasks[i].lane = lane
-                b.tasks[i].done = done
-                b.tasks[i].sample = false
-            }
-            for i in 0..order.len() {
-                if b.tasks[i].id == order[i] { continue }
-                let .Some(j) = positions.get_cloned(order[i].raw) else { fail .Missing }
-                b.tasks.swap(i, j)
-                positions.insert(b.tasks[j].id.raw, j)
-                positions.insert(order[i].raw, i)
+            reorder(mut b, ids, positions, before)?
+            for task in mut b.tasks {
+                if !picked.contains(task.id.raw) { continue }
+                if task.lane != lane { task.block = .None }
+                task.lane = lane
+                task.done = done
+                task.sample = false
             }
         }
+        // Planning keeps completion, and keeps the block within a lane.
+        .Plan(group, before) => {
+            if before is .Some(id) && picked.contains(id.raw) { return }
+            reorder(mut b, ids, positions, before)?
+            let lane = group_lane(group)
+            for task in mut b.tasks {
+                if !picked.contains(task.id.raw) { continue }
+                if task.lane != lane { task.block = .None }
+                task.lane = lane
+                task.plan.placement = group_placement(group)
+                task.sample = false
+            }
+        }
+    }
+}
+
+// Plan with IDs, then swap rows in the store's working copy. A drag should
+// not allocate another copy of every Markdown note.
+priv fn reorder(mut b: Board, ids: Vec<TaskId>, move positions: Map<u64,u64>, before: Option<TaskId>) fails { EditError } {
+    let picked = Set.new<u64>()
+    for id in ids { let _ = picked.insert(id.raw) }
+    if before is .Some(id) && !positions.contains(id.raw) { fail .Missing }
+    let order = Vec.with_capacity<TaskId>(b.tasks.len())
+    for task in b.tasks {
+        if picked.contains(task.id.raw) { continue }
+        if before == .Some(task.id) { order.append_copy(ids) }
+        order.push(task.id)
+    }
+    if before.is_none() { order.append_copy(ids) }
+    for i in 0..order.len() {
+        if b.tasks[i].id == order[i] { continue }
+        let .Some(j) = positions.get_cloned(order[i].raw) else { fail .Missing }
+        b.tasks.swap(i, j)
+        positions.insert(b.tasks[j].id.raw, j)
+        positions.insert(order[i].raw, i)
     }
 }
 

@@ -27,16 +27,17 @@ priv fn draw(mut app: App) -> UI needs { Mac } {
     let list_only = list_mode(app)
     let planning = app.prefs.layout == .Planner
     let agenda = app.editor is .Week
-    let w = Mac.begin(mode, "${scope_title(b, app.scope)}:$list_only:$planning:$agenda:${app.planner.agenda}:${app.query}")
+    let work = working(app)
+    let w = Mac.begin(mode, "${scope_title(b, app.scope)}:$list_only:$planning:$agenda:${app.planner.agenda}:${app.query}:$work:${app.workspace.page is .Logbook}:${app.workspace.page is .Today}")
     let details = match app.editor {
-        .Task(e) => if planning { 0.0 } else { dock_width(w.width, app.prefs.details_width, e.mode) }
-        .Group(_) => if planning { 0.0 } else { dock_width(w.width, app.prefs.details_width, .Details) }
+        .Task(e) => if planning || work { 0.0 } else { dock_width(w.width, app.prefs.details_width, e.mode) }
+        .Group(_) => if planning || work { 0.0 } else { dock_width(w.width, app.prefs.details_width, .Details) }
         .Week => if w.width < 1196.0 { std.num.clamp(w.width * 0.44, 340.0, 435.0) }
             else { dock_width(w.width, app.prefs.details_width, .Details) }
         _ => 0.0
     }
-    app.docked = details > 0.0
-    let available = if app.docked { w.width - details - GUTTER } else { w.width }
+    app.docked = details > 0.0 || (work && (inspecting(app) || app.editor is .Group(_)))
+    let available = if details > 0.0 { w.width - details - GUTTER } else { w.width }
     let ui = UI { w: w.width, h: w.height, theme: theme(w.dark != 0) }
     configure_capture(mut ui, mut app)
     bind_calendar(mut ui, mut app)
@@ -58,16 +59,19 @@ priv fn draw(mut app: App) -> UI needs { Mac } {
         Mac.end()
     }
     let slim = agenda && available < 860.0
-    let rows: Vec<u64> = if list_only || slim { visible(b, app.scope, app.query) } else { [] }
+    let sections: Vec<WorkSection> = if work { work_sections(app) } else { [] }
+    let rows: Vec<u64> = if (list_only && !work) || slim { visible(b, app.scope, app.query) } else { [] }
     Mac.highlight(app.query)
-    let found = if !app.query.is_empty() && planning {
+    let found = if !app.query.is_empty() && (planning || work) {
         let ids = visible_ids(app, false)
         if ids.is_empty() { 0u64 } else { bind(mut ui, .Open(ids[0])) }
     } else if !app.query.is_empty() && !rows.is_empty() { bind(mut ui, .Open(b.tasks[rows[0]].id)) } else { 0 }
     toolbar(mut ui, app, x, found)
     ui.w = available
     if app.editor is .Group(_) && !app.docked { ui.h -= 74.0 }
-    if planning {
+    if work {
+        work_view(mut ui, mut app, x, sections)
+    } else if planning {
         planner_view(mut ui, app, rows)
         app.planner.scroll = .None
     } else if slim {
@@ -84,14 +88,17 @@ priv fn draw(mut app: App) -> UI needs { Mac } {
     menus(mut ui, app)
     let enter: u64 = match app.editor {
         .Task(e) => {
-            if app.docked { task_panel(mut ui, app, e, details) }
+            if work && e.mode != .New { }
+            else if app.docked { task_panel(mut ui, app, e, details) }
             else { task_sheet(mut ui, app, e) }
             bind(mut ui, .Submit)
         }
         .List(p) => { list_sheet(mut ui, app, p); bind(mut ui, .Submit) }
         .Settings => { settings_sheet(mut ui, app); 0 }
         .CaptureSettings => { capture_settings(mut ui, app); 0 }
-        .Group(group) => { selection_controls(mut ui, app, group, details); 0 }
+        .FolderSync => { sync_sheet(mut ui, app); 0 }
+        .Updates => { updates_sheet(mut ui); 0 }
+        .Group(group) => { if !work { selection_controls(mut ui, app, group, details) }; 0 }
         .Shortcuts => { shortcut_sheet(mut ui); 0 }
         .Entry(_) => bind(mut ui, .Submit)
         .Week => { week_panel(mut ui, app, details); 0 }
@@ -117,17 +124,23 @@ priv fn draw(mut app: App) -> UI needs { Mac } {
 priv fn run(move store: Store) needs { Mac, std.sys.Fs, std.sys.Clock } {
     let prefs = preferences(store)
     let app = App { store, prefs, date: date_label() }
+    app.store.clock = Mac.unix_time()
+    keep_selection(mut app)
     calendar_start(mut app)
+    sync_start(mut app)
+    defer Mac.watch_sync("")
     defer Mac.stop_calendar()
     Mac.watch_archive(archive_dir(app.store.path))
     defer Mac.watch_archive("")
     defer Mac.stop_capture()
     while true {
         process_calendar(mut app)
+        sync_schedule(mut app)
         let ui = draw(mut app)
         let idle = bind(mut ui, .Autosave)
-        let event = Mac.next(idle, bind(mut ui, .ArchiveEvent))
+        let event = Mac.next(idle, bind(mut ui, .ArchiveEvent), bind(mut ui, .Sync(.Tick)))
         clock_update(mut app.planner, Mac.local_minute())
+        app.store.clock = Mac.unix_time()
         if event.token == 1 {
             if !app.capture.title.trim_view().is_empty() {
                 Mac.workspace(1)
@@ -139,8 +152,13 @@ priv fn run(move store: Store) needs { Mac, std.sys.Fs, std.sys.Clock } {
                 }
                 app.capture.title = ""
             }
+            if unfinished_work(app) {
+                Mac.workspace(1)
+                if Mac.alert("Discard unfinished text?", "A new task or an update hasn’t been added yet.", "Discard and Quit") == 0 { continue }
+                app.workspace = WorkspaceState {}
+            }
             let result: Option<()> = try save_edits(mut app, true)
-            if result.is_some() { process_calendar(mut app); return }
+            if result.is_some() { process_calendar(mut app); sync_finish(mut app); return }
             if Mac.alert("Leave without saving?", "The current task couldn’t be saved. Cancel to keep editing.", "Discard and Quit") != 0 { return }
             continue
         }

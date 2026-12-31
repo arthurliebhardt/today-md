@@ -131,12 +131,12 @@ test "history is limited and making a different edit clears redo" {
     provide { std.sys.MemFs } {
         let s = open_store("/board")?
         let id = s.board.tasks[0].id
-        for _ in 0..55u64 {
+        for _ in 0..105u64 {
             apply(mut s, .Complete(id))?
         }
-        assert s.undo.len() == 50
-        for _ in 0..55u64 { undo(mut s)? }
-        assert s.redo.len() == 50
+        assert s.undo.len() == 100
+        for _ in 0..105u64 { undo(mut s)? }
+        assert s.redo.len() == 100
         assert s.undo.is_empty()
         apply(mut s, .Star(id))?
         assert s.redo.is_empty()

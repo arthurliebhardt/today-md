@@ -16,7 +16,8 @@ controls. The existing Swift edition still builds and ships independently.
 
 ## Run the Blood app
 
-Use an Apple silicon Mac with macOS 26 or newer and the macOS 26 SDK or newer.
+The app runs on Apple silicon and Intel Macs with macOS 14.4 or newer. Building
+it needs an Apple silicon Mac and the macOS 26 SDK or newer.
 From the repository root, run `pnpm dev:macos` to build and open the app.
 To build without opening a window, run `pnpm build:macos`.
 The build writes `Today MD.app` and `Today-MD-Blood.zip` to `apps/blood/dist/`.
@@ -25,13 +26,14 @@ The first build uses Blood 0.0.25 or downloads the pinned compiler into
 `.build/toolchains` and verifies its SHA-256 checksum. No global installation
 or JavaScript dependencies are required for the native app.
 
-The Blood app has its own data folder. To bring over existing tasks, export
-a JSON backup from the Swift app. In the new app, choose **File > Restore
-Backup…**. See the [app guide](apps/blood/README.md) for what carries over.
+The Blood app has its own data folder. To bring over existing tasks, choose
+**File > Import from Swift App…**. See the [app guide](apps/blood/README.md) for what carries over.
 
 Today MD keeps a Markdown file for each task. Choose **File > Open Markdown
 Archive** to [edit those files in Obsidian](apps/blood/README.md#edit-tasks-in-obsidian).
 
+Press **⌘4** for [Workspace](apps/blood/README.md#plan-and-document-work-in-workspace),
+a daily list beside a page for each task.
 Press **⌘3** to [plan your week](apps/blood/README.md#plan-a-week), or
 **⇧⌘W** to show the next seven days beside the board. Time blocks stay
 local until you connect macOS Calendar and choose a destination calendar.

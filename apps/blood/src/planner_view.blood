@@ -5,7 +5,7 @@ priv const TIME_GUTTER: f64 = 51.0
 
 priv fn plan_shelf_row(mut ui: UI, app: App, task: Task, y: f64, w: f64) needs { Mac } {
     let t = ui.theme
-    let list = list_name(app.store.board, task.list)
+    let list = list_label(app.store.board, task.list)
     let color = if project(app.store.board, task.list) is .Some(p) { tint(t, p.color) } else { t.faint }
     Mac.panel(rect(4.0, y, w, 62.0), task_surface(ui, app, task.id, 14.0, 0.045))
     let label = if task.done { "Reopen" } else { "Complete" }

@@ -66,6 +66,11 @@ final class Session {
 
     init(_ directory: URL) throws {
         board = directory.appendingPathComponent("workspace.json")
+        // New workspaces open in Workspace. These checks start on the board.
+        let preferences = directory.appendingPathComponent("preferences.json")
+        if !FileManager.default.fileExists(atPath: preferences.path) {
+            try Data(#"{"layout":"Board"}"#.utf8).write(to: preferences)
+        }
         let config = NSWorkspace.OpenConfiguration()
         config.environment = ["TODAY_MD_HOME": directory.path]
         config.createsNewApplicationInstance = true
@@ -1038,7 +1043,7 @@ func checkCapture(_ folder: URL) throws {
         try s.pressStatus()
         try waitFor("today menu") { s.captureTitle != nil && s.item("Finish Send notes to the team") != nil }
         try s.captureSnapshot("menu-bar")
-        try s.press("Quick Add list: Inbox")
+        try s.press("Quick Add list: No List")
         try s.key(125)
         try s.key(125)
         try s.key(36)

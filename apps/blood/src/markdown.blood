@@ -50,7 +50,9 @@ priv fn checklist(note: str) -> Checklist {
     let checks = Checklist {}
     let start: u64 = 0
     let fence = ""
-    while start < note.len() {
+    // Steps above the work log still form the end of the body.
+    let limit = work_log(note).body
+    while start < limit {
         let line = start
         let end = note.find_from("\n", start) ?? note.len()
         let row = note[start..end].trim_start_view()
@@ -84,7 +86,7 @@ priv fn steps_for_display(note: str) -> Checklist {
 }
 
 priv fn prose_end(note: str) -> u64 {
-    let .Some(tail) = checklist(note).tail else { return note.len() }
+    let .Some(tail) = checklist(note).tail else { return work_log(note).body }
     let end = tail
     for _ in 0..2u64 {
         if end == 0 || note.byte(end - 1) != '\n' { break }
@@ -116,18 +118,23 @@ priv fn toggle_check(note: str, offset: u64) -> str fails { EditError } {
 
 priv fn remove_check(note: str, offset: u64) -> str fails { EditError } {
     if !checklist(note).items.any({ item => item.offset == offset }) { fail .Missing }
+    let limit = work_log(note).body
+    let body = note[..limit]
     let start = line_start(note, offset)
-    if (try note.find_from("\n", offset)) is .Ok(end) {
+    if (try body.find_from("\n", offset)) is .Ok(end) {
         return "${note[..start]}${note[end + 1..]}"
     }
     let end = if start == 0 { 0u64 } else if note[..start].ends_with("\r\n") { start - 2 } else { start - 1 }
-    note[..end].clone()
+    "${note[..end]}${note[limit..]}"
 }
 
 priv fn add_check(note: str, title: str, done: bool) -> str {
-    let spacer = if note.is_empty() || note.ends_with("\n") { "" } else { "\n" }
+    let end = work_log(note).body
+    let body = note[..end]
+    let tail = if end == 0 && !note.is_empty() { "\n\n$note" } else { note[end..].clone() }
+    let spacer = if body.is_empty() || body.ends_with("\n") { "" } else { "\n" }
     let mark = if done { "x" } else { " " }
-    "$note$spacer- [$mark] ${title.trim()}"
+    "$body$spacer- [$mark] ${title.trim()}$tail"
 }
 
 priv fn markdown(b: Board) -> str {
@@ -162,6 +169,9 @@ priv fn note_markdown(b: Board, task: Task) -> str {
     if task.block is .Some(block) {
         output.push("today_md_start: \"${block_date(block.start)}\"\ntoday_md_minutes: ${block.minutes}\n")
     }
+    if task.plan.placement is .Some(p) { output.push("workspace_group: ${placement_key(p)}\n") }
+    if task.plan.minutes is .Some(n) { output.push("estimate_minutes: $n\n") }
+    if task.plan.completed is .Some(at) { output.push("completed_at: \"${log_stamp(at)}\"\n") }
     output.push("---\n\n")
     output.push(task.note)
     move output
@@ -226,6 +236,11 @@ priv fn from_markdown(b: Board, scope: Scope, path: str, data: str) -> Task {
         t.note = if body.starts_with("\n") { body[1..].clone() } else { body.clone() }
         if (try parse_document(data)) is .Ok(doc) && doc.start is .Some(at) {
             t.block = .Some(.{ start: at, minutes: doc.minutes ?? 60 })
+        }
+        if (try parse_document(data)) is .Ok(doc) {
+            if doc.placement is .Some(p) && fits_lane(p, t.lane) { t.plan.placement = .Some(p) }
+            t.plan.minutes = doc.estimate
+            if t.done { t.plan.completed = doc.completed }
         }
     }
     move t

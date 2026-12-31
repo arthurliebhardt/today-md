@@ -1,0 +1,575 @@
+namespace today
+
+@derive(Eq, std.Json)
+priv struct IdLink { id: u64, uuid: str }
+
+// Recorded before the shared file is replaced. If the app stops before it can
+// record the result, the next launch recognizes its own revision.
+@derive(std.Json)
+priv struct PendingPush { revision: str, local: str, vector: Map<str,u64> }
+
+@derive(std.Json)
+priv struct FolderState {
+    device: str = ""
+    path: str = ""
+    revision: str = ""
+    local: str = ""
+    vector: Map<str,u64> = Map.new<str,u64>()
+    synced: u64 = 0
+    ids: Vec<IdLink> = []
+    @std.Json(omit_empty)
+    pending: Option<PendingPush> = .None
+}
+
+priv struct Snapshot {
+    // The JSON exactly as read, before any Markdown edits are applied.
+    data: str = ""
+    archive: Option<SharedArchive> = .None
+    original: Option<SharedArchive> = .None
+    conflict: bool = false
+    docs: Vec<SharedDoc> = []
+}
+
+@derive(Copy, Eq)
+priv enum SyncStatus { Off, Idle, Waiting, Conflict, Failed }
+
+priv struct FolderSync {
+    state: FolderState = .{}
+    status: SyncStatus = .Off
+    notice: str = ""
+    file: str = ""
+    revision: u64 = 0
+    conflict: Option<Snapshot> = .None
+}
+
+priv fn sync_state_path(store: Store) -> str {
+    std.path.join(workspace_folder(store.path), "folder-sync.json")
+}
+
+priv fn save_sync(store: Store, sync: FolderSync) needs { std.sys.Fs } fails { StoreError } {
+    save(sync_state_path(store), std.json.encode(sync.state))?
+}
+
+priv fn shared_json(folder: str) -> str { std.path.join(folder, "today-md-sync.json") }
+priv fn shared_notes(folder: str) -> str { std.path.join(folder, "Markdown Archive") }
+priv fn sync_backups(folder: str) -> str { std.path.join(folder, "Conflict Backups") }
+
+priv fn is_folder(path: str) -> bool needs { std.sys.Fs } {
+    let .Ok(info) = try std.sys.Fs.stat(path) else { return false }
+    info.kind == .Dir
+}
+
+priv fn read_shared(path: str) -> str needs { std.sys.Fs } fails { SyncError } {
+    let .Ok(bytes) = try std.sys.Fs.read_regular_bounded_nofollow(path, MAX_BYTES) else { fail .Read }
+    let .Ok(data) = try bytes.to_str() else { fail .Read }
+    move data
+}
+
+priv fn write_shared(path: str, data: str) needs { std.sys.Fs } fails { SyncError } {
+    if data.len() > MAX_BYTES || (try std.sys.Fs.write_atomic(path, data)).is_err() { fail .Write }
+}
+
+priv fn make_shared_folder(path: str) needs { std.sys.Fs } fails { SyncError } {
+    if !is_folder(path) && (try std.sys.Fs.make_dir_all(path)).is_err() { fail .Write }
+}
+
+priv fn present(path: str) -> bool needs { std.sys.Fs } fails { SyncError } {
+    let .Ok(found) = try std.sys.Fs.exists(path) else { fail .Read }
+    found
+}
+
+priv fn load_snapshot(folder: str, mut file: str) -> Snapshot needs { std.sys.Fs } fails { SyncError } {
+    // A missing drive or signed-out account isn't an empty folder.
+    if !is_folder(folder) { fail .Folder }
+    let result = Snapshot {}
+    file = "today-md-sync.json"
+    let archive: Option<SharedArchive> = .None
+    if present(shared_json(folder))? {
+        result.data = read_shared(shared_json(folder))?
+        archive = .Some(decode_shared(result.data)?)
+    } else if present(std.path.join(folder, ".today-md-sync.json.icloud"))? { fail .Download }
+    let dir = shared_notes(folder)
+    if is_folder(dir) {
+        let .Ok(entries) = try std.sys.Fs.list(dir) else { fail .Read }
+        entries.sort_by_key { entry => std.text.lower(entry.name) }
+        for entry in entries {
+            if entry.kind != .File || entry.hidden || !markdown_file(entry.name) { continue }
+            file = entry.name.clone()
+            let path = std.path.join(dir, entry.name)
+            let raw = read_shared(path)?
+            // Another editor may still be naming a new note.
+            if raw.trim_view().is_empty() { continue }
+            let .Ok(info) = try std.sys.Fs.stat(path) else { fail .Read }
+            result.docs.push(parse_shared(entry.name, raw, info.modified.ns))
+        }
+    }
+    file = ""
+    if archive.is_none() && result.docs.is_empty() { return move result }
+    let merged = if archive is .Some(a) { clone_shared(a) } else { SharedArchive {} }
+    result.conflict = merge_documents(mut merged, result.docs)
+    result.original = move archive
+    result.archive = .Some(move merged)
+    move result
+}
+
+priv fn clone_shared(a: SharedArchive) -> SharedArchive { a.clone() }
+
+priv fn same_snapshot(a: Snapshot, b: Snapshot) -> bool {
+    if a.data != b.data || a.docs.len() != b.docs.len() { return false }
+    for i in 0..a.docs.len() {
+        if a.docs[i].name != b.docs[i].name || a.docs[i].digest != b.docs[i].digest { return false }
+    }
+    true
+}
+
+// These choices belong to a board on this Mac: numeric IDs, sample flags and
+// calendar links never count as edits to share.
+priv fn local_key(b: Board) -> str {
+    let out = ""
+    for p in b.lists {
+        put_field(mut out, "${p.id.raw}")
+        put_field(mut out, p.name)
+        put_field(mut out, "${shared_icon(p.icon)} ${shared_color(p.color)}")
+    }
+    for lane in [Lane.Today, .Week, .Backlog] {
+        put_field(mut out, lane_name(lane))
+        for t in b.tasks {
+            if t.lane != lane { continue }
+            put_field(mut out, "${t.id.raw} ${if t.list is .Some(id) { id.raw } else { 0 }} ${t.done} ${t.starred}")
+            put_field(mut out, if t.block is .Some(block) { "${block.start} ${block.minutes}" } else { "" })
+            put_field(mut out, t.title)
+            put_field(mut out, t.note)
+            if t.plan != (TaskPlan {}) { put_field(mut out, std.json.encode(t.plan)) }
+        }
+    }
+    fingerprint(out)
+}
+
+// IDs for local rows live beside the board. Undoing a deletion therefore
+// restores the same shared task instead of creating another one.
+priv fn identify(b: Board, mut links: Vec<IdLink>) -> Map<u64,str> needs { Mac } {
+    let known = Map.new<u64,u64>()
+    for i in 0..links.len() { known.insert(links[i].id, i) }
+    let used = Set.new<str>()
+    let result = Map.new<u64,str>()
+    let rows: Vec<IdLink> = [IdLink { id: p.id.raw, uuid: p.swift_id.clone() } for p in b.lists]
+    for t in b.tasks { rows.push(IdLink { id: t.id.raw, uuid: t.swift_id.clone() }) }
+    for row in rows {
+        let uuid = shared_uuid(row.uuid) ?? ""
+        let link = known.get_cloned(row.id)
+        if (uuid.is_empty() || used.contains(uuid)) && link is .Some(i) { uuid = links[i].uuid.clone() }
+        if uuid.is_empty() || used.contains(uuid) {
+            uuid = std.text.upper(new_uuid())
+            if link is .Some(i) { links[i].uuid = uuid.clone() }
+            else { links.push(IdLink { id: row.id, uuid: uuid.clone() }) }
+        }
+        let _ = used.insert(uuid.clone())
+        result.insert(row.id, move uuid)
+    }
+    move result
+}
+
+priv fn stamped(b: Board, ids: Map<u64,str>) -> Board {
+    let next = b.clone()
+    for p in mut next.lists { p.swift_id = std.text.lower(ids.get_cloned(p.id.raw) ?? "") }
+    for t in mut next.tasks { t.swift_id = std.text.lower(ids.get_cloned(t.id.raw) ?? "") }
+    move next
+}
+
+priv fn shared_icon(icon: Symbol) -> str {
+    match icon {
+        .Case => "briefcase"
+        .Person => "person"
+        .Heart => "heart"
+        .House => "house"
+        .Plane => "airplane"
+        .Book => "book"
+        .Brush => "paintbrush"
+        .Leaf => "leaf"
+        .Code => "chevron.left.forwardslash.chevron.right"
+        .Folder => "folder"
+        .Checklist => "checklist"
+        .Calendar => "calendar"
+        .Study => "graduationcap"
+        .Star => "star"
+        .Bolt => "bolt"
+        .Cart => "cart"
+        .Food => "fork.knife"
+        .Music => "music.note"
+        .Game => "gamecontroller"
+        .Gym => "dumbbell"
+        .Tag => "tag"
+        .Palette => "paintpalette"
+    }
+}
+
+priv fn shared_color(color: Color) -> str {
+    match color {
+        .Blue => "blue"
+        .Purple => "purple"
+        .Pink => "pink"
+        .Coral => "red"
+        .Orange => "orange"
+        .Gold => "yellow"
+        .Green => "green"
+        .Teal => "teal"
+    }
+}
+
+priv fn lane_key(lane: Lane) -> str {
+    match lane { .Today => "today", .Week => "thisWeek", .Backlog => "backlog" }
+}
+
+// Swift property lines and titles are single-line values.
+priv fn one_line(value: str) -> str {
+    value.replace("\r\n", " ").replace("\n", " ").replace("\r", " ").trim()
+}
+
+priv fn share_board(b: Board, ids: Map<u64,str>, base: SharedArchive, now: i64) -> SharedArchive {
+    let stamp = std.time.format_rfc3339(.{ ns: now - now % SECOND })
+    let out = SharedArchive { raw: base.raw.clone() }
+    let lists = Map.new<str,u64>()
+    let tasks = Map.new<str,u64>()
+    for i in 0..base.lists.len() { lists.insert(base.lists[i].row.id.clone(), i) }
+    for i in 0..base.tasks.len() { tasks.insert(base.tasks[i].row.id.clone(), i) }
+    for i in 0..b.lists.len() {
+        let p = b.lists[i]
+        let row = WireList { id: ids.get_cloned(p.id.raw) ?? "", name: one_line(p.name), order: i.to_i64()
+            icon: shared_icon(p.icon), color: shared_color(p.color) }
+        let raw: std.json.Value = .Null
+        if lists.get_cloned(row.id) is .Some(j) {
+            // This app shows fewer icons and colors. Keep the original name
+            // until someone chooses a different one here.
+            let old = base.lists[j].row
+            if archived_icon(old.icon) == p.icon { row.icon = old.icon.clone() }
+            if archived_color(old.color) == p.color { row.color = old.color.clone() }
+            raw = base.lists[j].raw.clone()
+        }
+        out.lists.push(SharedList { row: move row, raw: move raw })
+    }
+    let live = Set.new<str>()
+    for t in b.tasks { let _ = live.insert(ids.get_cloned(t.id.raw) ?? "") }
+    for lane in [Lane.Today, .Week, .Backlog] {
+        let order: i64 = 0
+        for t in b.tasks {
+            if t.lane != lane { continue }
+            let id = ids.get_cloned(t.id.raw) ?? ""
+            let prior: Option<u64> = tasks.get_cloned(id)
+            let created = stamp.clone()
+            let modified = stamp.clone()
+            let scheduling = "unscheduled"
+            let steps: Vec<WireStep> = []
+            let raw: std.json.Value = .Null
+            if prior is .Some(j) {
+                let old = base.tasks[j].row
+                created = old.created.clone()
+                if old.note is .Some(note) && note.content == t.note { modified = note.modified.clone() }
+                // Clearing a time block here also clears Swift's scheduled state.
+                if !(old.blood is .Some(extra) && !extra.start.is_empty()) { scheduling = old.scheduling.clone() }
+                steps = [step.clone() for step in old.steps]
+                raw = base.tasks[j].raw.clone()
+            }
+            if prior.is_none() && t.created is .Some(at) { created = log_stamp(at) }
+            let plan = WirePlan { minutes: if t.plan.minutes is .Some(n) { .Some(n.to_i64()) } else { .None }
+                placement: if t.plan.placement is .Some(p) { .Some(placement_key(p)) } else { .None }
+                completed: if t.plan.completed is .Some(at) { .Some(log_stamp(at)) } else { .None }
+                source: if t.plan.source is .Some(origin) { ids.get_cloned(origin.raw) } else { .None } }
+            // Keep a reference to a task that this Mac doesn't have.
+            if plan.source.is_none() && prior is .Some(j) && base.tasks[j].row.plan is .Some(old) && old.source is .Some(origin) &&
+                !live.contains(origin) { plan.source = .Some(origin.clone()) }
+            let extra = BloodFields { starred: t.starred }
+            if t.block is .Some(block) {
+                scheduling = "scheduled"
+                extra.start = block_date(block.start)
+                extra.minutes = block.minutes
+            }
+            let list: Option<str> = if t.list is .Some(l) { ids.get_cloned(l.raw) } else { .None }
+            out.tasks.push(SharedTask { list: move list, raw: move raw, row: WireTask {
+                steps: shared_steps(id, t.note, steps), id: move id, title: one_line(t.title), done: t.done, lane: lane_key(lane)
+                plan: if empty_plan(plan) { .None } else { .Some(move plan) }
+                scheduling: move scheduling, order, created: move created, blood: .Some(move extra)
+                note: if t.note.is_empty() { .None } else { .Some(WireNote { content: t.note.clone(), modified: move modified }) }
+            } })
+            order += 1
+        }
+    }
+    move out
+}
+
+// Keep local IDs and local-only fields for rows that exist on this board.
+priv fn receive_board(a: SharedArchive, current: Board) -> Board fails { StoreError } {
+    let b = empty_board()
+    b.next_id = current.next_id
+    let lists = Map.new<str,u64>()
+    let tasks = Map.new<str,u64>()
+    for i in 0..current.lists.len() { lists.insert(current.lists[i].swift_id.clone(), i) }
+    for i in 0..current.tasks.len() { tasks.insert(current.tasks[i].swift_id.clone(), i) }
+    let ids = Map.new<str,ListId>()
+    for item in a.lists {
+        let key = std.text.lower(item.row.id)
+        let next = Project { id: .{ raw: b.next_id }, name: item.row.name.clone(), swift_id: key.clone()
+            icon: archived_icon(item.row.icon), color: archived_color(item.row.color) }
+        if lists.get_cloned(key) is .Some(i) {
+            let old = current.lists[i]
+            next.id = old.id
+            next.sample = old.sample
+            if next != old { next.sample = false }
+        } else { b.next_id += 1 }
+        ids.insert(item.row.id.clone(), next.id)
+        b.lists.push(move next)
+    }
+    let rows: Vec<u64> = [i for i in 0..a.tasks.len()]
+    rows.sort_by_key { i => a.tasks[i].row.order }
+    // Follow-ups can come before the task they refer to.
+    let known = Map.new<str,TaskId>()
+    for i in 0..current.tasks.len() { if !current.tasks[i].swift_id.is_empty() { known.insert(current.tasks[i].swift_id.clone(), current.tasks[i].id) } }
+    for lane in [Lane.Today, .Week, .Backlog] {
+        for i in rows {
+            if archived_lane(a.tasks[i].row.lane) != lane { continue }
+            let key = std.text.lower(a.tasks[i].row.id)
+            if known.contains(key) { continue }
+            known.insert(move key, TaskId { raw: b.next_id })
+            b.next_id += 1
+        }
+    }
+    // A Swift app from before Workspace drops every plan when it saves. That
+    // isn't the same as clearing them, so keep the values on this Mac.
+    let planned = a.tasks.any { task => task.row.plan.is_some() }
+    for lane in [Lane.Today, .Week, .Backlog] {
+        for i in rows {
+            let row = a.tasks[i].row
+            if archived_lane(row.lane) != lane { continue }
+            let key = std.text.lower(row.id)
+            let checks: Vec<Check> = [Check { offset: 0, label: step.title.clone(), done: step.done } for step in row.steps]
+            let next = Task {
+                id: known.get_cloned(key) ?? TaskId { raw: 0 }, title: row.title.clone(), lane, done: row.done, swift_id: key.clone()
+                plan: local_plan_of(row.plan, known), created: log_time(row.created)
+                list: if a.tasks[i].list is .Some(id) { ids.get_cloned(id) } else { .None }
+                note: with_steps(if row.note is .Some(note) { note.content.clone() } else { "" }, checks)
+                starred: row.blood is .Some(extra) && extra.starred
+                block: if row.blood is .Some(extra) { extra_block(extra) } else { .None }
+            }
+            if tasks.get_cloned(key) is .Some(j) {
+                let old = current.tasks[j]
+                next.sample = old.sample
+                if !planned {
+                    next.plan = old.plan
+                    if row.done != old.done { next.plan.completed = .None }
+                    if next.plan.placement is .Some(p) && !fits_lane(p, lane) { next.plan.placement = .None }
+                }
+                let created = if old.created.is_some() { old.created } else { next.created }
+                next.created = old.created
+                if row.blood.is_none() {
+                    next.starred = old.starred
+                    if old.lane == lane { next.block = old.block.clone() }
+                } else if next.block is .Some(block) && old.block is .Some(prior) {
+                    // A linked event on this Mac follows the shared time.
+                    next.block = .Some(TimeBlock { start: block.start, minutes: block.minutes, ..prior.clone() })
+                }
+                if next != old { next.sample = false }
+                next.created = created
+            }
+            b.tasks.push(move next)
+        }
+    }
+    validate(b)?
+    move b
+}
+
+priv fn local_plan_of(plan: Option<WirePlan>, known: Map<str,TaskId>) -> TaskPlan {
+    let .Some(p) = plan else { return TaskPlan {} }
+    TaskPlan {
+        placement: if p.placement is .Some(raw) { parse_placement(raw) } else { .None }
+        minutes: if p.minutes is .Some(n) && n > 0 { .Some(n.to_u64()) } else { .None }
+        completed: if p.completed is .Some(at) { log_time(at) } else { .None }
+        source: if p.source is .Some(id) { known.get_cloned(std.text.lower(id)) } else { .None }
+    }
+}
+
+priv fn retire_shared(folder: str, doc: SharedDoc) needs { std.sys.Fs } fails { SyncError } {
+    let path = std.path.join(shared_notes(folder), doc.name)
+    if fingerprint(read_shared(path)?) != doc.digest { fail .Changed }
+    if doc.baseline == doc.revision {
+        if (try std.sys.Fs.remove(path)).is_err() { fail .Write }
+        return
+    }
+    // This file was edited after its last export. Keep it recoverable.
+    make_shared_folder(sync_backups(folder))?
+    let end = doc.name.floor_char_boundary(std.num.min(120u64, doc.name.len() - 3))
+    let target = std.path.join(sync_backups(folder), "${doc.name[..end]}--${doc.digest[..12]}.md")
+    if (try std.sys.Fs.rename(path, target)).is_err() { fail .Write }
+}
+
+priv fn export_shared(folder: str, a: SharedArchive, docs: Vec<SharedDoc>, mut file: str)
+    needs { std.sys.Fs } fails { SyncError } {
+    let dir = shared_notes(folder)
+    make_shared_folder(dir)?
+    let owners = Map.new<str,u64>()
+    for i in 0..docs.len() { if !owners.contains(docs[i].id) { owners.insert(docs[i].id.clone(), i) } }
+    let names = Map.new<str,str>()
+    for item in a.lists { names.insert(item.row.id.clone(), item.row.name.clone()) }
+    let live = Set.new<str>()
+    for task in a.tasks {
+        let _ = live.insert(task.row.id.clone())
+        let list = if task.list is .Some(id) { names.get_cloned(id) ?? "Unassigned" } else { "Unassigned" }
+        let revision = shared_revision(shared_fields(task, list))
+        if owners.get_cloned(task.row.id) is .Some(i) {
+            let doc = docs[i]
+            // Leave matching bytes and file times alone.
+            if doc.owned && doc.revision == revision && doc.baseline == revision { continue }
+            file = doc.name.clone()
+            let path = std.path.join(dir, doc.name)
+            if fingerprint(read_shared(path)?) != doc.digest { fail .Changed }
+            write_shared(path, render_shared(a, task, revision, doc.extra))?
+        } else {
+            file = "${note_slug(task.row.title, 60, "untitled-task")}--${std.text.lower(task.row.id)}.md"
+            let path = std.path.join(dir, file)
+            if present(path)? && !read_shared(path)?.trim_view().is_empty() { fail .Changed }
+            write_shared(path, render_shared(a, task, revision, ""))?
+        }
+    }
+    for i in 0..docs.len() {
+        if live.contains(docs[i].id) && owners.get_cloned(docs[i].id) == .Some(i) { continue }
+        file = docs[i].name.clone()
+        retire_shared(folder, docs[i])?
+    }
+    file = ""
+}
+
+priv fn now_ns() -> i64 needs { Mac } { Mac.unix_time().to_i64() * SECOND }
+
+priv fn write_backup(folder: str, a: SharedArchive, kind: str, device: str) needs { Mac, std.sys.Fs } fails { SyncError } {
+    make_shared_folder(sync_backups(folder))?
+    let local = Mac.local_minute().to_i64() * 60 + (Mac.unix_time() % 60).to_i64()
+    let stamp = std.time.format_civil(std.time.utc(.{ ns: local * SECOND }), "%Y-%m-%d-%H%M%S")
+    let token = std.text.lower(new_uuid())
+    write_shared(std.path.join(sync_backups(folder), "today-md-$kind-conflict-$stamp-$token.json"),
+        encode_shared(a, now_ns(), token, device))?
+}
+
+priv fn pause_for_conflict(mut sync: FolderSync, move remote: Snapshot) {
+    sync.conflict = .Some(move remote)
+    sync.status = .Conflict
+    sync.notice = ""
+}
+
+priv fn finish_sync(store: Store, mut sync: FolderSync) needs { Mac, std.sys.Fs } fails { StoreError } {
+    sync.state.synced = Mac.unix_time()
+    sync.state.pending = .None
+    sync.conflict = .None
+    sync.status = .Idle
+    sync.notice = ""
+    save_sync(store, sync)?
+}
+
+priv fn push_board(store: Store, mut sync: FolderSync, remote: Snapshot)
+    needs { Mac, std.sys.Fs } fails { StoreError, SyncError } {
+    let folder = sync.state.path.clone()
+    let ids = identify(store.board, mut sync.state.ids)
+    let empty = SharedArchive {}
+    let base = if remote.archive is .Some(a) { clone_shared(a) } else { move empty }
+    let next = share_board(store.board, ids, base, now_ns())
+    next.vector = joined_vector(sync.state.vector, base.vector)
+    let device = sync.state.device.clone()
+    next.vector.insert(device.clone(), (next.vector.get_cloned(device) ?? 0) + 1)
+    // Keep deletions so a delayed Markdown file can't bring a task back.
+    let live = Set.new<str>()
+    for task in next.tasks { let _ = live.insert(task.row.id.clone()) }
+    let gone = Set.new<str>()
+    for id in base.deleted { if !live.contains(id) && gone.insert(id.clone()) { next.deleted.push(id.clone()) } }
+    for task in base.tasks { if !live.contains(task.row.id) && gone.insert(task.row.id.clone()) { next.deleted.push(task.row.id.clone()) } }
+    next.deleted.sort()
+    let revision = shared_key_of(next)
+    let local = local_key(store.board)
+    sync.state.pending = .Some(PendingPush { revision: revision.clone(), local: local.clone(), vector: next.vector.clone() })
+    save_sync(store, sync)?
+
+    // A synced folder has no lock across Macs. Compare immediately before
+    // the atomic replacement, then read back what is actually there.
+    let path = shared_json(folder)
+    let latest = if present(path)? { read_shared(path)? } else { "" }
+    if latest != remote.data { fail SyncError.Changed }
+    let token = std.text.lower(new_uuid())
+    write_shared(path, encode_shared(next, now_ns(), token, device))?
+    export_shared(folder, next, remote.docs, mut sync.file)?
+    let check = load_snapshot(folder, mut sync.file)?
+    let .Some(actual) = check.archive else { fail SyncError.Changed }
+    if check.conflict || shared_key_of(actual) != revision || !covers(actual.vector, next.vector) || !covers(next.vector, actual.vector) {
+        pause_for_conflict(mut sync, move check)
+        return
+    }
+    sync.state.revision = move revision
+    sync.state.vector = next.vector.clone()
+    sync.state.local = move local
+    finish_sync(store, mut sync)?
+}
+
+priv fn accept_pending(mut state: FolderState, remote: Snapshot) {
+    if state.pending is .Some(p) && remote.original is .Some(a) && shared_key_of(a) == p.revision &&
+        covers(a.vector, p.vector) && covers(p.vector, a.vector) {
+        let done = p.clone()
+        state.revision = done.revision.clone()
+        state.vector = done.vector.clone()
+        state.local = done.local.clone()
+    }
+    state.pending = .None
+}
+
+priv fn exchange(mut store: Store, mut sync: FolderSync) -> bool needs { Mac, std.sys.Fs } fails { StoreError, SyncError } {
+    let remote = load_snapshot(sync.state.path, mut sync.file)?
+    accept_pending(mut sync.state, remote)
+    let first = sync.state.revision.is_empty()
+    let dirty = local_key(store.board) != sync.state.local
+    if remote.archive is .Some(a) {
+        let key = shared_key_of(a)
+        if remote.conflict || key != sync.state.revision {
+            let ids = identify(store.board, mut sync.state.ids)
+            let next = receive_board(a, stamped(store.board, ids))?
+            let same = local_key(next) == local_key(store.board)
+            // An older or parallel revision means another Mac hadn't seen ours.
+            let descends = covers(a.vector, sync.state.vector)
+            if remote.conflict || (!same && (dirty || !descends)) {
+                pause_for_conflict(mut sync, move remote)
+                return false
+            }
+            if !same { publish(mut store, move next, .Remote)? }
+            sync.state.revision = move key
+            sync.state.vector = joined_vector(sync.state.vector, a.vector)
+            sync.state.local = local_key(store.board)
+            finish_sync(store, mut sync)?
+            return !same
+        }
+    } else if first { dirty = true }
+    if dirty { push_board(store, mut sync, remote)? }
+    else { finish_sync(store, mut sync)? }
+    false
+}
+
+// The version that isn't chosen is written to Conflict Backups first. It can
+// be merged into the board later like any other backup.
+priv fn settle(mut store: Store, mut sync: FolderSync, use_folder: bool) -> bool
+    needs { Mac, std.sys.Fs } fails { StoreError, SyncError } {
+    let folder = sync.state.path.clone()
+    let latest = load_snapshot(folder, mut sync.file)?
+    let .Some(shown) = sync.conflict else { return false }
+    if !same_snapshot(shown, latest) {
+        pause_for_conflict(mut sync, move latest)
+        sync.notice = "The folder changed again. Review it before choosing."
+        return false
+    }
+    let .Some(a) = latest.archive else { fail SyncError.Changed }
+    let device = sync.state.device.clone()
+    if latest.conflict && latest.original is .Some(json) { write_backup(folder, json, "cloud-json", device)? }
+    let changed = false
+    if use_folder {
+        let ids = identify(store.board, mut sync.state.ids)
+        let next = receive_board(a, stamped(store.board, ids))?
+        write_backup(folder, share_board(store.board, ids, a, now_ns()), "local", device)?
+        if local_key(next) != local_key(store.board) {
+            publish(mut store, move next, .Remote)?
+            changed = true
+        }
+    } else { write_backup(folder, a, "cloud", device)? }
+    push_board(store, mut sync, latest)?
+    changed
+}

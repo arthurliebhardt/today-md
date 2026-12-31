@@ -157,7 +157,7 @@ priv fn plan_block(app: App, id: Option<TaskId>, start: u64, minutes: u64, calen
     }
     let .Some(index) = source_index(app.planner.feed, calendar) else { fail .Missing }
     if !app.planner.feed.calendars[index].writable { fail .Invalid }
-    if block.key.is_empty() { block.key = payload(Mac.uuid()) }
+    if block.key.is_empty() { block.key = new_uuid() }
     if block.key.is_empty() { fail .Invalid }
     move block
 }
@@ -250,7 +250,7 @@ priv fn change_calendar(mut app: App, action: PlanAction, source: u64, move valu
                 app.planner.week
             } else { today }
             dismiss(mut app)
-            if app.prefs.layout == .Planner { change_prefs(mut app, Preferences { layout: .Board, ..app.prefs })? }
+            if app.prefs.layout is .Planner | .Workspace { change_prefs(mut app, Preferences { layout: .Board, ..app.prefs })? }
             app.planner.agenda = anchor
             app.planner.needs_events = true
             app.editor = .Week
@@ -368,11 +368,12 @@ priv fn change_calendar(mut app: App, action: PlanAction, source: u64, move valu
         .Connect => {
             let opts = app.planner.options.clone()
             opts.connected = true
-            if opts.owner.is_empty() { opts.owner = payload(Mac.uuid()) }
+            if opts.owner.is_empty() { opts.owner = new_uuid() }
             set_calendar_options(mut app, move opts)?
             app.planner.permission = true
             app.planner.needs_events = true
         }
+        .Adopt => adopt_swift_blocks(mut app)?
         .Disconnect => {
             if !app.planner.links.records.is_empty() && Mac.alert("Disconnect Calendar?",
                 "Existing events will stay in Calendar. Changes to linked blocks, including removals, will sync when you reconnect.",

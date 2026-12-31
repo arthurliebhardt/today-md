@@ -5,6 +5,10 @@
 #import "capture.h"
 #import "week.h"
 #import "calendar.h"
+#import "folder.h"
+#import "swift.h"
+#import "update.h"
+#import <uuid/uuid.h>
 
 // The main thread stays on the Blood stack. AppKit queues target/action events
 // and returns them one at a time, so no Swift or Objective-C model is needed.
@@ -97,6 +101,9 @@ static void emit(uint64_t token, uint64_t source, NSString *value);
 @property NSDate *scanAt;
 @property NSString *archive;
 @property FSEventStreamRef watcher;
+@property TDFolderWatch *shared;
+@property TDUpdates *updates;
+@property NSDate *syncAt;
 @property BOOL dirty;
 @property uint64_t escape;
 @property uint64_t submit;
@@ -105,6 +112,8 @@ static void emit(uint64_t token, uint64_t source, NSString *value);
 @end
 
 static Host *host;
+// Holds a result while no window exists, as in a command-line test.
+static NSData *detached;
 
 static void emit(uint64_t token, uint64_t source, NSString *value) {
     if (!token) return;
@@ -233,6 +242,7 @@ static void wake(void) {
 @interface Input : NSTextField
 @property uint64_t token;
 @property uint64_t accept;
+@property BOOL multiline;
 @end
 @implementation Input
 @end
@@ -374,7 +384,9 @@ static NSAttributedStringKey const StepMarker = @"TodayMDStepMarker";
 - (BOOL)control:(NSControl *)control textView:(NSTextView *)view doCommandBySelector:(SEL)action {
     Input *field = (Input *)control;
     if (action == @selector(insertNewline:) && (field.accept || _submit)) {
-        emit(field.accept ?: _submit, 0, nil);
+        // Shift-Return in the Workspace field adds a task and opens its note.
+        BOOL shift = field.multiline && (NSApp.currentEvent.modifierFlags & NSEventModifierFlagShift);
+        emit(field.accept ?: _submit, shift, nil);
         return YES;
     }
     if (action == @selector(insertTab:) && field.nextKeyView && field.nextKeyView.window == control.window) {
@@ -395,9 +407,11 @@ static NSAttributedStringKey const StepMarker = @"TodayMDStepMarker";
 }
 - (BOOL)validateMenuItem:(NSMenuItem *)item {
     if (item.action == @selector(stepBack:)) return self.textHistory ? self.textHistory.canUndo : _undo != 0;
+    if (item.action == @selector(checkForUpdates:)) { item.hidden = !_updates.ready; return _updates.canCheck; }
     if (item.action == @selector(stepForward:)) return self.textHistory ? self.textHistory.canRedo : _redo != 0;
     return YES;
 }
+- (void)checkForUpdates:(id)sender { [_updates check]; }
 - (void)stepBack:(id)sender {
     if (self.textHistory) [self.textHistory undo];
     else emit(_undo, 0, nil);
@@ -417,6 +431,7 @@ static NSAttributedStringKey const StepMarker = @"TodayMDStepMarker";
     if (_saveAt) { _saveAt = NSDate.distantPast; wake(); }
 }
 - (void)applicationDidBecomeActive:(NSNotification *)n {
+    if (_shared) { _syncAt = [NSDate dateWithTimeIntervalSinceNow:.5]; wake(); }
     if (_calendars) _calendarAt = [NSDate dateWithTimeIntervalSinceNow:.25];
     if (_archive) {
         _scanAt = [NSDate dateWithTimeIntervalSinceNow:.15];
@@ -466,6 +481,7 @@ static void systemMenus(void) {
     NSApp.mainMenu = [NSMenu new];
     NSMenu *app = makeMenu(@"Today MD");
     [app addItemWithTitle:@"About Today MD" action:@selector(orderFrontStandardAboutPanel:) keyEquivalent:@""];
+    [app addItemWithTitle:@"Check for Updates…" action:@selector(checkForUpdates:) keyEquivalent:@""].target = host;
     [app addItem:NSMenuItem.separatorItem];
     [app addItemWithTitle:@"Hide Today MD" action:@selector(hide:) keyEquivalent:@"h"];
     [app addItemWithTitle:@"Quit Today MD" action:@selector(terminate:) keyEquivalent:@"q"];
@@ -486,13 +502,31 @@ static void systemMenus(void) {
     NSApp.windowsMenu = window;
 }
 
+// Liquid Glass needs macOS 26. Earlier systems get the standard blurred
+// material with the same shape, tint and content.
+@interface GlassPane : NSVisualEffectView
+@property Canvas *contentView;
+@end
+@implementation GlassPane
+@end
+
+static BOOL plainGlass = NO;
+static BOOL liquidGlass(void) {
+    if (@available(macOS 26.0, *)) return !plainGlass;
+    return NO;
+}
+
 static Canvas *rootCanvas(NSWindow *window) {
-    NSGlassEffectContainerView *container = [[NSGlassEffectContainerView alloc] initWithFrame:window.contentView.bounds];
-    container.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
-    Canvas *root = [[Canvas alloc] initWithFrame:container.bounds];
+    Canvas *root = [[Canvas alloc] initWithFrame:window.contentView.bounds];
     root.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
-    container.contentView = root;
-    [window.contentView addSubview:container];
+    if (@available(macOS 26.0, *)) if (liquidGlass()) {
+        NSGlassEffectContainerView *container = [[NSGlassEffectContainerView alloc] initWithFrame:window.contentView.bounds];
+        container.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+        container.contentView = root;
+        [window.contentView addSubview:container];
+        return root;
+    }
+    [window.contentView addSubview:root];
     return root;
 }
 
@@ -578,6 +612,8 @@ void td_open(double width, double height, double minWidth, double minHeight) {
         [NSNotificationCenter.defaultCenter addObserver:host selector:@selector(dayChanged:)
             name:NSSystemClockDidChangeNotification object:nil];
         [w makeKeyAndOrderFront:nil];
+        host.updates = [TDUpdates new];
+        [host.updates start];
     }
 }
 
@@ -598,9 +634,15 @@ static uint64_t shortcut(NSEvent *event) {
     NSString *key = nil;
     if (mods & NSEventModifierFlagCommand) {
         key = shift ? event.charactersIgnoringModifiers.uppercaseString : event.charactersIgnoringModifiers.lowercaseString;
+        if (event.keyCode == 36) key = shift ? @"shift-command-return" : @"command-return";
     } else if (event.keyCode == 48) key = shift ? @"backtab" : @"tab";
     else if (!shift && (event.keyCode == 51 || event.keyCode == 117)) key = @"delete";
     else if (!shift && event.keyCode == 36) key = @"return";
+    else if (event.keyCode == 125) key = shift ? @"shift-down" : @"down";
+    else if (event.keyCode == 126) key = shift ? @"shift-up" : @"up";
+    else if (!note && !shift && event.charactersIgnoringModifiers.length == 1) {
+        key = [@"key-" stringByAppendingString:event.charactersIgnoringModifiers.lowercaseString];
+    }
     return key ? [(note ? host.noteKeys : host.boardKeys)[key] unsignedLongLongValue] : 0;
 }
 
@@ -657,6 +699,46 @@ void td_watch_archive(TEXT(path)) {
     }
 }
 
+void td_sync_after(double seconds) {
+    @autoreleasepool {
+        host.syncAt = [NSDate dateWithTimeIntervalSinceNow:seconds];
+    }
+}
+
+void td_watch_sync(TEXT(path)) {
+    @autoreleasepool {
+        [host.shared stop];
+        host.shared = nil;
+        host.syncAt = nil;
+        if (!host.window || !pathLen) return;
+        host.shared = [[TDFolderWatch alloc] initWithPath:STR(path) changed:^{
+            host.syncAt = [NSDate dateWithTimeIntervalSinceNow:1];
+            wake();
+        }];
+    }
+}
+
+uint64_t td_unix_time(void) {
+    return (uint64_t)time(NULL);
+}
+
+uint64_t td_civil_minute(uint64_t seconds) {
+    @autoreleasepool {
+        NSDate *instant = [NSDate dateWithTimeIntervalSince1970:seconds];
+        return (uint64_t)floor((seconds + (double)[NSTimeZone.defaultTimeZone secondsFromGMTForDate:instant]) / 60);
+    }
+}
+
+// 2 is the search field, 1 any other text and 0 the window itself.
+uint64_t td_typing(void) {
+    @autoreleasepool {
+        NSResponder *responder = host.window.firstResponder;
+        if (![responder isKindOfClass:NSTextView.class]) return 0;
+        NSTextField *search = (NSTextField *)host.inputs[@"search"];
+        return search.currentEditor && search.currentEditor == responder ? 2 : 1;
+    }
+}
+
 uint64_t td_local_minute(void) {
     @autoreleasepool {
         NSDate *instant = NSDate.date;
@@ -664,11 +746,12 @@ uint64_t td_local_minute(void) {
     }
 }
 
-uint64_t td_uuid(void) {
-    @autoreleasepool {
-        host.payload = [NSUUID.UUID.UUIDString dataUsingEncoding:NSUTF8StringEncoding];
-        return host.payload.length;
-    }
+void td_uuid(uint8_t *dest, size_t length) {
+    uuid_t bytes;
+    uuid_string_t text;
+    uuid_generate_random(bytes);
+    uuid_unparse_upper(bytes, text);
+    if (length == 36) memcpy(dest, text, length);
 }
 
 void td_meeting_link(TEXT(link)) {
@@ -720,6 +803,14 @@ uint64_t td_write_calendar(TEXT(change)) {
     }
 }
 
+uint64_t td_swift_blocks(uint64_t today) {
+    @autoreleasepool {
+        if (!host.calendars) return 0;
+        host.payload = [host.calendars swiftBlocksFrom:today];
+        return host.payload.length;
+    }
+}
+
 void td_plan_clock(uint64_t tick, uint64_t active) {
     @autoreleasepool {
         if (!host.window) return;
@@ -731,7 +822,7 @@ void td_plan_clock(uint64_t tick, uint64_t active) {
     }
 }
 
-Event td_next(uint64_t idle, uint64_t refresh) {
+Event td_next(uint64_t idle, uint64_t refresh, uint64_t sync) {
     while (true) {
         @autoreleasepool {
             if (host.events.count) {
@@ -750,6 +841,10 @@ Event td_next(uint64_t idle, uint64_t refresh) {
                 host.scanAt = nil;
                 return (Event){refresh, 0, 0};
             }
+            if (host.syncAt && host.syncAt.timeIntervalSinceNow <= 0) {
+                host.syncAt = nil;
+                return (Event){sync, 0, 0};
+            }
             if (host.minuteAt && host.minuteAt.timeIntervalSinceNow <= 0) {
                 host.minuteAt = nil;
                 return (Event){host.tick, 0, 0};
@@ -761,19 +856,23 @@ Event td_next(uint64_t idle, uint64_t refresh) {
             if (host.dirty) { host.dirty = NO; return (Event){0}; }
             NSDate *deadline = host.saveAt ?: NSDate.distantFuture;
             if (host.scanAt) deadline = [deadline earlierDate:host.scanAt];
+            if (host.syncAt) deadline = [deadline earlierDate:host.syncAt];
             if (host.minuteAt) deadline = [deadline earlierDate:host.minuteAt];
             if (host.calendarAt) deadline = [deadline earlierDate:host.calendarAt];
             NSEvent *event = [NSApp nextEventMatchingMask:NSEventMaskAny untilDate:deadline
                                                     inMode:NSDefaultRunLoopMode dequeue:YES];
             BOOL capturing = host.capture.panel.isKeyWindow || (event.window && event.window == host.capture.panel);
-            if (event.type == NSEventTypeKeyDown && capturing) {
+            // The updater has windows of its own with their own keys.
+            BOOL foreign = event.window && event.window != host.window && event.window != host.sheet && !capturing;
+            if (event.type == NSEventTypeKeyDown && foreign) [NSApp sendEvent:event];
+            else if (event.type == NSEventTypeKeyDown && capturing) {
                 if (event.keyCode == 53) emit(host.capture.bindings.cancel, 0, nil);
                 else if (event.keyCode == 36 && (event.modifierFlags & NSEventModifierFlagCommand)) {
                     emit(((Input *)host.inputs[@"capture"]).accept, 0, nil);
                 } else [NSApp sendEvent:event];
             } else if (event.type == NSEventTypeKeyDown && event.keyCode == 53 && host.escape) {
                 emit(host.escape, 0, nil);
-            } else if (event.type == NSEventTypeKeyDown && event.keyCode == 36 &&
+            } else if (event.type == NSEventTypeKeyDown && event.keyCode == 36 && !shortcut(event) &&
                        (event.modifierFlags & NSEventModifierFlagCommand) && host.submit) {
                 emit(host.submit, 0, nil);
             } else {
@@ -787,8 +886,10 @@ Event td_next(uint64_t idle, uint64_t refresh) {
 }
 
 void td_copy(uint8_t *dest, size_t length) {
-    if (length == host.payload.length && length) memcpy(dest, host.payload.bytes, length);
+    NSData *data = host ? host.payload : detached;
+    if (length == data.length && length) memcpy(dest, data.bytes, length);
     host.payload = nil;
+    detached = nil;
 }
 
 // Reconcile siblings in drawing order. Reusing the actual AppKit views keeps
@@ -950,17 +1051,39 @@ void td_panel(const NSRect *frame, const Surface *surface) {
 
 void td_glass(const NSRect *frame, double radius, uint32_t tint, uint64_t interactive) {
     @autoreleasepool {
-        NSGlassEffectView *v = (NSGlassEffectView *)node(NSGlassEffectView.class, *frame);
+        if (@available(macOS 26.0, *)) if (liquidGlass()) {
+            NSGlassEffectView *v = (NSGlassEffectView *)node(NSGlassEffectView.class, *frame);
+            if (!v.contentView) {
+                Canvas *content = [[Canvas alloc] initWithFrame:v.bounds];
+                content.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+                v.contentView = content;
+            }
+            v.cornerRadius = radius;
+            v.tintColor = tint ? color(tint) : nil;
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 270000
+            if (@available(macOS 27.0, *)) v.effectIsInteractive = interactive != 0;
+#endif
+            enter((Canvas *)v.contentView);
+            return;
+        }
+        GlassPane *v = (GlassPane *)node(GlassPane.class, *frame);
         if (!v.contentView) {
             Canvas *content = [[Canvas alloc] initWithFrame:v.bounds];
             content.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+            content.wantsLayer = YES;
             v.contentView = content;
+            [v addSubview:content];
+            v.material = NSVisualEffectMaterialPopover;
+            v.state = NSVisualEffectStateActive;
+            v.wantsLayer = YES;
+            v.layer.masksToBounds = YES;
+            v.layer.cornerCurve = kCACornerCurveContinuous;
         }
-        v.cornerRadius = radius;
-        v.tintColor = tint ? color(tint) : nil;
-#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 270000
-        if (@available(macOS 27.0, *)) v.effectIsInteractive = interactive != 0;
-#endif
+        // The Quick Add panel has nothing of its own behind it.
+        v.blendingMode = host.captureRoot && host.parents.firstObject == host.captureRoot
+            ? NSVisualEffectBlendingModeBehindWindow : NSVisualEffectBlendingModeWithinWindow;
+        v.layer.cornerRadius = radius;
+        v.contentView.layer.backgroundColor = color(tint).CGColor;
         enter(v.contentView);
     }
 }
@@ -1164,6 +1287,27 @@ void td_hit(const NSRect *frame, TEXT(label), const Action *action) {
     }
 }
 
+// 0 is unavailable, 1 ready and 2 ready with automatic checks.
+uint64_t td_updates(void) {
+    @autoreleasepool { return !host.updates.ready ? 0 : host.updates.automatic ? 2 : 1; }
+}
+
+void td_change_updates(uint64_t action) {
+    @autoreleasepool {
+        if (action == 1) [host.updates check];
+        else host.updates.automatic = !host.updates.automatic;
+    }
+}
+
+uint64_t td_version(void) {
+    @autoreleasepool {
+        NSData *data = [TDUpdates.version dataUsingEncoding:NSUTF8StringEncoding];
+        if (host) host.payload = data;
+        else detached = data;
+        return data.length;
+    }
+}
+
 void td_switch(const NSRect *frame, TEXT(label), uint64_t checked, uint64_t token) {
     @autoreleasepool {
         NSSwitch *toggle = (NSSwitch *)node(NSSwitch.class, *frame);
@@ -1277,8 +1421,12 @@ void td_input(const NSRect *frame, TEXT(key), TEXT(value), TEXT(placeholder), co
         field.delegate = host;
         field.token = token;
         field.accept = accept;
-        field.usesSingleLineMode = YES;
-        field.lineBreakMode = NSLineBreakByTruncatingTail;
+        // A pasted list of tasks keeps its line breaks until it is added.
+        field.multiline = (style->flags & 16) != 0;
+        field.usesSingleLineMode = !field.multiline;
+        field.cell.wraps = field.multiline;
+        field.cell.scrollable = !field.multiline;
+        field.lineBreakMode = field.multiline ? NSLineBreakByWordWrapping : NSLineBreakByTruncatingTail;
         if (![field.stringValue isEqualToString:STR(value)]) field.stringValue = STR(value);
         [field setAccessibilityLabel:STR(placeholder)];
         host.inputs[STR(key)] = field;
@@ -1495,6 +1643,44 @@ uint64_t td_alert(TEXT(title), TEXT(message), TEXT(confirm)) {
         [alert addButtonWithTitle:confirmLen ? STR(confirm) : @"OK"];
         if (confirmLen) [alert addButtonWithTitle:@"Cancel"];
         return [alert runModal] == NSAlertFirstButtonReturn;
+    }
+}
+
+uint64_t td_choose(TEXT(title), TEXT(message), TEXT(first), TEXT(second)) {
+    @autoreleasepool {
+        if (!host.window) return 0;
+        NSAlert *alert = [NSAlert new];
+        alert.messageText = STR(title);
+        alert.informativeText = STR(message);
+        [alert addButtonWithTitle:STR(first)];
+        [alert addButtonWithTitle:STR(second)];
+        [alert addButtonWithTitle:@"Cancel"];
+        NSModalResponse answer = [alert runModal];
+        return answer == NSAlertFirstButtonReturn ? 1 : answer == NSAlertSecondButtonReturn ? 2 : 0;
+    }
+}
+
+uint64_t td_folder(TEXT(message), TEXT(prompt)) {
+    @autoreleasepool {
+        NSOpenPanel *panel = NSOpenPanel.openPanel;
+        panel.canChooseDirectories = YES;
+        panel.canChooseFiles = NO;
+        panel.canCreateDirectories = YES;
+        panel.message = STR(message);
+        panel.prompt = STR(prompt);
+        if ([panel runModal] != NSModalResponseOK) return 0;
+        host.payload = [panel.URL.path dataUsingEncoding:NSUTF8StringEncoding];
+        return host.payload.length;
+    }
+}
+
+// An empty path looks in the places where the Swift app keeps its database.
+uint64_t td_swift_archive(TEXT(path)) {
+    @autoreleasepool {
+        NSData *data = TDSwiftArchive(pathLen ? STR(path) : nil);
+        if (host) host.payload = data;
+        else detached = data;
+        return data.length;
     }
 }
 

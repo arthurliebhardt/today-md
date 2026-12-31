@@ -12,6 +12,9 @@ void td_prepare(double width, double height) {
     }
 }
 
+// Draw with the material that macOS 14 and 15 use.
+void td_plain_glass(uint64_t plain) { plainGlass = plain != 0; }
+
 static NSUInteger inspect(NSView *root) {
     NSUInteger count = 0;
     for (NSView *child in root.subviews) {
@@ -25,7 +28,10 @@ static NSUInteger inspect(NSView *root) {
         NSView *group = nil;
         if ([child isKindOfClass:Canvas.class]) group = (Canvas *)child;
         if ([child isKindOfClass:TDWeekGrid.class]) group = child;
-        if ([child isKindOfClass:NSGlassEffectView.class]) group = ((NSGlassEffectView *)child).contentView;
+        if ([child isKindOfClass:GlassPane.class]) group = ((GlassPane *)child).contentView;
+        if (@available(macOS 26.0, *)) {
+            if ([child isKindOfClass:NSGlassEffectView.class]) group = ((NSGlassEffectView *)child).contentView;
+        }
         if ([child isKindOfClass:NSScrollView.class]) group = [(NSScrollView *)child documentView];
         if (group.subviews.count) {
             NSUInteger descendants = inspect(group);

@@ -15,7 +15,10 @@ priv enum Lane { Today, Week, Backlog }
 priv enum Color { Blue, Purple, Coral, Teal, Orange, Pink, Green, Gold }
 
 @derive(Copy, Eq, std.Json)
-priv enum Symbol { Case, Person, House, Plane, Heart, Book, Brush, Leaf, Folder, Code }
+priv enum Symbol {
+    Case, Person, House, Plane, Heart, Book, Brush, Leaf, Folder, Code
+    Checklist, Calendar, Study, Star, Bolt, Cart, Food, Music, Game, Gym, Tag, Palette
+}
 
 @derive(Eq, std.Json)
 priv struct Project {
@@ -39,6 +42,10 @@ priv struct Task {
     starred: bool
     @std.Json(omit_empty)
     block: Option<TimeBlock> = .None
+    plan: TaskPlan = .{}
+    // Seconds since 1970. Tasks from before this was recorded have none.
+    @std.Json(omit_empty)
+    created: Option<u64> = .None
     sample: bool = false
     @std.Json(omit_empty)
     swift_id: str = ""
@@ -88,13 +95,19 @@ priv fn list_name(b: Board, id: Option<ListId>) -> str {
     if project(b, id) is .Some(p) { p.name.clone() } else { "Inbox" }
 }
 
+// Markdown files keep "Inbox" for these tasks. On screen that name belongs to
+// the Workspace page for unplanned work, which can hold tasks from any list.
+priv fn list_label(b: Board, id: Option<ListId>) -> str {
+    if project(b, id) is .Some(p) { p.name.clone() } else { "No List" }
+}
+
 priv fn scope_title(b: Board, scope: Scope) -> str {
     match scope {
         .All => "All Tasks"
         .Today => "Today"
         .Starred => "Starred"
         .Completed => "Completed"
-        .Inbox => "Inbox"
+        .Inbox => "No List"
         .List(id) => list_name(b, .Some(id))
     }
 }
@@ -148,6 +161,7 @@ priv enum Change {
     Move(TaskId, Lane, Option<TaskId>)
     Assign(TaskId, Option<ListId>)
     Many(Vec<TaskId>, Batch)
+    Capture(Vec<CaptureDraft>)
     Schedule(TaskId, Option<TimeBlock>, u64)
     ClearSamples
 }
@@ -158,6 +172,7 @@ priv enum EditError { Missing, Title, Duplicate, Invalid }
 priv fn edit(mut b: Board, move change: Change) fails { EditError } {
     match move change {
         .Many(ids, operation) => edit_many(mut b, ids, operation)?
+        .Capture(drafts) => add_captures(mut b, drafts)?
         .Schedule(id, block, today) => set_block(mut b, id, move block, today)?
         .SaveList(p) => {
             let name = p.name.trim()

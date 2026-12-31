@@ -1,0 +1,348 @@
+namespace today
+
+@derive(Copy, Eq)
+priv enum WorkAction {
+    Page(Page), Fold(PlanGroup), FoldDone, Draft, Add, Step(bool), Shift(bool)
+    Notes, Update, UpdateText, Record, Revise(u64), ReviseText, SaveRevision
+    Move(TaskId, PlanGroup), Send(PlanGroup), Prioritize, Finish, Drop(PlanGroup, Option<TaskId>), DropDone
+    Estimate(Option<u64>), ChooseGroup, ChooseEstimate, FollowUp, Writing, Resize, EndResize
+}
+
+priv struct WorkspaceState {
+    page: Page = .Today
+    current: Option<TaskId> = .None
+    writing: bool = false
+    draft: str = ""
+    // Unfinished updates stay with their task while others are open.
+    updates: Map<u64,str> = Map.new<u64,str>()
+    revising: Option<u64> = .None
+    revised: str = ""
+    folded: Vec<PlanGroup> = []
+    done_hidden: bool = false
+    notice: str = ""
+    span: f64 = 0.0
+}
+
+// A section without a group holds finished tasks, or every search result.
+priv struct WorkSection { group: Option<PlanGroup>, rows: Vec<u64> = [] }
+
+priv fn working(app: App) -> bool { app.prefs.layout == .Workspace }
+
+priv fn searching(app: App) -> bool { !app.query.trim_view().is_empty() }
+
+priv fn in_logbook(app: App) -> bool {
+    working(app) && !searching(app) && app.workspace.page == .Logbook && !(app.scope is .List(_))
+}
+
+priv fn work_sections(app: App) -> Vec<WorkSection> needs { Mac } {
+    let b = app.store.board
+    if searching(app) { return [WorkSection { group: .None, rows: visible(b, .All, app.query) }] }
+    let sections: Vec<WorkSection> = [WorkSection { group: .Some(group) } for group in plan_groups()]
+    let done: Vec<u64> = []
+    if in_logbook(app) { return [] }
+    for i in 0..b.tasks.len() {
+        let task = b.tasks[i]
+        let group = plan_group(task)
+        let shown = if app.scope is .List(id) { task.list == .Some(id) } else { group_page(group) == app.workspace.page }
+        if !shown { continue }
+        if task.done { done.push(i); continue }
+        for section in mut sections { if section.group == .Some(group) { section.rows.push(i) } }
+    }
+    // Today always offers both priorities as places to drop a task.
+    let both = !(app.scope is .List(_)) && app.workspace.page == .Today
+    sections.retain { section => !section.rows.is_empty() || (both && section.group is .Some(.Next | .Later)) }
+    if !done.is_empty() { sections.push(WorkSection { group: .None, rows: move done }) }
+    move sections
+}
+
+priv fn section_open(app: App, section: WorkSection) -> bool {
+    if searching(app) { return true }
+    if section.group is .Some(group) { !app.workspace.folded.contains(group) } else { !app.workspace.done_hidden }
+}
+
+priv fn work_ids(app: App) -> Vec<TaskId> needs { Mac } {
+    let ids: Vec<TaskId> = []
+    for section in work_sections(app) {
+        if !section_open(app, section) { continue }
+        for i in section.rows { ids.push(app.store.board.tasks[i].id) }
+    }
+    move ids
+}
+
+priv fn open_task(mut app: App, id: TaskId) fails { EditError } {
+    let .Some(i) = task_index(app.store.board, id) else { fail .Missing }
+    app.focused_lane = app.store.board.tasks[i].lane
+    if !(app.editor is .Task(e) && e.mode != .New && e.draft.id == id) { app.workspace.revising = .None }
+    app.editor = .Task(task_editor(app.store.board.tasks[i].clone(), .Details))
+    app.focus = "window"
+    if !working(app) { return }
+    app.workspace.current = .Some(id)
+    if !searching(app) { show_task(mut app, app.store.board.tasks[i].clone()) }
+}
+
+// Bring the page, list and section that contain a task into view.
+priv fn show_task(mut app: App, task: Task) {
+    let group = plan_group(task)
+    if !(app.scope is .List(list) && task.list == .Some(list)) {
+        app.scope = .All
+        app.workspace.page = group_page(group)
+    }
+    if task.done { app.workspace.done_hidden = false }
+    else { app.workspace.folded.retain { item => item != group } }
+}
+
+// Sheets replace the open editor. When one closes, or the open task is
+// deleted, the document pane returns to a task instead of going blank.
+priv fn keep_selection(mut app: App) needs { Mac } {
+    if !working(app) { return }
+    if app.editor is .Task(e) && e.mode != .New { app.workspace.current = .Some(e.draft.id); return }
+    if !(app.editor is .None) || in_logbook(app) { return }
+    let id = app.workspace.current
+    if !(id is .Some(known) && task_index(app.store.board, known).is_some()) {
+        let ids = work_ids(app)
+        id = if ids.is_empty() { .None } else { .Some(ids[0]) }
+    }
+    app.workspace.current = id
+    if id is .Some(task) && task_index(app.store.board, task) is .Some(i) {
+        app.editor = .Task(task_editor(app.store.board.tasks[i].clone(), .Details))
+    }
+}
+
+priv fn show_page(mut app: App, page: Page) {
+    dismiss(mut app)
+    select_scope(mut app, .All)
+    app.workspace.page = page
+    app.workspace.current = .None
+    if page == .Logbook { app.workspace.writing = false }
+}
+
+priv fn start_capture(mut app: App) {
+    if in_logbook(app) { show_page(mut app, .Inbox) }
+    app.query = ""
+    app.workspace.writing = false
+    app.focus = "add"
+}
+
+priv fn work_drafts(app: App) -> Vec<CaptureDraft> {
+    let list: Option<ListId> = if app.scope is .List(id) { .Some(id) } else { .None }
+    let group = if list.is_some() { PlanGroup.Later } else { capture_group(app.workspace.page) }
+    parse_captures(app.workspace.draft, group, list, app.store.board.lists)
+}
+
+priv fn work_hint(app: App) -> str {
+    if !app.workspace.notice.is_empty() { return app.workspace.notice.clone() }
+    let drafts = work_drafts(app)
+    if drafts.is_empty() { return "Try  Review copy 20m #Work @next" }
+    if drafts.len() > 1 { return "Return to add ${drafts.len()} tasks" }
+    let first = drafts[0]
+    let parts: Vec<str> = [group_name(first.group)]
+    if first.list is .Some(_) { parts.push(list_name(app.store.board, first.list)) }
+    if first.minutes is .Some(n) { parts.push(duration_label(n)) }
+    parts.push("⇧Return to write notes")
+    std.text.join(parts, "  ·  ")
+}
+
+priv fn add_work(mut app: App, write: bool) needs { Mac, std.sys.Fs } fails { StoreError, EditError } {
+    let drafts = work_drafts(app)
+    if drafts.is_empty() { return }
+    let first = TaskId { raw: app.store.board.next_id }
+    let group = drafts[0].group
+    apply(mut app.store, .Capture(move drafts))?
+    app.workspace.draft = ""
+    let shown = work_ids(app).contains(first)
+    if write || shown { open_task(mut app, first)? }
+    if !write && !shown { app.workspace.notice = "Added to ${group_name(group)}" }
+    app.focus = if write { "notes" } else { "add" }
+}
+
+// The heading, bullet or checkbox in front of a selected line isn't part of
+// the follow-up's title.
+priv fn follow_title(raw: str) -> str {
+    let title = log_line(raw)
+    if check_mark(title).is_some() { return title[6..].trim() }
+    let start = 0u64
+    while start < title.len() && title.byte(start) == '#' { start += 1 }
+    if start > 0 && start < title.len() && title.byte(start) == ' ' { return title[start..].trim() }
+    if title.starts_with("- ") || title.starts_with("* ") || title.starts_with("+ ") { return title[2..].trim() }
+    move title
+}
+
+priv fn add_follow_up(mut app: App) needs { Mac, std.sys.Fs } fails { StoreError, EditError } {
+    let .Task(e) = app.editor else { return }
+    let task = e.draft.clone()
+    let span = Mac.selection()
+    let title = if span.end > span.start && span.end <= task.note.len() { follow_title(task.note[span.start..span.end].clone()) } else { "" }
+    if title.is_empty() { app.workspace.notice = "Select text in the note first"; return }
+    apply(mut app.store, .Capture([CaptureDraft { title, group: .Inbox, list: task.list, source: .Some(task.id) }]))?
+    app.workspace.notice = "Follow-up added to Inbox"
+}
+
+priv fn open_id(app: App) -> Option<TaskId> {
+    if app.editor is .Task(e) && e.mode != .New { .Some(e.draft.id) } else { .None }
+}
+
+priv fn change_open(mut app: App, move task: Task) needs { std.sys.Fs } fails { StoreError, EditError } {
+    apply(mut app.store, .SaveTask(move task))?
+    refresh_task(mut app)
+}
+
+priv fn step_task(mut app: App, forward: bool) needs { Mac } fails { EditError } {
+    let ids = work_ids(app)
+    if ids.is_empty() { return }
+    let last = ids.len() - 1
+    let here: Option<u64> = if app.workspace.current is .Some(id) { ids.find_index({ key => key == id }) } else { .None }
+    let next = if here is .Some(i) {
+        if forward { std.num.min(i + 1, last) } else if i > 0 { i - 1 } else { 0u64 }
+    } else if forward { 0u64 } else { last }
+    open_task(mut app, ids[next])?
+}
+
+// Reorder an open task among its neighbors in the same section.
+priv fn shift_task(mut app: App, forward: bool) needs { Mac, std.sys.Fs } fails { StoreError, EditError } {
+    let .Some(id) = open_id(app) else { return }
+    if searching(app) { return }
+    let b = app.store.board
+    for section in work_sections(app) {
+        let .Some(group) = section.group else { continue }
+        let .Some(at) = section.rows.find_index({ i => b.tasks[i].id == id }) else { continue }
+        if (forward && at + 1 >= section.rows.len()) || (!forward && at == 0) { return }
+        let target = if forward { at + 2 } else { at - 1 }
+        let before: Option<TaskId> = if target < section.rows.len() { .Some(b.tasks[section.rows[target]].id) } else { .None }
+        apply(mut app.store, .Many([id], .Plan(group, before)))?
+        return
+    }
+}
+
+priv fn move_work(mut app: App, id: TaskId, group: PlanGroup, before: Option<TaskId>) needs { std.sys.Fs }
+    fails { StoreError, EditError } {
+    let ids: Vec<TaskId> = if app.editor is .Group(_) && selected(app, id) { selection_ids(app) } else { [id] }
+    apply(mut app.store, .Many(move ids, .Plan(group, before)))?
+    refresh_task(mut app)
+}
+
+priv fn save_update(mut app: App, at: Option<u64>) needs { std.sys.Fs } fails { StoreError, EditError } {
+    let .Some(id) = open_id(app) else { return }
+    let .Some(i) = task_index(app.store.board, id) else { fail .Missing }
+    let task = app.store.board.tasks[i].clone()
+    if at is .Some(index) { task.note = change_update(task.note, index, app.workspace.revised)? }
+    else {
+        let text = app.workspace.updates.get_cloned(id.raw) ?? ""
+        task.note = record_update(task.note, text, app.store.clock)
+    }
+    if task != app.store.board.tasks[i] { change_open(mut app, move task)? }
+    if at.is_some() { app.workspace.revising = .None }
+    else {
+        let _ = app.workspace.updates.remove(id.raw)
+        app.focus = "update"
+    }
+}
+
+priv fn unfinished_work(app: App) -> bool {
+    if !app.workspace.draft.trim_view().is_empty() { return true }
+    for key in app.workspace.updates.keys_view() {
+        if app.workspace.updates.get_view(key) is .Some(text) && !text.trim_view().is_empty() { return true }
+    }
+    false
+}
+
+// Escape first leaves a text field. Pressing it again steps back one level.
+priv fn work_escape(mut app: App) needs { Mac } {
+    let field = Mac.typing()
+    app.focus = "window"
+    if app.workspace.revising.is_some() { app.workspace.revising = .None; return }
+    if field == 2 { app.query = ""; return }
+    if field != 0 { return }
+    if app.editor is .Group(_) { app.editor = .None; return }
+    if app.workspace.writing { app.workspace.writing = false; return }
+    app.query = ""
+}
+
+priv fn change_work(mut app: App, action: WorkAction, source: u64, move value: str)
+    needs { Mac, std.sys.Fs } fails { StoreError, EditError } {
+    match action {
+        .Page(page) => show_page(mut app, page)
+        .Fold(group) => {
+            if app.workspace.folded.contains(group) { app.workspace.folded.retain { item => item != group } }
+            else { app.workspace.folded.push(group) }
+        }
+        .FoldDone => app.workspace.done_hidden = !app.workspace.done_hidden
+        .Draft => app.workspace.draft = move value
+        .Add => add_work(mut app, source == 1)?
+        .Step(forward) => step_task(mut app, forward)?
+        .Shift(forward) => shift_task(mut app, forward)?
+        .Notes => if open_id(app).is_some() { app.focus = "notes" }
+        .Update => {
+            let .Task(current) = app.editor else { return }
+            if current.raw {
+                let e = current.clone()
+                e.raw = false
+                e.prose_end = prose_end(e.draft.note)
+                app.editor = .Task(move e)
+            }
+            app.focus = "update"
+        }
+        .UpdateText => if open_id(app) is .Some(id) { app.workspace.updates.insert(id.raw, move value) }
+        .Record => save_update(mut app, .None)?
+        .Revise(index) => {
+            let .Task(e) = app.editor else { return }
+            let log = work_log(e.draft.note)
+            if index >= log.entries.len() { fail .Missing }
+            app.workspace.revised = e.draft.note[log.entries[index].start..log.entries[index].end].clone()
+            app.workspace.revising = .Some(index)
+            app.focus = "revision"
+        }
+        .ReviseText => app.workspace.revised = move value
+        .SaveRevision => {
+            let index = app.workspace.revising
+            if index.is_some() { save_update(mut app, index)? }
+        }
+        .Move(id, group) => move_work(mut app, id, group, .None)?
+        .Send(group) => if open_id(app) is .Some(id) { move_work(mut app, id, group, .None)? }
+        .Prioritize => if open_id(app) is .Some(id) && task_index(app.store.board, id) is .Some(i) {
+            let next = if plan_group(app.store.board.tasks[i]) == .Next { PlanGroup.Later } else { PlanGroup.Next }
+            move_work(mut app, id, next, .None)?
+        }
+        .Finish => if open_id(app) is .Some(id) { apply(mut app.store, .Complete(id))?; refresh_task(mut app) }
+        .Drop(group, before) => move_work(mut app, .{ raw: source }, group, before)?
+        .DropDone => {
+            let id = TaskId { raw: source }
+            let ids: Vec<TaskId> = if app.editor is .Group(_) && selected(app, id) { selection_ids(app) } else { [id] }
+            apply(mut app.store, .Many(move ids, .Status(true)))?
+            refresh_task(mut app)
+        }
+        .Estimate(minutes) => {
+            if minutes is .Some(n) && !valid_estimate(n) { fail .Invalid }
+            let .Some(id) = open_id(app) else { return }
+            let .Some(i) = task_index(app.store.board, id) else { fail .Missing }
+            let task = app.store.board.tasks[i].clone()
+            task.plan.minutes = minutes
+            change_open(mut app, move task)?
+        }
+        .FollowUp => add_follow_up(mut app)?
+        .Writing => {
+            app.workspace.writing = !app.workspace.writing
+            if app.workspace.writing { app.focus = "notes" }
+        }
+        .Resize => app.prefs.list_width = work_list_width(app.workspace.span, source)
+        .EndResize => {
+            let width = if source == 0 { 0u64 } else { work_list_width(app.workspace.span, source) }
+            change_prefs(mut app, Preferences { list_width: width, ..app.prefs })?
+        }
+        .ChooseGroup | .ChooseEstimate => fail .Invalid
+    }
+}
+
+priv const LIST_MIN: f64 = 280.0
+priv const PAGE_MIN: f64 = 360.0
+
+// The grip reports the document's width. Store the list's own width, so a
+// larger window gives the extra space to writing.
+priv fn work_list_width(span: f64, page: u64) -> u64 {
+    std.num.clamp(span - GUTTER - page.to_f64(), LIST_MIN, std.num.max(LIST_MIN, span - GUTTER - PAGE_MIN)).to_u64()
+}
+
+priv fn list_pane_width(span: f64, preferred: u64) -> f64 {
+    let automatic = std.num.clamp(span * 0.405, 324.0, 490.0)
+    let width = if preferred == 0 { automatic } else { preferred.to_f64() }
+    std.num.clamp(width, LIST_MIN, std.num.max(LIST_MIN, span - GUTTER - PAGE_MIN))
+}

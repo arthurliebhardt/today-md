@@ -20,7 +20,7 @@ priv fn list_row(mut ui: UI, app: App, task: Task, y: f64, w: f64, lines: Vec<st
         icon(w - 368.0, 15.0, 22.0, "note.text", 13.0, t.sub)
     }
     fill(rect(w - 318.0, 22.0, 8.0, 8.0), 4.0, color)
-    text(w - 302.0, 17.0, 104.0, list_name(b, task.list), 13.0, t.sub, MEDIUM, mark)
+    text(w - 302.0, 17.0, 104.0, list_label(b, task.list), 13.0, t.sub, MEDIUM, mark)
     icon(w - 191.0, 15.0, 22.0, lane_icon(task.lane), 13.0, tint(t, lane_color(task.lane)), MEDIUM)
     text(w - 162.0, if task.block.is_some() { 8.0 } else { 17.0 }, 76.0, lane_name(task.lane), 13.0, t.sub, MEDIUM)
     if task.block is .Some(block) {

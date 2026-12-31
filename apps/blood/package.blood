@@ -7,9 +7,10 @@ Package {
     ffi: Ffi {
         symbols: ["td_*"]
         macos: Link {
-            c_sources: ["native/appkit.m", "native/capture.m", "native/week.m", "native/calendar.m"]
+            c_sources: ["native/appkit.m", "native/capture.m", "native/week.m", "native/calendar.m", "native/folder.m", "native/swift.m", "native/update.m"]
             c_flags: ["-fobjc-arc"]
             frameworks: ["AppKit", "Carbon", "CoreServices", "EventKit", "QuartzCore", "UniformTypeIdentifiers"]
+            libs: ["sqlite3"]
         }
     }
 }

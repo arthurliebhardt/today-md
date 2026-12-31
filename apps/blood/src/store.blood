@@ -20,6 +20,8 @@ priv struct Store {
     archive_issue: Option<StoreError> = .None
     issue_file: str = ""
     revision: u64 = 0
+    // Updated with each event. Zero means the current time is unknown.
+    clock: u64 = 0
 }
 
 priv fn validate(b: Board) fails { StoreError } {
@@ -38,6 +40,7 @@ priv fn validate(b: Board) fails { StoreError } {
             fail .Format
         }
         if t.list is .Some(id) && !list_ids.contains(id.raw) { fail .Format }
+        if t.plan.minutes is .Some(n) && !valid_estimate(n) { fail .Format }
         if t.block is .Some(block) {
             if !valid_block(block) || (!block.key.is_empty() && !links.insert(block.key.clone())) { fail .Format }
         }
@@ -84,11 +87,11 @@ priv fn open_store(path: str) -> Store needs { std.sys.Fs } fails { StoreError }
 }
 
 // Use the bytes we already wrote for history. Bound both the number of edits
-// and their combined size so a large import cannot multiply memory use by 50.
+// and their combined size so a large import cannot multiply memory use by 100.
 priv fn remember(mut stack: Vec<HistoryEntry>, move snapshot: HistoryEntry) {
     let bytes = snapshot.data.len()
     for entry in stack { bytes += entry.data.len() }
-    while !stack.is_empty() && (stack.len() >= 50 || bytes > MAX_BYTES) {
+    while !stack.is_empty() && (stack.len() >= 100 || bytes > MAX_BYTES) {
         bytes -= stack[0].data.len()
         let _ = stack.try_remove(0)
     }
@@ -96,7 +99,7 @@ priv fn remember(mut stack: Vec<HistoryEntry>, move snapshot: HistoryEntry) {
 }
 
 @derive(Copy)
-priv enum Write { Edit, Import, Undo, Redo, CalendarRefresh }
+priv enum Write { Edit, Import, Undo, Redo, CalendarRefresh, Remote }
 
 priv fn recovery_path(store: Store) -> str {
     std.path.join(std.path.parent(store.path) ?? ".", "before-restore.json")
@@ -107,6 +110,7 @@ priv fn recovery_path(store: Store) -> str {
 priv fn publish(mut store: Store, move next: Board, change: Write)
     needs { std.sys.Fs } fails { StoreError } {
     if store.board == next { return }
+    if change is .Edit | .CalendarRefresh { stamp_plans(store.board, mut next, store.clock) }
     validate(next)?
     let encoded = std.json.encode(next)
     if encoded.len() > MAX_BYTES { fail .TooLarge }
@@ -144,7 +148,7 @@ priv fn publish(mut store: Store, move next: Board, change: Write)
             let _ = store.redo.try_pop()
             remember(mut store.undo, move previous)
         }
-        .CalendarRefresh => {
+        .CalendarRefresh | .Remote => {
             store.undo.clear()
             store.redo.clear()
         }

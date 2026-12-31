@@ -23,6 +23,11 @@ priv fn samples() -> Board {
     sample(mut b, .Backlog, 4, "Explore the Dolomites", false, "")
     sample(mut b, .Today, 1, "Review the weekly plan", false, "", true)
     sample(mut b, .Today, 2, "Water the plants", false, "", true)
+    b.tasks[0].plan.minutes = .Some(45)
+    b.tasks[1].plan.minutes = .Some(20)
+    b.tasks[2].plan.placement = .Some(.Later)
+    b.tasks[3].plan.placement = .Some(.Later)
+    b.tasks[9].plan.placement = .Some(.Inbox)
     move b
 }
 

@@ -106,6 +106,7 @@ priv fn calendar_settings_fields(mut ui: UI, app: App) needs { Mac } {
     } else {
         button(mut ui, rect(28.0, 112.0, 144.0, 35.0), "Disconnect", .Plan(.Disconnect))
         button(mut ui, rect(180.0, 112.0, 103.0, 35.0), "Refresh", .Plan(.Reload))
+        if ready { button(mut ui, rect(292.0, 112.0, 188.0, 35.0), "Link Swift App Blocks…", .Plan(.Adopt)) }
         if locked { button(mut ui, rect(292.0, 112.0, 188.0, 35.0), "System Settings", .Plan(.SystemSettings)) }
     }
     text(29.0, 166.0, 410.0, "New time blocks", 13.0, t.sub, SEMI)

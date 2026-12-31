@@ -92,7 +92,7 @@ priv enum PlanAction {
     Week, Shift(bool), Reset, Settings, Close, Shelf, Fold(Lane), Filter
     Edit(TaskId), New(u64), Submit, Title, Date, Time, Duration, Length(u64), Suggest, Remove
     ChangeDay(bool), Destination, Choose(u64), ToggleCalendar(u64), ShowAll, DefaultLength(u64)
-    Connect, Disconnect, Reload, SystemSettings, ReadEvent(u64), OpenLink, ViewTask(TaskId), AllDay(u64)
+    Connect, Adopt, Disconnect, Reload, SystemSettings, ReadEvent(u64), OpenLink, ViewTask(TaskId), AllDay(u64)
     Drop(u64), Adjust(TaskId), Tick, Feed, Changed, Jump(TaskId), ScheduleNext(TaskId)
 }
 

@@ -1,0 +1,43 @@
+namespace today
+
+// Build a database with the released app's schema, then one with Workspace.
+test "the Swift database imports lists, notes, steps, dates and plans without being changed" {
+    provide { Mac, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("today-swift")?
+        defer std.r#test.TempDir.close(move dir)?
+        for modern in [false, true] {
+            let path = std.path.join(dir.path(), "tasks-$modern.sqlite")
+            let extra = if modern { ", plan_json TEXT" } else { "" }
+            let sql = "CREATE TABLE task_lists (id TEXT PRIMARY KEY, name TEXT, icon TEXT, color_name TEXT, sort_order INTEGER);
+CREATE TABLE tasks (id TEXT PRIMARY KEY, list_id TEXT, title TEXT, is_done INTEGER, block_raw TEXT, sort_order INTEGER, creation_date REAL, scheduling_state_raw TEXT$extra);
+CREATE TABLE task_notes (task_id TEXT PRIMARY KEY, content TEXT, last_modified REAL);
+CREATE TABLE subtasks (id TEXT PRIMARY KEY, task_id TEXT, title TEXT, is_completed INTEGER, sort_order INTEGER);
+INSERT INTO task_lists VALUES ('AAAAAAAA-0000-4000-8000-00000000000A', 'Köche', 'fork.knife', 'green', 0);
+INSERT INTO tasks (id, list_id, title, is_done, block_raw, sort_order, creation_date) VALUES
+ ('AAAAAAAA-0000-4000-8000-000000000001', 'AAAAAAAA-0000-4000-8000-00000000000A', 'Second', 1, 'today', 1, 1700000000.5),
+ ('AAAAAAAA-0000-4000-8000-000000000002', NULL, 'First', 0, 'today', 0, 1700000100);
+INSERT INTO task_notes VALUES ('AAAAAAAA-0000-4000-8000-000000000001', 'It''s a note', 1700000000);
+INSERT INTO subtasks VALUES ('AAAAAAAA-0000-4000-8000-000000000003', 'AAAAAAAA-0000-4000-8000-000000000001', 'A step', 1, 0);"
+            if modern { sql.push("UPDATE tasks SET plan_json = '{\"placement\":\"later\",\"estimateMinutes\":25,\"completedAt\":721692800,\"sourceTaskID\":\"AAAAAAAA-0000-4000-8000-000000000002\"}' WHERE is_done = 1;") }
+            let made = std.sys.Process.run(std.sys.argv_command(["/usr/bin/sqlite3", path.clone(), sql.clone()]))?
+            assert made.stderr.is_empty()
+            let before = std.sys.Fs.read(path)?
+            let files = std.sys.Fs.list(dir.path())?.len()
+            let size = Mac.swift_archive(path)
+            assert size > 0
+            let b = import_board(payload(size))?
+            assert b.tasks.len() == 2 && b.tasks[0].title == "First" && b.lists[0].name == "Köche" && b.lists[0].icon == .Food
+            let task = b.tasks[1]
+            assert task.done && task.note == "It's a note\n- [x] A step" && task.created == .Some(1700000000) && task.list == .Some(b.lists[0].id)
+            assert task.swift_id == "aaaaaaaa-0000-4000-8000-000000000001"
+            if modern {
+                assert task.plan.minutes == .Some(25) && plan_group(task) == .Later && task.plan.source == .Some(b.tasks[0].id)
+                assert task.plan.completed == .Some(1700000000)
+            } else { assert task.plan == (TaskPlan {}) }
+            assert std.sys.Fs.read(path)? == before && std.sys.Fs.list(dir.path())?.len() == files
+        }
+        assert Mac.swift_archive(std.path.join(dir.path(), "missing.sqlite")) == 0
+        std.sys.Fs.write(std.path.join(dir.path(), "junk.sqlite"), std.bytes.of_str("not a database"))?
+        assert Mac.swift_archive(std.path.join(dir.path(), "junk.sqlite")) == 0
+    }
+}

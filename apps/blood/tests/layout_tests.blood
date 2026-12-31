@@ -3,6 +3,7 @@ namespace today
 priv extern service Probe {
     fn prepare(w: f64, h: f64) = "td_prepare"
     fn inspect() -> u64 = "td_check"
+    fn plain_glass(plain: u64) = "td_plain_glass"
     fn reposition(fraction: f64) -> u64 = "td_position"
     fn time_in_zone(zone: [u8], start: u64, minutes: u64) -> u64 = "td_time_in_zone"
 }
@@ -96,15 +97,15 @@ test "the task and list editors fit at minimum height without a window" {
                 assert Probe.inspect() > 0
             }
         }
-        let ui = UI { w: 502.0, h: 394.0, theme: theme(false) }
+        let ui = UI { w: 502.0, h: 436.0, theme: theme(false) }
         Probe.prepare(ui.w, ui.h)
         let _ = Mac.begin(1, "list")
         list_fields(mut ui, app, app.store.board.lists[0], ui.w, ui.h)
         Mac.finish(0, 0, 0, 0, 0)
         assert Probe.inspect() > 0
-        Probe.prepare(508.0, 488.0)
+        Probe.prepare(508.0, 527.0)
         let _ = Mac.begin(1, "settings")
-        settings_fields(mut ui, app, 508.0, 488.0)
+        settings_fields(mut ui, app, 508.0, 527.0)
         Mac.finish(0, 0, 0, 0, 0)
         assert Probe.inspect() > 0
     }
@@ -261,7 +262,8 @@ test "detached Quick Add, menu bar and settings controls fit with long lists and
             for kind in [CaptureKind.Quick, .Menu, .Preview] {
                 app.capture.kind = kind
                 let preview = today_preview(app.store.board)
-                let size = capture_size(kind, preview.rows.len(), true)
+                app.sync.status = if dark { .Failed } else { .Off }
+                let size = capture_size(kind, preview.rows.len(), true, dark)
                 Probe.prepare(size.w, size.h)
                 let _ = Mac.begin(1, "capture")
                 capture_content(mut ui, app, preview, size.w, size.h)
@@ -335,5 +337,125 @@ test "calendar settings, disconnection and time editor use detached AppKit contr
             Mac.finish(0,0,0,0,0)
             assert Probe.inspect() > 0
         }
+    }
+}
+
+test "folder sync controls fit in every state" {
+    provide { Mac, Probe, std.sys.MemFs } {
+        let app = App { store: open_store("/workspace.json")? }
+        for dark in [false, true] {
+            for status in [SyncStatus.Off, .Idle, .Waiting, .Conflict, .Failed] {
+                app.sync.status = status
+                app.sync.state.path = if status == .Off { "" } else { "/Users/me/Library/Mobile Documents/com~apple~CloudDocs/A long folder name/Today MD" }
+                app.sync.notice = if status == .Failed { sync_message(.Folder, "") } else { "" }
+                let ui = UI { w: 508.0, h: 318.0, theme: theme(dark) }
+                Probe.prepare(508.0, 318.0)
+                let _ = Mac.begin(if dark { 2 } else { 1 }, "folder-sync")
+                sync_fields(mut ui, app)
+                Mac.finish(0, 0, 0, 0, 0)
+                assert Probe.inspect() > 0
+            }
+        }
+    }
+}
+
+test "Workspace fits every supported window with its list, document, search and Logbook" {
+    provide { Mac, Probe } {
+        let app = App { store: .{ path: "", board: samples(), clock: 1798350000 }, date: "Sunday, December 27" }
+        clock_update(mut app.planner, 20814 * DAY + 610)
+        app.prefs.layout = .Workspace
+        let b = app.store.board.clone()
+        let note = "Some context for the task.\n\n- [ ] One\n- [ ] Two"
+        for i in 0..9u64 { note = record_update(note, "Update $i with enough words to need a second line in a narrow document pane, more or less", 1798300000 + i * 4000) }
+        let long = b.tasks[0].clone()
+        long.note = move note
+        long.title = "A long title that needs more than one line in the list and has an estimate beside it"
+        long.plan = TaskPlan { minutes: .Some(90), source: .Some(b.tasks[2].id) }
+        long.block = .Some(.{ start: 20815 * DAY + 550, minutes: 45 })
+        app.store.board.tasks[0] = long.clone()
+        app.store.board.tasks[1].plan.placement = .Some(.Later)
+        app.store.board.tasks[10].plan.completed = .Some(1798340000)
+        for width in [860.0f64, 980.0, 1059.0, 1060.0, 1200.0, 1320.0, 1800.0, 2300.0] {
+            for height in [560.0f64, 757.0, 1200.0] {
+                Probe.prepare(width, height)
+                for preferred in [0u64, 280, 900] {
+                    app.prefs.list_width = preferred
+                    app.workspace = WorkspaceState { draft: if preferred == 900 { "One\nTwo\nThree\nFour\nFive" } else { "" }, revising: .Some(1) }
+                    app.workspace.updates.insert(long.id.raw, "Half")
+                    app.editor = .Task(task_editor(long.clone(), .Details))
+                    app.error = if preferred == 280 { "Note changed on disk." } else { "" }
+                    app.note_conflict = preferred == 280
+                    let ui = draw(mut app)
+                    assert Probe.inspect() > 0 && app.docked
+                    assert ui.actions.contains(.Work(.Draft)) && ui.actions.contains(.Prose) && ui.actions.contains(.Work(.Record))
+                    assert ui.actions.contains(.Open(b.tasks[2].id)) && ui.actions.contains(.Work(.EndResize))
+                    assert ui.actions.contains(.Work(.Drop(.Later, .None))) && ui.actions.contains(.Work(.ChooseEstimate))
+                    app.workspace.writing = true
+                    let writing = draw(mut app)
+                    assert Probe.inspect() > 0 && !writing.actions.contains(.Work(.Draft)) && writing.actions.contains(.Prose)
+                    app.workspace.writing = false
+                }
+                app.error = ""
+                app.note_conflict = false
+                app.query = "ryokan"
+                let found = draw(mut app)
+                assert Probe.inspect() > 0 && found.actions.contains(.Open(b.tasks[4].id)) && !found.actions.contains(.Work(.Draft))
+                app.query = ""
+                app.editor = .None
+                app.workspace.page = .Logbook
+                let log = draw(mut app)
+                assert Probe.inspect() > 0 && log.actions.contains(.Open(long.id)) && !log.actions.contains(.Prose)
+                app.workspace.page = .Inbox
+                let empty = draw(mut app)
+                assert Probe.inspect() > 0 && empty.actions.contains(.Work(.Draft))
+                app.workspace.page = .Today
+                app.editor = .Group(Selection { ids: [b.tasks[0].id, b.tasks[1].id], anchor: b.tasks[0].id })
+                let group = draw(mut app)
+                assert Probe.inspect() > 0 && group.actions.contains(.ChooseGroupLane)
+            }
+        }
+    }
+}
+
+test "large Workspace lists and Logbooks only create the rows in view" {
+    provide { Mac, Probe } {
+        let app = App { store: .{ path: "", board: empty_board(), clock: 1798350000 } }
+        app.prefs.layout = .Workspace
+        clock_update(mut app.planner, 20814 * DAY + 610)
+        for i in 0..1000u64 {
+            app.store.board.tasks.push(Task { title: "Task $i", done: i % 4 == 0, plan: .{ completed: .Some(1798000000 + i * 100) }, ..new_task(app.store.board, .All, .Today) })
+            app.store.board.next_id += 1
+        }
+        Probe.prepare(1320.0, 804.0)
+        let last = app.store.board.tasks[996].id
+        let first = draw(mut app)
+        assert first.actions.len() < 260 && !first.actions.contains(.Open(last)) && Probe.inspect() > 0
+        assert Probe.reposition(1.0) == 1
+        assert draw(mut app).actions.contains(.Open(last)) && Probe.inspect() > 0
+        app.workspace.page = .Logbook
+        let log = draw(mut app)
+        assert log.actions.len() < 200 && log.actions.contains(.Open(last)) && Probe.inspect() > 0
+    }
+}
+
+test "views without Liquid Glass keep the same layout, including the updates sheet" {
+    provide { Mac, Probe } {
+        let app = App { store: .{ path: "", board: samples(), clock: 1798350000 }, date: "Sunday, December 27" }
+        Probe.plain_glass(1)
+        defer Probe.plain_glass(0)
+        for layout in [Layout.Workspace, .Board, .List, .Planner] {
+            for width in [860.0f64, 1320.0] {
+                app.prefs.layout = layout
+                Probe.prepare(width, 700.0)
+                let ui = draw(mut app)
+                assert ui.actions.contains(.Layout(.Workspace)) && Probe.inspect() > 0
+            }
+        }
+        let ui = UI { w: 508.0, h: 150.0, theme: theme(false) }
+        Probe.prepare(508.0, 150.0)
+        let _ = Mac.begin(1, "updates")
+        updates_fields(mut ui)
+        Mac.finish(0, 0, 0, 0, 0)
+        assert Probe.inspect() > 0 && !ui.actions.contains(.Update(.Check))
     }
 }

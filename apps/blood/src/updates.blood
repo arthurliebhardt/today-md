@@ -1,0 +1,30 @@
+namespace today
+
+priv fn updates_fields(mut ui: UI) needs { Mac } {
+    let t = ui.theme
+    let state = Mac.updates()
+    let ready = state != 0
+    icon_button(mut ui, 18.0, 17.0, 34.0, "chevron.left", "Back to Settings", t.accent, .Settings, 15.0)
+    text(54.0, 22.0, 370.0, "Updates", 18.0, t.text, BOLD)
+    icon_button(mut ui, 452.0, 17.0, 34.0, "xmark", "Close", t.sub, .CloseTask, 12.0)
+    let version = payload(Mac.version())
+    text(29.0, 68.0, 450.0, version, 14.0, t.text, SEMI)
+    let hint = if ready { "Today MD checks for new releases and asks before installing one." }
+        else { "This copy was built from source. Releases downloaded from GitHub update themselves." }
+    text(29.0, 91.0, 450.0, hint, 13.0, t.sub, 0.0, WRAP)
+    if !ready { return }
+    Mac.panel(rect(28.0, 140.0, 452.0, 50.0), .{ fill: t.control, radius: 16.0 })
+    text(17.0, 15.0, 340.0, "Check for updates automatically", 14.0, t.text, MEDIUM)
+    Mac.toggle(rect(393.0, 12.0, 44.0, 26.0), "Check for updates automatically", if state == 2 { 1 } else { 0 }, bind(mut ui, .Update(.Automatic)))
+    Mac.end()
+    button(mut ui, rect(28.0, 208.0, 452.0, 36.0), "Check for Updates…", .Update(.Check), true)
+}
+
+@derive(Copy, Eq)
+priv enum UpdateAction { Check, Automatic }
+
+priv fn updates_sheet(mut ui: UI) needs { Mac } {
+    Mac.sheet(508.0, if Mac.updates() == 0 { 150.0 } else { 268.0 })
+    updates_fields(mut ui)
+    Mac.end()
+}

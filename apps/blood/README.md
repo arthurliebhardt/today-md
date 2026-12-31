@@ -2,8 +2,10 @@
 
 ## Build and open the app
 
-Use an Apple silicon Mac with macOS 26 or later and Xcode or Command Line Tools
-with the macOS 26 SDK. Run these commands from the repository root.
+The app runs on Apple silicon and Intel Macs with macOS 14.4 or later. Liquid
+Glass appears on macOS 26. Earlier versions use the standard blurred material.
+To build it, use an Apple silicon Mac and Xcode or Command Line Tools with the
+macOS 26 SDK. Run these commands from the repository root.
 
 ```sh
 pnpm build:macos
@@ -12,13 +14,48 @@ open "apps/blood/dist/Today MD.app"
 
 Without pnpm, run `bash apps/blood/scripts/build.sh`. The build script signs
 the bundle locally and creates `apps/blood/dist/Today-MD-Blood.zip`.
-Public distribution and notarization still use the
-[Swift release process](../macos/RELEASE.md).
+Set `TODAY_MD_ARCHS=arm64` to build only for Apple silicon. See
+[Release the app](#release-the-app) for signed downloads.
 
 The build uses [Blood 0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25).
 The [compiler wrapper](scripts/blood.sh) first checks the checkout and your
 `PATH`. If needed, it downloads and verifies the Apple silicon archive.
 The built app runs without the compiler.
+
+## Plan and document work in Workspace
+
+Workspace is the first view on a new Mac. It keeps a daily list beside a page
+for the selected task. Press **⌘4** or click the first view button to open it.
+Board, List and Planner show the same tasks, and the app remembers your choice.
+
+| Workspace | Board |
+| --- | --- |
+| Up next, Later | Today |
+| This Week | This Week |
+| Backlog, Inbox | Backlog |
+
+1. Press **N** and type a title, or paste several titles with one per line.
+2. End a title with details if you like, as in `Review copy 20m #Work @next`.
+   `#Work` is an existing list. Use hyphens for spaces, as in `#Web-Design`.
+   Destinations are `@next`, `@later`, `@week`, `@backlog` and `@inbox`.
+   Anything the app doesn't recognize stays in the title.
+3. Press **Return** to keep adding, or **Shift-Return** to write notes.
+4. Press **L** and type an update. **Return** adds it to the task's work log
+   with the time. Click an update to correct it.
+5. Select a sentence in the note and press **⇧⌘Return** to create a follow-up
+   in **Inbox**. It links back to the original task.
+
+New tasks on the Today page start in **Later**. Press **P** to move a task
+between **Up next** and **Later**, or drag it. **J** and **K** move through the
+list. Press **⌘/** for all shortcuts. **Escape** leaves a text field first, so
+the single-key shortcuts work again.
+
+**Logbook** lists updates and completed tasks by day. Tasks completed before
+this version have no recorded time and appear under **Earlier completions**.
+Drag the divider to resize the list. Click the arrows above a task to hide the
+list while you write.
+
+The work log is a `## Work log` section at the end of the Markdown note.
 
 ## Capture a task from another app
 
@@ -70,7 +107,7 @@ the board and keeps capture available. **⌘Q** quits the app.
   In a narrow window, the sidebar button opens the navigation menu.
 - Press **Command-Shift-N** to create a list. Use the pencil next to the list
   title to rename it or change its icon and color. Deleting a list moves its
-  tasks into **Inbox**.
+  tasks to **No List**.
 - Press **Command-Z** to undo a change or **Command-Shift-Z** to redo it.
   The text editor has its own undo history.
 - Press **Command-/** or click the question mark in the sidebar for the
@@ -153,6 +190,7 @@ is saved in the JSON workspace and that task’s Markdown file.
 1. Choose **View > Calendar Settings…** and click **Connect macOS Calendar**.
    Allow [Calendar access](https://developer.apple.com/documentation/eventkit/accessing-the-event-store)
    to show meetings and edit linked time blocks.
+   A new event includes the task's list, lane and note.
 2. Select the calendars to display. In **New time blocks**, choose a
    writable calendar if you want new blocks to appear in Calendar too.
    Set the default length to 30, 60, 90 or 120 minutes.
@@ -165,6 +203,10 @@ linked to this workspace. Changes to a linked title or time in Calendar
 can update the task. If you delete an event in Calendar, the task keeps
 its time locally. If both apps move the same event independently, Today MD
 keeps the local time separately and leaves the Calendar event intact.
+
+**Link Swift App Blocks…** connects upcoming events that the Swift app created
+to the same tasks here. It works for tasks you brought over with an import or
+folder sync, and the Swift app still recognizes the events.
 
 **Disconnect** pauses Calendar updates and resets the default for new
 blocks to local storage. Edits to previously linked blocks, including
@@ -241,6 +283,9 @@ the note. Leave `today_md_id` and `today_md_format` in place.
 | `done` | `true` completes the task. `false` reopens it. |
 | `today_md_start` | Local start time, such as `2026-12-30T09:15` |
 | `today_md_minutes` | Block length in minutes. Allow at least 15 minutes and finish by midnight. |
+| `workspace_group` | `later` in the Today lane or `inbox` in Backlog |
+| `estimate_minutes` | Time estimate from 1 to 1440 minutes |
+| `completed_at` | Completion time, such as `2026-12-27T05:40:00Z` |
 
 Remove both scheduling properties to clear a time block. A new schedule in
 Markdown starts as a local block. Editing an existing linked block updates
@@ -277,33 +322,76 @@ cards within a lane leaves the files alone.
 - Right-click a task and choose **Export Note…** to save a single Markdown
   document. **File > Export Markdown…** writes a checklist of the entire
   board grouped by lane.
-- **File > Export Backup…** saves the entire workspace as JSON. Use this
-  format to restore lists, task order, notes, completion, and stars.
-- **File > Restore Backup…** accepts the Blood format and version 1 JSON
-  backups from the Swift app. The app shows the replacement counts before
-  saving. It keeps the previous workspace in `before-restore.json` until the
-  next restore. You can also undo the restore during the current session.
+- **File > Export Backup…** creates a dated folder with a JSON backup and one
+  Markdown file per task. The Swift app can import the JSON file too, but
+  ignores stars and time blocks.
+- **File > Import from Swift App…** reads the Swift app's database directly.
+  It never changes that database, so you can keep both apps installed.
+- **File > Import Backup…** accepts backups from both apps. Choose **Merge** to add the backup's tasks to
+  this board or **Replace** to swap the whole board. The app shows the
+  counts first and keeps the previous workspace in `before-restore.json`
+  until the next import. You can also undo the import during the session.
 
-Swift imports assign new local IDs and remember the Swift IDs. Restoring
-an updated Swift backup keeps the filenames of matching tasks. Native
+A merge never changes or removes a task that is already on the board. Lists
+with the same name are combined. A task is skipped if the board already has
+one with the same title, list, lane, completion and note, so merging a
+backup twice adds nothing the second time. If either copy was edited, you
+keep both. Merged time blocks start as local blocks.
+
+Swift imports assign new local IDs. **Replace** also remembers the Swift
+IDs, so importing an updated Swift backup keeps the filenames of matching tasks. Native
 subtasks become Markdown checkboxes. When a matching checkbox already
-exists, its state takes precedence. Some list icons fall back to a folder.
-Creation dates, scheduling metadata, and sync history stay in the
-original backup. The Swift app cannot restore the new version 2 backups.
+exists, its state takes precedence. Creation dates, estimates, completion
+times and follow-up links carry over. Sync history stays in the backup.
+
+## Sync a folder between Macs
+
+Choose **File > Folder Sync…** and select a folder in iCloud Drive, OneDrive
+or another synced location. Do the same on your other Macs. The Swift app
+can use the same folder, so you can run either edition on each Mac.
+
+Today MD syncs two seconds after a change, when a file in the folder
+changes, when you return to the app, and before it quits. It waits while you
+have an unfinished edit. A Mac that only has the sample tasks adopts the
+tasks already in the folder.
+
+| In the sync folder | Contents |
+| --- | --- |
+| `today-md-sync.json` | Lists and tasks, with a version counter per Mac |
+| `Markdown Archive/` | One note per task in the Swift app's format. You can edit these files or add new ones. |
+| `Conflict Backups/` | The version you didn't choose, and edited notes that were replaced |
+
+If this Mac and the folder both changed since the last sync, Today MD stops
+and shows a warning in the toolbar. Open it and choose **Use Folder Version**
+or **Keep This Mac's Version**. The other version is saved in `Conflict
+Backups` first. To bring its tasks back, merge it with **Import Backup…**.
+
+- Stars and time blocks sync between Blood apps. The Swift app doesn't have
+  them and drops them from the file when it saves. Each Mac that already
+  has the task keeps its own values.
+- Estimates, Later, Inbox, completion times and follow-up links use the format
+  of the Swift Workspace branch. Released Swift versions drop them on save.
+  This app then keeps its own values.
+- Calendar connections stay on each Mac. A synced time block moves the
+  linked event only on the Mac that created it.
+- Receiving changes clears undo and redo, as with edits from Obsidian.
+- **Stop Syncing…** leaves your tasks and the folder's files in place.
+- The local **Markdown Archive** uses a different format. Choose a folder
+  outside Today MD's own data folder for syncing.
 
 ## Files on this Mac
 
 The app stores `workspace.json`, `preferences.json`, `Markdown Archive/`,
-`markdown-index.json`, Calendar settings, linked block records and recovery files in
+`markdown-index.json`, `folder-sync.json`, Calendar settings, linked block records and recovery files in
 `~/Library/Application Support/Today MD Blood/`. Choose **Settings > Show
 Data in Finder** to locate the workspace. The app holds an exclusive lock
 and replaces the JSON file atomically on save. If an external edit changes
 the file, it stops saving until you reopen the app. Undo and redo keep up
-to 50 snapshots per direction, limited to 64 MiB per stack.
+to 100 snapshots per direction, limited to 64 MiB per stack.
 
 Set `TODAY_MD_HOME` to use another directory for testing. The app never
-opens the Swift database or its sync folder. This edition omits shared-folder
-sync, purchases, and automatic updates.
+changes the Swift database, and reads it only when you import from it. It reads a
+sync folder only after you choose one. This edition has no purchases.
 
 ## Development and verification
 
@@ -313,6 +401,18 @@ and [selection.blood](src/selection.blood) define individual and batch edits.
 [archive.blood](src/archive.blood) selects changed notes,
 [archive_note.blood](src/archive_note.blood) reads and writes properties,
 and [reconcile.blood](src/reconcile.blood) imports external edits.
+[folder_sync.blood](src/folder_sync.blood) exchanges boards with a shared folder,
+[shared_archive.blood](src/shared_archive.blood) reads and writes the Swift
+snapshot, and [shared_note.blood](src/shared_note.blood) reproduces the note
+fingerprints from
+[TodayMdObsidianBridge.swift](../macos/today-md/Helpers/TodayMdObsidianBridge.swift).
+Change both when the shared format changes.
+[backup.blood](src/backup.blood) restores and merges backups,
+[export.blood](src/export.blood) writes them, and [swift.m](native/swift.m) reads
+the Swift database.
+[plan.blood](src/plan.blood) defines groups, quick capture and the work log.
+[workspace.blood](src/workspace.blood) handles Workspace commands and
+[workspace_view.blood](src/workspace_view.blood) draws it.
 [schedule.blood](src/schedule.blood) calculates times and availability.
 [planner_view.blood](src/planner_view.blood) lays out both calendars,
 [week.m](native/week.m) handles grid gestures, and
@@ -363,3 +463,22 @@ guest. Set `TODAY_MD_FIXTURE_APP` to its guest path and
 only, add `--events-only` to the interactive test command to exercise the
 real Calendar connection. The test can approve Calendar access for the
 two guest test apps. Never run this check in a personal desktop session.
+
+## Release the app
+
+Releases use the certificates, secrets and Sparkle key described in the
+[Swift release guide](../macos/RELEASE.md#one-time-setup). Allow tags matching
+`blood-v*` in the **macos-release** environment first.
+
+1. Raise the version in [package.blood](package.blood), and the version and build
+   number in [Info.plist](assets/Info.plist).
+2. Merge the change, then push a tag such as `blood-v0.2.0`. The
+   [workflow](../../.github/workflows/release-blood.yml) tests, signs, notarizes
+   and publishes a universal app.
+
+The app updates from its own signed feed in the `blood-feed` release. Blood
+releases are never marked as latest, because installed Swift apps update from
+GitHub's latest release. Keep the `blood-feed` release in place.
+
+To check packaging without credentials, run
+`TODAY_MD_REHEARSE=1 bash apps/blood/scripts/release.sh`.

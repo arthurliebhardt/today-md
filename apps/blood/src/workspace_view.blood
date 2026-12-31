@@ -1,0 +1,411 @@
+namespace today
+
+// The list and the document are separate surfaces. The document wraps the
+// same editor and draft as the board's details panel.
+priv fn work_surface(mut ui: UI, x: f64, w: f64) -> f64 needs { Mac } {
+    let h = ui.h - 137.0
+    Mac.glass(rect(x, 117.0, w, h), 25.0, 0, 0)
+    fill(rect(0.0, 0.0, w, h), 25.0, if ui.theme.dark { 0x162338d9 } else { 0xf9fcffd9 }, ui.theme.edge)
+    h
+}
+
+priv fn work_view(mut ui: UI, mut app: App, x: f64, sections: Vec<WorkSection>) needs { Mac } {
+    let span = ui.w - x - 24.0
+    app.workspace.span = span
+    if in_logbook(app) { logbook_view(mut ui, app, x, span); return }
+    let writing = app.workspace.writing && open_id(app).is_some()
+    if writing { work_page(mut ui, app, x, span); return }
+    let list = list_pane_width(span, app.prefs.list_width)
+    work_list(mut ui, app, sections, x, list)
+    let page = span - list - GUTTER
+    Mac.divider(rect(x + list, 117.0, GUTTER, ui.h - 137.0), page, PAGE_MIN, std.num.max(PAGE_MIN, span - GUTTER - LIST_MIN),
+        bind(mut ui, .Work(.Resize)), bind(mut ui, .Work(.EndResize)))
+    if app.editor is .Group(group) { group_panel(mut ui, app, group, page) }
+    else { work_page(mut ui, app, x + list + GUTTER, page) }
+}
+
+priv fn work_capture(mut ui: UI, app: App, w: f64) -> f64 needs { Mac } {
+    let t = ui.theme
+    let draft = app.workspace.draft
+    let lines = 1u64
+    for i in 0..draft.len() { if draft.byte(i) == '\n' { lines += 1 } }
+    let wide = Mac.measure(draft, .{ size: 15.0, color: 0 }) > w - 124.0
+    let rows = std.num.clamp(if wide && lines == 1 { 2u64 } else { lines }, 1u64, 4u64)
+    let h = 26.0 + 19.0 * rows.to_f64()
+    let ready = !draft.trim_view().is_empty()
+    Mac.panel(rect(14.0, 14.0, w - 28.0, h), .{ radius: 14.0, fill: if t.dark { 0x20344bff } else { 0xffffffff },
+        stroke: if ready { t.accent } else { t.rule }, line: if ready { 1.5 } else { 1.0 } })
+    icon_button(mut ui, 6.0, 7.0, 32.0, "plus", "Add a task", t.accent, .Add(.Today), 15.0)
+    Mac.input(rect(41.0, 12.0, w - 114.0, h - 21.0), "add", draft, "Add a task",
+        .{ size: 15.0, color: t.text, flags: WRAP }, bind(mut ui, .Work(.Draft)), bind(mut ui, .Work(.Add)))
+    if ready { icon_button(mut ui, w - 68.0, 6.0, 33.0, "return", "Add to the list", t.accent, .Work(.Add), 15.0) }
+    else {
+        fill(rect(w - 59.0, 13.0, 20.0, 19.0), 5.0, t.control)
+        text(w - 59.0, 15.0, 20.0, "N", 11.5, t.sub, SEMI, CENTER)
+    }
+    Mac.end()
+    let note = !app.workspace.notice.is_empty()
+    text(22.0, 19.0 + h, w - 44.0, work_hint(app), 12.0, if note { t.accent } else { t.sub }, if note { MEDIUM } else { 0.0 })
+    h + 43.0
+}
+
+priv struct WorkRow { height: f64, wraps: bool, lines: Vec<str> = [] }
+
+priv fn work_row(app: App, task: Task, w: f64, words: Vec<str>) -> WorkRow needs { Mac } {
+    let space = w - 54.0 - (if task.plan.minutes.is_some() && !task.done { 57.0 } else { 0.0 })
+    let wraps = Mac.measure(task.title, .{ size: 15.0, weight: MEDIUM, color: 0 }) > space
+    let lines = matching_lines(task.note, words)
+    let meta = task.list.is_some() || task.block.is_some() || !words.is_empty()
+    let height = 44.0 + (if wraps { 19.0 } else { 0.0 }) + (if meta { 19.0 } else { 0.0 }) + 20.0 * lines.len().to_f64()
+    WorkRow { height, wraps, lines }
+}
+
+priv fn draw_work_row(mut ui: UI, app: App, task: Task, row: WorkRow, y: f64, w: f64, target: Intent) needs { Mac } {
+    let t = ui.theme
+    let b = app.store.board
+    let found = searching(app)
+    let surface = if selected(app, task.id) { task_surface(ui, app, task.id, 13.0) } else { Surface { radius: 13.0 } }
+    Mac.panel(rect(4.0, y, w, row.height), surface)
+    if !found { Mac.drop(bind(mut ui, target)) }
+    let estimate = if task.done { Option<u64>.None } else { task.plan.minutes }
+    let space = w - 54.0 - (if estimate.is_some() { 57.0 } else { 0.0 })
+    let flags = (if row.wraps { WRAP } else { 0u32 }) | (if task.done { STRIKE } else { 0u32 }) | (if found { HIGHLIGHT } else { 0u32 })
+    text(42.0, 11.0, space, task.title, 15.0, if task.done { t.sub } else { t.text }, MEDIUM, flags)
+    let top = if row.wraps { 52.0 } else { 33.0 }
+    for i in 0..row.lines.len() {
+        text(42.0, top + 20.0 * i.to_f64(), w - 58.0, row.lines[i], 13.0, t.sub, 0.0, HIGHLIGHT)
+    }
+    top += 20.0 * row.lines.len().to_f64()
+    let left = 42.0
+    if project(b, task.list) is .Some(p) {
+        fill(rect(left, top + 5.0, 8.0, 8.0), 4.0, tint(t, p.color))
+        let size = std.num.min(w * 0.42, Mac.measure(p.name, .{ size: 12.5, color: 0 }) + 2.0)
+        text(left + 14.0, top, size, p.name, 12.5, t.sub)
+        left += size + 25.0
+    }
+    if task.block is .Some(block) {
+        icon(left - 2.0, top - 1.0, 20.0, "clock", 11.5, t.accent, MEDIUM)
+        text(left + 20.0, top, std.num.max(0.0, w - left - 30.0), "${day_label(block.start / DAY, app.planner.now / DAY)} ${clock_text(block.start)}", 12.5, t.accent)
+    } else if found { text(left, top, std.num.max(0.0, w - left - 12.0), group_name(plan_group(task)), 12.5, t.sub) }
+    if estimate is .Some(n) { text(w - 66.0, 12.0, 54.0, duration_label(n), 13.0, t.sub, 0.0, RIGHT) }
+    Mac.hit(rect(0.0, 0.0, w, row.height), "Open ${task.title}", .{
+        token: bind(mut ui, .Open(task.id)), alternate: bind(mut ui, .Menu(task.id)), drag: task.id.raw, radius: 13.0 })
+    icon_button(mut ui, 5.0, 6.0, 32.0, if task.done { "checkmark.circle.fill" } else { "circle" },
+        "${if task.done { "Reopen" } else { "Complete" }} ${task.title}", if task.done { tint(t, .Green) } else { t.faint },
+        .Complete(task.id), 17.0)
+    Mac.end()
+}
+
+priv fn section_title(mut ui: UI, title: str, count: u64, open: bool, y: f64, w: f64, toggle: Intent, target: Intent) needs { Mac } {
+    let t = ui.theme
+    Mac.panel(rect(4.0, y, w, 40.0), .{ radius: 12.0 })
+    Mac.drop(bind(mut ui, target))
+    let size = Mac.measure(title, .{ size: 16.0, weight: SEMI, color: 0 })
+    text(11.0, 13.0, size + 2.0, title, 16.0, t.text, SEMI)
+    text(size + 22.0, 14.0, 50.0, "$count", 14.0, t.sub)
+    icon(w - 33.0, 10.0, 24.0, if open { "chevron.down" } else { "chevron.right" }, 11.0, t.sub, SEMI)
+    hit(mut ui, rect(0.0, 4.0, w, 36.0), "${if open { "Collapse" } else { "Expand" }} $title", toggle, 12.0)
+    Mac.end()
+}
+
+priv fn work_list(mut ui: UI, app: App, sections: Vec<WorkSection>, x: f64, w: f64) needs { Mac } {
+    let t = ui.theme
+    let h = work_surface(mut ui, x, w)
+    let found = searching(app)
+    let top = if found { 12.0 } else { work_capture(mut ui, app, w) }
+    let view_h = h - top - 10.0
+    let words: Vec<str> = if found { std.text.split_whitespace(app.query) } else { [] }
+    let inner_w = w - 34.0
+    let rows: Vec<WorkRow> = []
+    let total = 0u64
+    let content: f64 = 8.0
+    for section in sections {
+        total += section.rows.len()
+        if !found { content += 44.0 }
+        if !section_open(app, section) { continue }
+        for i in section.rows {
+            let row = work_row(app, displayed_task(app, i), inner_w, words)
+            content += row.height + 3.0
+            rows.push(move row)
+        }
+        if section.rows.is_empty() && section.group.is_some() { content += 38.0 }
+    }
+    if total == 0 && (found || sections.is_empty()) {
+        let title = if found { "No matching tasks" } else { "Nothing here yet" }
+        let hint = if found { "Try another title, list or note." } else { "Add one task per line, or finish a title with @week, #List or 20m." }
+        icon(w / 2.0 - 20.0, top + 24.0, 40.0, if found { "magnifyingglass" } else { "tray" }, 25.0, t.accent)
+        text(16.0, top + 70.0, w - 32.0, title, 17.0, t.text, SEMI, CENTER)
+        text(28.0, top + 98.0, w - 56.0, hint, 13.0, t.sub, 0.0, CENTER | WRAP)
+        Mac.end()
+        return
+    }
+    let inner = Mac.scroll(rect(8.0, top, w - 16.0, view_h), content)
+    let offset = Mac.scroll_height(content)
+    let row_w = std.num.min(inner_w, inner - 8.0)
+    let y = 0.0
+    let at = 0u64
+    for section in sections {
+        let open = section_open(app, section)
+        if !found {
+            if in_view(y, 40.0, offset, view_h) {
+                if section.group is .Some(group) {
+                    section_title(mut ui, group_name(group), section.rows.len(), open, y, row_w, .Work(.Fold(group)), .Work(.Drop(group, .None)))
+                } else { section_title(mut ui, "Done", section.rows.len(), open, y, row_w, .Work(.FoldDone), .Work(.DropDone)) }
+            }
+            y += 44.0
+        }
+        if !open { continue }
+        for i in section.rows {
+            let row = rows[at]
+            at += 1
+            if in_view(y, row.height, offset, view_h) {
+                let task = displayed_task(app, i)
+                let target: Intent = if section.group is .Some(group) { .Work(.Drop(group, .Some(task.id))) } else { .Work(.DropDone) }
+                draw_work_row(mut ui, app, task, row, y, row_w, target)
+            }
+            y += row.height + 3.0
+        }
+        if section.rows.is_empty() && section.group is .Some(group) {
+            Mac.panel(rect(4.0, y, row_w, 34.0), .{ radius: 12.0 })
+            Mac.drop(bind(mut ui, .Work(.Drop(group, .None))))
+            text(11.0, 7.0, row_w - 20.0, if group == .Next { "Drag your priorities here" } else { "Drop tasks here for later" }, 13.0, t.sub)
+            Mac.end()
+            y += 38.0
+        }
+    }
+    Mac.end()
+    Mac.end()
+}
+
+priv fn work_chip(mut ui: UI, x: f64, glyph: str, color: u32, label: str, room: f64, title: str, action: Intent) -> f64 needs { Mac } {
+    let t = ui.theme
+    let w = std.num.min(room - 46.0, Mac.measure(label, .{ size: 13.0, weight: MEDIUM, color: 0 }) + 2.0)
+    icon(x, 19.0, 22.0, glyph, 12.5, color, MEDIUM)
+    text(x + 25.0, 21.0, w, label, 13.0, t.sub, MEDIUM)
+    icon(x + w + 26.0, 21.0, 17.0, "chevron.down", 8.5, t.faint, SEMI)
+    hit(mut ui, rect(x - 4.0, 14.0, w + 48.0, 32.0), title, action)
+    x + w + 54.0
+}
+
+priv fn work_page(mut ui: UI, app: App, x: f64, full: f64) needs { Mac } {
+    let t = ui.theme
+    let h = work_surface(mut ui, x, full)
+    if !(app.editor is .Task(e) && e.mode != .New) {
+        let found = searching(app)
+        icon(full / 2.0 - 22.0, h * 0.34, 44.0, if found { "doc.text.magnifyingglass" } else { "square.and.pencil" }, 28.0, t.accent)
+        text(16.0, h * 0.34 + 54.0, full - 32.0, if found { "No task selected" } else { "Plan your first task" }, 18.0, t.text, SEMI, CENTER)
+        text(24.0, h * 0.34 + 84.0, full - 48.0, "Each task has a page for notes, steps and progress updates.", 13.5, t.sub, 0.0, CENTER | WRAP)
+        Mac.end()
+        return
+    }
+    let .Task(e) = app.editor else { Mac.end(); return }
+    // Long lines are hard to follow in a wide window.
+    let w = std.num.min(full, 860.0)
+    let task = e.draft
+    let b = app.store.board
+    Mac.panel(rect((full - w) / 2.0, 0.0, w, h), .{})
+    Mac.document(task.id.raw)
+    let group = plan_group(task)
+    let estimate = if task.plan.minutes is .Some(n) { duration_label(n) } else { "Estimate" }
+    let fixed = Mac.measure("${group_name(group)}$estimate", .{ size: 13.0, weight: MEDIUM, color: 0 }) + 110.0
+    let color = if project(b, task.list) is .Some(p) { tint(t, p.color) } else { t.faint }
+    let glyph = if project(b, task.list) is .Some(p) { symbol(p.icon) } else { "folder" }
+    let left = work_chip(mut ui, 18.0, glyph, color, list_label(b, task.list),
+        std.num.max(60.0, w - fixed - 104.0), "Change list", .ChooseList)
+    left = work_chip(mut ui, left, group_icon(group), tint(t, lane_color(task.lane)), group_name(group), 140.0, "Move task", .Work(.ChooseGroup))
+    let _ = work_chip(mut ui, left, "hourglass", t.sub, estimate, 120.0, "Set a time estimate", .Work(.ChooseEstimate))
+    let writing = app.workspace.writing
+    icon_button(mut ui, w - 80.0, 14.0, 32.0,
+        if writing { "arrow.down.right.and.arrow.up.left" } else { "arrow.up.left.and.arrow.down.right" },
+        if writing { "Show task list" } else { "Focus on writing" }, t.sub, .Work(.Writing), 14.0)
+    icon_button(mut ui, w - 48.0, 14.0, 32.0, "ellipsis", "Task options", t.sub, .Menu(task.id), 14.0)
+    fill(rect(20.0, 53.0, w - 40.0, 1.0), 0.0, t.rule)
+
+    icon_button(mut ui, 14.0, 65.0, 34.0, if task.done { "checkmark.circle.fill" } else { "circle" },
+        if task.done { "Reopen" } else { "Mark complete" }, if task.done { tint(t, .Green) } else { t.faint }, .Mark, 22.0)
+    Mac.input(rect(53.0, 64.0, w - 108.0, 38.0), "title", task.title, "Task title",
+        .{ size: 25.0, weight: BOLD, color: t.text }, bind(mut ui, .Title), 0)
+    icon_button(mut ui, w - 50.0, 66.0, 32.0, if task.starred { "star.fill" } else { "star" },
+        if task.starred { "Remove star" } else { "Star task" }, if task.starred { t.star } else { t.faint }, .Favorite, 17.0)
+    let dy: f64 = 14.0
+    if task.plan.source is .Some(origin) && task_index(b, origin) is .Some(i) {
+        icon(22.0, 104.0, 20.0, "arrow.turn.up.left", 11.5, t.sub, MEDIUM)
+        text(53.0, 105.0, w - 84.0, b.tasks[i].title, 13.0, t.accent, MEDIUM)
+        hit(mut ui, rect(18.0, 101.0, w - 40.0, 26.0), "Open the original task", .Open(origin))
+        dy = 34.0
+    }
+    let foot = if app.error.is_empty() { 14.0 } else { 58.0 }
+    let bottom = h - foot
+    if e.raw { notes_field(mut ui, e, w, bottom, dy) }
+    else {
+        let log = work_log(e.draft.note)
+        // In a short window the log keeps only its field, so the note and
+        // the steps stay usable.
+        let space = bottom - dy - 133.0
+        let log_h = if space < 320.0 { 40.0 } else { std.num.min(log_height(app, e, log, w), space * 0.38) }
+        let steps_bottom = bottom - log_h - 8.0
+        let checks = steps_for_display(e.draft.note)
+        let desired = if e.steps_hidden { 40.0 } else { 82.0 + 34.0 * checks.items.len().to_f64() }
+        let split = steps_bottom - std.num.min(desired, (steps_bottom - dy - 133.0) * 0.58)
+        notes_field(mut ui, e, w, split - 9.0, dy)
+        task_steps(mut ui, e, checks, w, split, steps_bottom)
+        work_updates(mut ui, app, e, log, w, bottom - log_h, log_h)
+    }
+    edit_status(mut ui, app, w, h)
+    Mac.end()
+    Mac.end()
+}
+
+priv fn update_wraps(value: str, w: f64) -> bool needs { Mac } { Mac.measure(value, .{ size: 13.5, color: 0 }) > w - 190.0 }
+
+priv fn log_height(app: App, e: TaskEditor, log: WorkLog, w: f64) -> f64 needs { Mac } {
+    if log.entries.is_empty() { return 40.0 }
+    let height = 76.0
+    for entry in log.entries { height += if update_wraps(e.draft.note[entry.start..entry.end].clone(), w) { 44.0 } else { 27.0 } }
+    height
+}
+
+priv fn update_time(app: App, at: u64) -> str needs { Mac } {
+    let minute = Mac.civil_minute(at)
+    if minute / DAY == app.planner.now / DAY { return clock_text(minute) }
+    "${short_month(minute / DAY)} ${date_for(minute / DAY).day.to_u64()} ${clock_text(minute)}"
+}
+
+// The newest update comes first here. The note keeps them in written order.
+priv fn work_updates(mut ui: UI, app: App, e: TaskEditor, log: WorkLog, w: f64, top: f64, height: f64) needs { Mac } {
+    let t = ui.theme
+    let n = log.entries.len()
+    let compact = n == 0 || height < 76.0
+    let field = if compact { top + 2.0 } else { top + 33.0 }
+    if !compact {
+        fill(rect(22.0, top, w - 44.0, 1.0), 0.0, t.rule)
+        icon(18.0, top + 6.0, 24.0, "clock.arrow.circlepath", 13.0, t.sub, MEDIUM)
+        text(45.0, top + 8.0, 130.0, "Work log", 15.0, t.text, SEMI)
+        text(w - 144.0, top + 9.0, 121.0, "$n", 13.0, t.sub, MEDIUM, RIGHT)
+    }
+    let draft = app.workspace.updates.get_cloned(e.draft.id.raw) ?? ""
+    fill(rect(16.0, field, w - 32.0, 34.0), 12.0, t.control)
+    icon(20.0, field + 5.0, 24.0, if compact { "clock.arrow.circlepath" } else { "plus" }, 13.0, t.accent, MEDIUM)
+    Mac.input(rect(51.0, field + 7.0, w - 112.0, 23.0), "update", draft, "Add an update",
+        .{ size: 14.0, color: t.text }, bind(mut ui, .Work(.UpdateText)), bind(mut ui, .Work(.Record)))
+    if !draft.trim_view().is_empty() {
+        icon_button(mut ui, w - 52.0, field + 1.0, 32.0, "arrow.up.circle.fill", "Save update", t.accent, .Work(.Record), 17.0)
+    }
+    let space = height - 71.0
+    if compact && n > 0 && draft.is_empty() { text(w - 130.0, field + 9.0, 100.0, counted(n, "update"), 12.5, t.sub, 0.0, RIGHT) }
+    if compact || space < 24.0 { return }
+    let content = log_height(app, e, log, w) - 76.0
+    let inner = Mac.scroll(rect(16.0, field + 38.0, w - 32.0, space), content)
+    let offset = Mac.scroll_height(content)
+    let y = 0.0
+    for k in 0..n {
+        let i = n - 1 - k
+        let value = e.draft.note[log.entries[i].start..log.entries[i].end].clone()
+        let wraps = update_wraps(value, w)
+        let row = if wraps { 44.0 } else { 27.0 }
+        if in_view(y, row, offset, space) {
+            text(6.0, y + 5.0, 96.0, update_time(app, log.entries[i].at), 12.5, t.sub)
+            if app.workspace.revising == .Some(i) {
+                fill(rect(106.0, y + 1.0, inner - 112.0, 26.0), 8.0, t.control, t.accent)
+                Mac.input(rect(112.0, y + 5.0, inner - 160.0, 20.0), "revision", app.workspace.revised, "Update",
+                    .{ size: 13.5, color: t.text }, bind(mut ui, .Work(.ReviseText)), bind(mut ui, .Work(.SaveRevision)))
+                icon_button(mut ui, inner - 37.0, y + 1.0, 26.0, "checkmark", "Save this update", t.accent, .Work(.SaveRevision), 12.0)
+            } else {
+                text(110.0, y + 4.0, inner - 122.0, value, 13.5, t.text, 0.0, if wraps { WRAP } else { 0 })
+                hit(mut ui, rect(104.0, y, inner - 110.0, row - 1.0), "Edit update", .Work(.Revise(i)), 8.0)
+            }
+        }
+        y += row
+    }
+    Mac.end()
+}
+
+priv fn long_day(day: u64, today: u64) -> str {
+    if day == today { return "Today" }
+    if today > 0 && day == today - 1 { return "Yesterday" }
+    let date = date_for(day)
+    "${std.time.weekday_long(std.time.weekday(date))}, ${std.time.month_long(date.month)} ${date.day.to_u64()}, ${date.year}"
+}
+
+priv fn logbook_view(mut ui: UI, app: App, x: f64, full: f64) needs { Mac } {
+    let t = ui.theme
+    let b = app.store.board
+    let h = work_surface(mut ui, x, full)
+    let rows = logbook(b)
+    if rows.is_empty() {
+        icon(full / 2.0 - 22.0, h * 0.3, 44.0, "book.closed", 28.0, t.accent)
+        text(16.0, h * 0.3 + 54.0, full - 32.0, "Nothing logged yet", 18.0, t.text, SEMI, CENTER)
+        text(24.0, h * 0.3 + 84.0, full - 48.0, "Task updates and completed tasks appear here by day.", 13.5, t.sub, 0.0, CENTER | WRAP)
+        Mac.end()
+        return
+    }
+    let days: Vec<u64> = [if row.at == 0 { 0u64 } else { Mac.civil_minute(row.at) / DAY } for row in rows]
+    let content: f64 = 16.0
+    for i in 0..rows.len() { content += 62.0 + (if i == 0 || days[i] != days[i - 1] { 54.0 } else { 0.0 }) }
+    let inner = Mac.scroll(rect(6.0, 8.0, full - 12.0, h - 16.0), content)
+    let offset = Mac.scroll_height(content)
+    let w = std.num.min(inner - 32.0, 740.0)
+    let left = (inner - w) / 2.0
+    let y = 4.0
+    for i in 0..rows.len() {
+        if i == 0 || days[i] != days[i - 1] {
+            if in_view(y, 54.0, offset, h) {
+                text(left + 4.0, y + 20.0, w - 8.0, if days[i] == 0 { "Earlier completions" } else { long_day(days[i], app.planner.now / DAY) },
+                    19.0, t.text, BOLD)
+            }
+            y += 54.0
+        }
+        if in_view(y, 62.0, offset, h) {
+            let row = rows[i]
+            let task = b.tasks[row.task]
+            Mac.panel(rect(left, y, w, 58.0), .{ radius: 13.0 })
+            if row.at > 0 { text(4.0, 11.0, 48.0, clock_text(Mac.civil_minute(row.at)), 13.5, t.sub, 0.0, RIGHT) }
+            let logged = row.entry.is_some()
+            icon(64.0, 8.0, 26.0, if logged { "clock.arrow.circlepath" } else { "checkmark.circle.fill" }, 15.0,
+                tint(t, if logged { .Orange } else { .Green }), MEDIUM)
+            text(100.0, 9.0, w - 140.0, task.title, 15.0, t.text, SEMI)
+            let detail = if row.entry is .Some(e) { task.note[e.start..e.end].clone() } else { "Completed" }
+            text(100.0, 31.0, w - 140.0, detail, 13.5, t.sub)
+            icon(w - 34.0, 15.0, 24.0, "arrow.up.right", 11.5, t.faint, MEDIUM)
+            hit(mut ui, rect(0.0, 0.0, w, 58.0), "Open ${task.title}", .Open(task.id), 13.0)
+            Mac.end()
+        }
+        y += 62.0
+    }
+    Mac.end()
+    Mac.end()
+}
+
+priv fn page_count(b: Board, page: Page) -> u64 {
+    let count = 0u64
+    for task in b.tasks { if !task.done && group_page(plan_group(task)) == page { count += 1 } }
+    count
+}
+
+priv fn page_row(mut ui: UI, app: App, y: f64, width: f64, page: Page) needs { Mac } {
+    let t = ui.theme
+    let current = app.scope == .All && !searching(app) && app.workspace.page == page
+    let color = match page { .Inbox => t.sub, .Today => tint(t, .Orange), .Week => tint(t, .Blue), .Backlog => tint(t, .Purple), .Logbook => tint(t, .Green) }
+    Mac.panel(rect(0.0, y, width, 38.0), .{ radius: 13.0, fill: if current { t.selected } else { 0 } })
+    icon(9.0, 6.0, 26.0, page_icon(page), 16.0, color, MEDIUM)
+    text(44.0, 9.0, width - 86.0, page_name(page), 14.5, t.text, if current { SEMI } else { MEDIUM })
+    if page != .Logbook { text(width - 43.0, 11.0, 29.0, "${page_count(app.store.board, page)}", 12.5, t.sub, MEDIUM, RIGHT) }
+    hit(mut ui, rect(0.0, 0.0, width, 38.0), page_name(page), .Work(.Page(page)), 13.0)
+    // Dropping on Today is a decision to do it, so it becomes a priority.
+    if page != .Logbook { Mac.drop(bind(mut ui, .Work(.Drop(if page == .Today { .Next } else { capture_group(page) }, .None)))) }
+    Mac.end()
+}
+
+priv fn work_menus(mut ui: UI, app: App) needs { Mac } {
+    if !working(app) || !(app.editor is .None | .Group(_) || inspecting(app)) { return }
+    let keys = ["key-n", "key-j", "key-k", "down", "up", "shift-down", "shift-up", "key-e", "key-l", "key-x",
+        "key-p", "key-t", "key-w", "key-b", "key-i"]
+    let actions = [Intent.Add(.Today), .Work(.Step(true)), .Work(.Step(false)), .Work(.Step(true)), .Work(.Step(false)),
+        .Work(.Shift(true)), .Work(.Shift(false)), .Work(.Notes), .Work(.Update), .Work(.Finish), .Work(.Prioritize),
+        .Work(.Send(.Next)), .Work(.Send(.Week)), .Work(.Send(.Backlog)), .Work(.Send(.Inbox))]
+    for i in 0..keys.len() {
+        if in_logbook(app) && i > 0 { break }
+        Mac.shortcut(keys[i], bind(mut ui, actions[i]), 0)
+    }
+    if inspecting(app) { Mac.shortcut("shift-command-return", bind(mut ui, .Work(.FollowUp)), 1) }
+}

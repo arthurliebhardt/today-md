@@ -1,0 +1,36 @@
+namespace today
+
+test "shared notes normalize list markers the way the Swift app does" {
+    let rows: Vec<[str; 2]> = [
+        ["- [ ]Call", "- [ ] Call"], ["  - [X]  Done", "  - [x] Done"], ["* item", "- item"], ["+\titem", "- item"],
+        ["-", "-"], ["- ", "- "], ["-word", "-word"], ["•dot", "- dot"], ["☐ box", "- [ ] box"], ["☑", "- [x]"],
+        ["1.  One", "1. One"], ["12.Two", "12. Two"], ["3.14 is pi", "3.14 is pi"], ["...and", ". ..and"],
+        ["Ends here. Next", "Ends here. Next"], ["\t10.\tTab", "\t10. Tab"], ["", ""], ["# Zoë", "# Zoë"]
+    ]
+    for row in rows { assert canonical_markdown(row[0]) == row[1] }
+    assert canonical_markdown("a\r\n* b\r- [X]c\n") == "a\n- b\n- [x] c\n"
+}
+
+test "a shared note keeps escaped titles, foreign properties and its fingerprint" {
+    let id = "0B6C1B5E-6C0E-4C67-9B5C-0A2E6B1D7F11"
+    let raw = "---\ntoday_md_baseline: \"abc\"\ntask_id: \"$id\"\ntitle: \"Say \\\"hi\\\" \\\\ bye\"\ndone: true\nlist: \"Unassigned\"\nlist_id: \"\"\nlane: \"This Week\"\nlane_raw: \"thisWeek\"\nscheduling_state: \"unscheduled\"\ncreated_at: \"2026-01-02T03:04:05.000Z\"\ntags:\n  - trip\n  - title: nested\nupdated_at: \"2026-01-02T03:04:06.250Z\"\n---\n\n* Pack\n"
+    let doc = parse_shared("anything.md", raw, 5)
+    assert doc.owned && doc.id == id && doc.baseline == "abc"
+    assert doc.title == .Some("Say \"hi\" \\ bye") && doc.done == .Some(true)
+    assert doc.list.is_none() && doc.lane == .Some("thisWeek") && doc.body == "* Pack\n"
+    assert doc.extra == "tags:\n  - trip\n  - title: nested\n"
+    assert shared_stamp(doc.updated) == "2026-01-02T03:04:06.250Z"
+    let same = parse_shared("other.md", raw.replace("* Pack", "- Pack").replace("06.250Z", "09.000Z"), 5)
+    assert same.revision == doc.revision
+    assert parse_shared("other.md", raw.replace("Pack", "Packed"), 5).revision != doc.revision
+}
+
+test "plain notes get the same identity on every Mac" {
+    let doc = parse_shared("trip-to_kyoto.md", "Book it", 7)
+    assert !doc.owned && doc.id == parse_shared("trip-to_kyoto.md", "Changed", 9).id
+    assert shared_uuid(doc.id) == .Some(doc.id.clone())
+    assert fallback_title(doc) == "Trip To Kyoto"
+    assert fallback_title(parse_shared("x.md", "Intro\n## Pack bags", 7)) == "Pack bags"
+    let named = parse_shared("trip--0b6c1b5e-6c0e-4c67-9b5c-0a2e6b1d7f11.md", "", 0)
+    assert named.id == "0B6C1B5E-6C0E-4C67-9B5C-0A2E6B1D7F11" && !named.owned
+}

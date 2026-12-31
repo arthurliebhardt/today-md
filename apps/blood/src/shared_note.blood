@@ -1,0 +1,307 @@
+namespace today
+
+// The shared folder uses the Swift app's document format. Its fingerprints
+// must match on every Mac, so these rules follow MarkdownInlineDisplay and
+// MarkdownTaskContent exactly, including how they normalize list markers.
+priv fn sha_text(value: str) -> str {
+    std.enc.hex_32(std.crypto.sha256(value))
+}
+
+priv fn uuid_text(hex: str) -> str {
+    "${hex[..8]}-${hex[8..12]}-${hex[12..16]}-${hex[16..20]}-${hex[20..32]}"
+}
+
+// Every Mac derives the same ID for a plain note or a new list name.
+priv fn stable_uuid(key: str) -> str {
+    let digest = std.crypto.sha256(key)
+    let hex = std.enc.hex_32(digest)
+    let variant = ["8", "9", "A", "B"]
+    let top = (digest[8] / 16 % 4).to_u64()
+    std.text.upper(uuid_text("${hex[..12]}8${hex[13..16]}${variant[top]}${hex[17..32]}"))
+}
+
+// UUIDs are uppercase in the folder and lowercase in the local workspace.
+priv fn shared_uuid(raw: str) -> Option<str> {
+    if raw.len() != 36 { return .None }
+    for i in 0..36u64 {
+        let ch = raw.byte(i)
+        if i == 8 || i == 13 || i == 18 || i == 23 {
+            if ch != '-' { return .None }
+        } else if !std.text.is_ascii_hexdigit(ch) { return .None }
+    }
+    .Some(std.text.upper(raw))
+}
+
+priv fn wide_space(ch: u32) -> bool {
+    (ch >= 9 && ch <= 13) || ch == 32 || ch == 0x85 || ch == 0xa0 || ch == 0x1680 || (ch >= 0x2000 && ch <= 0x200a) ||
+        ch == 0x2028 || ch == 0x2029 || ch == 0x202f || ch == 0x205f || ch == 0x3000
+}
+
+priv fn wide_number(ch: u32) -> bool {
+    (ch >= 48 && ch <= 57) || ch == 0xb2 || ch == 0xb3 || ch == 0xb9 || (ch >= 0xbc && ch <= 0xbe) ||
+        (ch >= 0x660 && ch <= 0x669) || (ch >= 0x6f0 && ch <= 0x6f9) || (ch >= 0x966 && ch <= 0x96f) ||
+        ch == 0x2070 || (ch >= 0x2074 && ch <= 0x2079) || (ch >= 0x2080 && ch <= 0x2089) ||
+        (ch >= 0x2150 && ch <= 0x2189) || (ch >= 0x2460 && ch <= 0x249b) || (ch >= 0x24ea && ch <= 0x24ff) ||
+        (ch >= 0x2776 && ch <= 0x2793) || ch == 0x3007 || (ch >= 0xff10 && ch <= 0xff19)
+}
+
+priv fn spaced(rest: view str) -> str {
+    if rest.is_empty() || rest.starts_with(" ") { rest.to_owned() } else { " $rest" }
+}
+
+priv fn single_space(rest: view str) -> str {
+    if rest.is_empty() { return "" }
+    let start: u64 = 0
+    while start < rest.len() && (rest.byte(start) == ' ' || rest.byte(start) == '\t') { start += 1 }
+    " ${rest[start..]}"
+}
+
+priv fn display_text(content: str) -> str {
+    if content.starts_with("- [ ]") { return "☐${spaced(content[5..])}" }
+    if content.starts_with("- [x]") || content.starts_with("- [X]") { return "☑${spaced(content[5..])}" }
+    if content.starts_with("- ") || content.starts_with("* ") || content.starts_with("+ ") { return "•${content[1..]}" }
+    for mark in ["☐", "☑", "•"] {
+        if content.starts_with(mark) { return "$mark${spaced(content[mark.len()..])}" }
+    }
+    content.clone()
+}
+
+priv fn marker_text(content: str) -> str {
+    if content.starts_with("☐") { return "- [ ]${spaced(content["☐".len()..])}" }
+    if content.starts_with("☑") { return "- [x]${spaced(content["☑".len()..])}" }
+    if content.starts_with("•") { return "-${spaced(content["•".len()..])}" }
+    content.clone()
+}
+
+priv fn canonical_content(content: str) -> str {
+    if content.starts_with("- [ ]") { return "- [ ]${single_space(spaced(content[5..]))}" }
+    if content.starts_with("- [x]") || content.starts_with("- [X]") {
+        return "- [x]${single_space(spaced(content[5..]))}"
+    }
+    if content.starts_with("-") || content.starts_with("*") || content.starts_with("+") {
+        let rest = content[1..]
+        if rest.is_empty() || wide_space(std.text.decode_char(rest, 0).c) { return "-${single_space(rest)}" }
+    }
+    let .Ok(dot) = try content.find(".") else { return content.clone() }
+    for ch in content[..dot].clone().chars() { if !wide_number(ch) { return content.clone() } }
+    let rest = content[dot + 1..]
+    if !rest.is_empty() && wide_number(std.text.decode_char(rest, 0).c) { return content.clone() }
+    "${content[..dot]}.${single_space(rest)}"
+}
+
+priv fn canonical_markdown(note: str) -> str {
+    let output = ""
+    let first = true
+    for line in note.replace("\r\n", "\n").replace("\r", "\n").split("\n") {
+        if !first { output.push("\n") }
+        first = false
+        let start: u64 = 0
+        while start < line.len() && (line.byte(start) == ' ' || line.byte(start) == '\t') { start += 1 }
+        output.push(line[..start])
+        output.push(canonical_content(marker_text(display_text(line[start..].clone()))))
+    }
+    move output
+}
+
+priv struct SharedFields {
+    id: str
+    title: str = ""
+    list: str = ""
+    list_name: str = "Unassigned"
+    lane: str = ""
+    done: str = ""
+    scheduling: str = ""
+    created: str = ""
+    body: str = ""
+    // Empty for tasks without a plan, so their older revisions still match.
+    plan: Vec<str> = []
+}
+
+priv fn shared_revision(f: SharedFields) -> str {
+    let payload = ""
+    for value in [f.id.clone(), f.title.clone(), f.list.clone(), f.list_name.clone(), f.lane.clone(),
+        f.done.clone(), f.scheduling.clone(), f.created.clone(), canonical_markdown(f.body)] {
+        payload.push("${value.len()}:")
+        payload.push(value)
+    }
+    for value in f.plan {
+        payload.push("${value.len()}:")
+        payload.push(value)
+    }
+    sha_text(payload)
+}
+
+priv const SECOND: i64 = 1000000000
+
+// Properties outside this list belong to the person who edited the file.
+priv fn shared_key(key: view str) -> bool {
+    match key {
+        "today_md_baseline" | "task_id" | "title" | "done" | "list" | "list_id" | "lane" | "lane_raw" | "block" |
+        "workspace_group" | "estimate_minutes" | "completed_at" | "source_task_id" |
+        "scheduling_state" | "scheduled" | "created_at" | "updated_at" => true
+        _ => false
+    }
+}
+
+priv struct SharedDoc {
+    name: str
+    digest: str
+    id: str
+    // Only a document that already names its task can be left as it is.
+    owned: bool = false
+    title: Option<str> = .None
+    list: Option<str> = .None
+    list_name: Option<str> = .None
+    lane: Option<str> = .None
+    done: Option<bool> = .None
+    scheduling: Option<str> = .None
+    plan: Option<WirePlan> = .None
+    created: Option<i64> = .None
+    updated: i64 = 0
+    baseline: str = ""
+    revision: str = ""
+    extra: str = ""
+    body: str = ""
+}
+
+priv fn shared_value(raw: view str) -> Option<str> {
+    let value = raw.trim()
+    if value.is_empty() { return .None }
+    if value.len() >= 2 && value.starts_with("\"") && value.ends_with("\"") {
+        return .Some(value[1..value.len() - 1].clone().replace("\\\"", "\"").replace("\\\\", "\\"))
+    }
+    .Some(move value)
+}
+
+priv fn shared_lane(raw: str) -> Option<str> {
+    match std.text.lower(raw.trim()) {
+        "today" => .Some("today")
+        "thisweek" | "this week" | "this_week" => .Some("thisWeek")
+        "backlog" => .Some("backlog")
+        _ => .None
+    }
+}
+
+priv fn shared_bool(raw: str) -> Option<bool> {
+    match std.text.lower(raw) {
+        "true" | "yes" | "1" => .Some(true)
+        "false" | "no" | "0" => .Some(false)
+        _ => .None
+    }
+}
+
+priv fn shared_time(raw: str) -> Option<i64> {
+    let .Ok(time) = try std.time.parse_rfc3339(raw) else { return .None }
+    .Some(time.ns)
+}
+
+priv fn parse_shared(name: str, raw: str, modified: i64) -> SharedDoc {
+    let data = raw.replace("\r\n", "\n")
+    let doc = SharedDoc { name: name.clone(), digest: fingerprint(raw), id: "", updated: modified }
+    let values = Map.new<str,str>()
+    let lines = data.split("\n")
+    let close: u64 = 0
+    if data.starts_with("---\n") && lines.len() >= 3 {
+        for i in 1..lines.len() { if lines[i] == "---" { close = i; break } }
+    }
+    if close == 0 { doc.body = move data }
+    else {
+        let keep = false
+        for i in 1..close {
+            let line = lines[i]
+            let nested = line.starts_with(" ") || line.starts_with("\t") || line.starts_with("- ")
+            if (try line.find(":")) is .Ok(colon) {
+                let key = line[..colon].trim()
+                if !key.is_empty() { values.insert(key.clone(), line[colon + 1..].clone()) }
+                if !nested { keep = !shared_key(key) }
+            } else if !nested { keep = true }
+            if keep { doc.extra.push(line); doc.extra.push("\n") }
+        }
+        let body = std.text.join([lines[i].clone() for i in close + 1..lines.len()], "\n")
+        doc.body = if body.starts_with("\n") { body[1..].clone() } else { body.clone() }
+    }
+    let field = Map.new<str,str>()
+    for key in values.keys_view() {
+        if values.get_view(key) is .Some(value) && shared_value(value) is .Some(text) { field.insert(key.clone(), text.clone()) }
+    }
+    if field.get_view("task_id") is .Some(value) && shared_uuid(value) is .Some(id) { doc.id = id.clone(); doc.owned = true }
+    if doc.id.is_empty() {
+        let stem = name[..name.len() - 3].clone()
+        if (try stem.rfind("--")) is .Ok(at) && shared_uuid(stem[at + 2..].clone()) is .Some(id) { doc.id = id.clone() }
+        else { doc.id = stable_uuid("task:$name") }
+    }
+    if field.get_view("list_id") is .Some(value) { doc.list = shared_uuid(value) }
+    doc.list_name = field.get_cloned("list")
+    doc.title = field.get_cloned("title")
+    for key in ["lane_raw", "lane", "block"] {
+        if values.contains(key) {
+            if field.get_view(key) is .Some(value) { doc.lane = shared_lane(value) }
+            break
+        }
+    }
+    if field.get_view("done") is .Some(value) { doc.done = shared_bool(value) }
+    let scheduling = if values.contains("scheduling_state") { "scheduling_state" } else { "scheduled" }
+    if field.get_view(scheduling) is .Some(value) {
+        doc.scheduling = match std.text.lower(value) {
+            "scheduled" | "true" | "yes" | "1" => .Some("scheduled")
+            "unscheduled" | "false" | "no" | "0" => .Some("unscheduled")
+            _ => .None
+        }
+    }
+    let plan = WirePlan {}
+    if field.get_cloned("workspace_group") is .Some(value) && parse_placement(value).is_some() { plan.placement = .Some(value) }
+    if field.get_view("estimate_minutes") is .Some(value) {
+        let minutes = std.num.parse_u64(value) ?? 0u64
+        if valid_estimate(minutes) { plan.minutes = .Some(minutes.to_i64()) }
+    }
+    if field.get_view("completed_at") is .Some(value) && shared_time(value) is .Some(time) {
+        plan.completed = .Some(std.time.format_rfc3339(.{ ns: time - time % SECOND }))
+    }
+    if field.get_view("source_task_id") is .Some(value) { plan.source = shared_uuid(value) }
+    if !empty_plan(plan) { doc.plan = .Some(move plan) }
+    if field.get_view("created_at") is .Some(value) { doc.created = shared_time(value) }
+    if field.get_view("updated_at") is .Some(value) && shared_time(value) is .Some(time) {
+        doc.updated = std.num.max(time, modified)
+    }
+    doc.baseline = field.get_cloned("today_md_baseline") ?? ""
+    doc.revision = shared_revision(SharedFields {
+        id: doc.id.clone(), title: doc.title.clone() ?? "", list: doc.list.clone() ?? ""
+        list_name: doc.list_name.clone() ?? "Unassigned", lane: doc.lane.clone() ?? ""
+        done: if doc.done is .Some(done) { "$done" } else { "" }
+        scheduling: doc.scheduling.clone() ?? ""
+        created: if doc.created is .Some(time) { "${time / SECOND}" } else { "" }
+        body: doc.body.clone(), plan: plan_fields(doc.plan)
+    })
+    move doc
+}
+
+// A note without a title uses its first heading, then its filename.
+priv fn fallback_title(doc: SharedDoc) -> str {
+    for line in doc.body.split("\n") {
+        let row = line.trim()
+        let start: u64 = 0
+        while start < row.len() && row.byte(start) == '#' { start += 1 }
+        if start > 0 && start < row.len() && row.byte(start) == ' ' { return row[start..].trim() }
+    }
+    let stem = doc.name[..doc.name.len() - 3].clone()
+    let end = stem.rfind("--") ?? stem.len()
+    let title = ""
+    for word in std.text.split_whitespace(stem[..end].clone().replace("-", " ").replace("_", " ")) {
+        if !title.is_empty() { title.push(" ") }
+        let size = std.text.decode_char(word, 0).len
+        title.push(std.text.upper(word[..size].clone()))
+        title.push(std.text.lower(word[size..].clone()))
+    }
+    if title.is_empty() { "Untitled Task" } else { move title }
+}
+
+priv fn shared_quote(value: str) -> str {
+    "\"${value.replace("\\", "\\\\").replace("\"", "\\\"")}\""
+}
+
+priv fn shared_stamp(ns: i64) -> str {
+    let whole = std.time.format_rfc3339(.{ ns: ns - ns % SECOND })
+    let part = std.num.max(ns % SECOND / 1000000, 0).to_u64()
+    let digits = "${1000 + part}"
+    "${whole[..whole.len() - 1]}.${digits[1..]}Z"
+}

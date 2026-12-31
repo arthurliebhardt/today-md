@@ -1,0 +1,126 @@
+namespace today
+
+priv fn web_lists() -> Vec<Project> { [Project { name: "Web Design", ..new_list(empty_board()) }] }
+
+priv fn later(text: str) -> Option<CaptureDraft> { parse_capture(text, .Later, .None, web_lists()) }
+
+test "capture keeps prose and resolves known words at the end" {
+    let lists = web_lists()
+    let .Some(full) = later("Review  pricing 20m #web-design @next") else { assert false; return }
+    assert full.title == "Review  pricing" && full.group == .Next && full.minutes == .Some(20) && full.list == .Some(lists[0].id)
+    assert later("Call Mia @week 2h") is .Some(d) && d.minutes == .Some(120) && d.group == .Week && d.title == "Call Mia"
+    assert later("Book train @inbox") is .Some(d) && d.group == .Inbox
+    for text in ["Read #unknown", "Set 20m timer", "Meet 0h", "Wait 25h", "Choose 999999999999999999999h", "@next", "20m", "Say m"] {
+        assert later(text) is .Some(d) && d.title == text && d.minutes.is_none() && d.group == .Later
+    }
+    assert later("\n   ").is_none()
+    let twice: Vec<Project> = [lists[0].clone(), lists[0].clone()]
+    assert parse_capture("Draft #web-design", .Later, .None, twice) is .Some(d) && d.title == "Draft #web-design"
+    assert parse_captures("One\r\n\n  Two 5m \nThree @week", .Inbox, .None, lists).len() == 3
+}
+
+test "a paste is one change and an unknown list rejects all of it" {
+    provide { std.sys.MemFs } {
+        let s = open_store("/workspace.json")?
+        s.clock = 1798350000
+        let before = s.board.clone()
+        let good = CaptureDraft { title: "One", group: .Later, minutes: .Some(20) }
+        let bad = CaptureDraft { title: "Two", group: .Later, list: .Some(.{ raw: 900 }) }
+        let refused: Option<()> = try apply(mut s, .Capture([good.clone(), bad]))
+        assert refused.is_none()
+        assert s.board == before
+        apply(mut s, .Capture([good.clone(), CaptureDraft { title: "Two", group: .Inbox, ..good.clone() }]))?
+        let n = s.board.tasks.len()
+        let one = s.board.tasks[n - 2]
+        assert one.title == "One" && plan_group(one) == .Later && one.lane == .Today && one.created == .Some(1798350000)
+        assert plan_group(s.board.tasks[n - 1]) == .Inbox && s.board.tasks[n - 1].lane == .Backlog
+        assert open_store(s.path)?.board == s.board
+        undo(mut s)?
+        assert s.board == before
+    }
+}
+
+test "the work log round trips and leaves unrelated headings alone" {
+    let when = 1798350000u64
+    let note = "Main body\n\n- [ ] Keep this"
+    let first = record_update(note, "Initial review", when)
+    assert first == "$note\n\n## Work log\n\n- 2026-12-27T05:40:00Z Initial review"
+    let second = record_update(first, "A second\nupdate", when + 60)
+    let edited = change_update(second, 0, "Reviewed findings")?
+    let log = work_log(edited)
+    assert log.entries.len() == 2 && log.body == note.len() && log.entries[1].at == when + 60
+    assert edited[log.entries[0].start..log.entries[0].end] == "Reviewed findings"
+    assert edited[log.entries[1].start..log.entries[1].end] == "A second update"
+    assert work_log("$edited\n").entries.len() == 2
+    assert record_update("$edited\n", "Third", when).ends_with("Third\n")
+    for custom in ["## Work log\n\nMy own notes\n- other lines", "Text\n## Work log\n\n- 2026-12-27T05:40:00Z Joined", "## Work log\n\n",
+        "Body\n\n## Work log\n\n- 2026-12-27T05:40:00Z Fine\n- [ ] Not an update"] {
+        assert work_log(custom).entries.is_empty() && work_log(custom).body == custom.len()
+    }
+    let empty = record_update("", "Only an update", when)
+    assert empty == "## Work log\n\n- 2026-12-27T05:40:00Z Only an update" && work_log(empty).body == 0
+    assert record_update(note, "  \n ", when) == note
+    let missing: Option<str> = try change_update(edited, 5, "x")
+    assert missing.is_none()
+}
+
+test "steps and prose stay above the work log" {
+    let when = 1798350000u64
+    let note = record_update("Intro\n\n- [ ] One", "Started", when)
+    let end = prose_end(note)
+    assert note[..end] == "Intro"
+    let more = add_check(note, "Two", false)
+    assert more == record_update("Intro\n\n- [ ] One\n- [ ] Two", "Started", when)
+    assert checklist(more).items.len() == 2 && checklist(more).tail.is_some()
+    assert replace_prose(more, end, "Changed") == record_update("Changed\n\n- [ ] One\n- [ ] Two", "Started", when)
+    let one = record_update("- [ ] One", "Started", when)
+    let gone = remove_check(one, checklist(one).items[0].offset)?
+    assert checklist(gone).items.is_empty() && work_log(gone).entries.len() == 1 && work_log(gone).body == 0
+    let bare = record_update("Intro", "Started", when)
+    assert prose_end(bare) == 5 && replace_prose(bare, 5, "New") == record_update("New", "Started", when)
+    assert add_check(record_update("", "Started", when), "First", false) == record_update("- [ ] First", "Started", when)
+}
+
+test "plans follow lanes, completion and undo" {
+    provide { std.sys.MemFs } {
+        let s = open_store("/workspace.json")?
+        s.clock = 1798350000
+        apply(mut s, .Capture([CaptureDraft { title: "A", group: .Later }, CaptureDraft { title: "B", group: .Later }]))?
+        let n = s.board.tasks.len()
+        let a = s.board.tasks[n - 2].id
+        let b = s.board.tasks[n - 1].id
+        apply(mut s, .Many([b], .Plan(.Later, .Some(a))))?
+        assert s.board.tasks[n - 2].id == b && s.board.tasks[n - 1].id == a
+        apply(mut s, .Complete(a))?
+        assert s.board.tasks[n - 1].plan.completed == .Some(1798350000)
+        s.clock = 1798350900
+        apply(mut s, .Star(a))?
+        assert s.board.tasks[n - 1].plan.completed == .Some(1798350000)
+        apply(mut s, .Complete(a))?
+        assert s.board.tasks[n - 1].plan.completed.is_none() && plan_group(s.board.tasks[n - 1]) == .Later
+        apply(mut s, .Move(a, .Week, .None))?
+        assert s.board.tasks[n - 1].plan.placement.is_none()
+        apply(mut s, .Many([a], .Plan(.Inbox, .None)))?
+        assert s.board.tasks[n - 1].lane == .Backlog && plan_group(s.board.tasks[n - 1]) == .Inbox
+        let today = 20817u64
+        apply(mut s, .Schedule(a, .Some(TimeBlock { start: today * DAY + 600, minutes: 30 }), today))?
+        assert plan_group(s.board.tasks[n - 1]) == .Next
+        apply(mut s, .Many([a], .Plan(.Later, .None)))?
+        assert s.board.tasks[n - 1].block.is_some()
+        apply(mut s, .Many([a], .Plan(.Backlog, .None)))?
+        assert s.board.tasks[n - 1].block.is_none()
+        undo(mut s)?
+        assert s.board.tasks[n - 1].block.is_some() && plan_group(s.board.tasks[n - 1]) == .Later
+    }
+}
+
+test "the logbook orders updates and completions with undated ones last" {
+    let b = empty_board()
+    b.tasks.push(Task { title: "Old", done: true, ..new_task(b, .All, .Today) })
+    b.tasks.push(Task { title: "New", done: true, note: record_update(record_update("", "First", 1000), "Second", 3000)
+        plan: TaskPlan { completed: .Some(2000) }, ..new_task(b, .All, .Today) })
+    let rows = logbook(b)
+    assert rows.len() == 4
+    assert rows[0].at == 3000 && rows[1].at == 2000 && rows[1].entry.is_none() && rows[2].at == 1000 && rows[3].at == 0
+    assert rows[0].entry is .Some(e) && b.tasks[1].note[e.start..e.end] == "Second"
+}

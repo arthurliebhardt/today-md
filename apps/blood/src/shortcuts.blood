@@ -7,6 +7,10 @@ priv fn shortcut_sheet(mut ui: UI) needs { Mac } {
     sheet_header(mut ui, w, "Keyboard Shortcuts")
     let t = ui.theme
     let items: Vec<[str; 2]> = [
+        ["Workspace", ""], ["Open Workspace", "⌘4"], ["Add a task", "N"], ["Add and write notes", "⇧Return"],
+        ["Next or previous task", "J  /  K  or  ↓  /  ↑"], ["Reorder in a section", "⇧↓  /  ⇧↑"],
+        ["Edit notes", "E"], ["Log an update", "L"], ["Complete or reopen", "X"], ["Up next or Later", "P"],
+        ["Today, This Week, Backlog, Inbox", "T  /  W  /  B  /  I"], ["Follow-up from selected text", "⇧⌘Return"],
         ["Board and list", ""], ["Focus a lane", "Click its title"], ["Select a range", "Shift-click"],
         ["Add to or remove from selection", "⌘-click"],
         ["Select this lane or all results", "⌘A"], ["Mark selected tasks done", "⇧⌘D"],
@@ -15,7 +19,7 @@ priv fn shortcut_sheet(mut ui: UI) needs { Mac } {
         ["Expand inline task", "⌘N"], ["Quick Add from any app", "⇧⌘-"],
         ["Calendar planner", "⌘3"], ["Week side panel", "⇧⌘W"],
         ["Previous or next week", "⌘[  /  ⌘]"], ["Go to this week", "⇧⌘T"], ["Schedule open task", "⇧⌘B"],
-        ["Search all tasks", "⌘F"], ["Board or list view", "⌘1  /  ⌘2"], ["Today or all tasks", "⌘T  /  ⌘0"],
+        ["Search all tasks", "⌘F  /  ⌘K"], ["Board or list view", "⌘1  /  ⌘2"], ["Today or all tasks", "⌘T  /  ⌘0"],
         ["Editing", ""], ["Save task", "⌘S"], ["Save and close", "⌘Return"],
         ["Open this task in Obsidian", "⇧⌘M"], ["Refresh Markdown archive", "⇧⌘R"],
         ["Undo or redo", "⌘Z  /  ⇧⌘Z"], ["Go back or close", "Esc"], ["Show keyboard shortcuts", "⌘/"],

@@ -1,7 +1,7 @@
 namespace today
 
 @derive(Copy, Eq, std.Json)
-priv enum Layout { Board, List, Planner }
+priv enum Layout { Board, List, Planner, Workspace }
 
 @derive(Copy, Eq, std.Json)
 priv enum Appearance { System, Light, Dark }
@@ -9,7 +9,7 @@ priv enum Appearance { System, Light, Dark }
 priv struct LaneDraft { lane: Lane, title: str = "" }
 
 priv enum Editor {
-    None, Entry(LaneDraft), Task(TaskEditor), Group(Selection), List(Project), Settings, CaptureSettings, Shortcuts
+    None, Entry(LaneDraft), Task(TaskEditor), Group(Selection), List(Project), Settings, CaptureSettings, Shortcuts, FolderSync, Updates
     Week, Schedule(BlockDraft), CalendarSettings, Appointment(Appointment)
 }
 
@@ -26,7 +26,7 @@ priv enum Intent {
     Add(Lane), Open(TaskId), Menu(TaskId), Star(TaskId), Complete(TaskId), Remove(TaskId)
     StartEntry(Lane), EntryTitle, ExpandEntry, FocusToday, Collapse(Lane)
     Capture(CaptureAction), CaptureSettings, Integration(CaptureOption), HideWorkspace
-    Plan(PlanAction)
+    Plan(PlanAction), FolderSync, Sync(SyncAction), Work(WorkAction), Updates, Update(UpdateAction)
     Focus(Lane), Fold(Lane), DropDone(Lane), Pick(TaskId), Range(TaskId), SelectAll
     ApplyToSelection(Batch), ChooseGroupLane, ChooseGroupList, Shortcuts
     Toggle(TaskId, u64), Move(TaskId, Lane), Drop(Lane, Option<TaskId>), Assign(Option<ListId>)
@@ -34,7 +34,7 @@ priv enum Intent {
     Title, Note, Name, ChooseLane, SetLane(Lane), ChooseList, SetList(Option<ListId>)
     Mark, Favorite, Format(Format), FormatMenu, Check(u64), RemoveStep(u64), Source, Step, AddStep
     Prose, Expand, CloseTask, Autosave, SaveEdits, Discard, Resize, EndResize, FoldChecklist
-    Export, Import, Markdown, OpenNote, ExportNote(TaskId), Reveal, ClearSamples
+    Export, Import, ImportSwift, Markdown, OpenNote, ExportNote(TaskId), Reveal, ClearSamples
     ShowArchive, RevealNote(TaskId), Obsidian(TaskId), RefreshArchive, ArchiveEvent, KeepBoth
 }
 
@@ -44,6 +44,8 @@ priv struct Preferences {
     appearance: Appearance = .System
     sidebar: bool = true
     details_width: u64 = 380
+    // Zero sizes the Workspace list to the window.
+    list_width: u64 = 0
     expanded: CompletedLanes = .{}
     columns: Columns = .{}
     menu_bar: bool = true
@@ -62,6 +64,8 @@ priv struct App {
     editor: Editor = .None
     capture: Capture = .{}
     planner: Planner = .{}
+    sync: FolderSync = .{}
+    workspace: WorkspaceState = .{}
     focus: str = ""
     compact: bool = false
     docked: bool = false
@@ -71,7 +75,7 @@ priv struct App {
 }
 
 priv fn list_mode(app: App) -> bool {
-    app.prefs.layout is .List | .Planner || app.scope is .Completed | .Today || !app.query.trim_view().is_empty()
+    app.prefs.layout is .List | .Planner | .Workspace || app.scope is .Completed | .Today || !app.query.trim_view().is_empty()
 }
 
 @derive(Copy)
@@ -133,6 +137,18 @@ priv fn symbol(icon: Symbol) -> str {
         .Leaf => "leaf.fill"
         .Folder => "folder.fill"
         .Code => "chevron.left.forwardslash.chevron.right"
+        .Checklist => "checklist"
+        .Calendar => "calendar"
+        .Study => "graduationcap.fill"
+        .Star => "star.fill"
+        .Bolt => "bolt.fill"
+        .Cart => "cart.fill"
+        .Food => "fork.knife"
+        .Music => "music.note"
+        .Game => "gamecontroller.fill"
+        .Gym => "dumbbell.fill"
+        .Tag => "tag.fill"
+        .Palette => "paintpalette.fill"
     }
 }
 

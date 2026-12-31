@@ -52,14 +52,19 @@ priv fn sidebar(mut ui: UI, app: App, width: f64) needs { Mac } {
     let height_lists = 262.0 + 41.0 * b.lists.len().to_f64()
     let inner = Mac.scroll(rect(11.0, 106.0, width - 22.0, bottom - 106.0), height_lists)
     let offset = Mac.scroll_height(height_lists)
-    navigation(mut ui, app, 0.0, inner, .All, "square.grid.2x2.fill", t.accent)
-    navigation(mut ui, app, 41.0, inner, .Today, "sun.max.fill", tint(t, .Orange))
-    navigation(mut ui, app, 82.0, inner, .Starred, "star.fill", t.star)
-    Mac.panel(rect(0.0, 123.0, inner, 38.0), .{})
-    navigation(mut ui, app, 0.0, inner, .Inbox, "tray.fill", t.sub)
-    Mac.drop(bind(mut ui, .Assign(.None)))
-    Mac.end()
-    navigation(mut ui, app, 164.0, inner, .Completed, "checkmark.circle.fill", tint(t, .Green))
+    if working(app) {
+        let pages = [Page.Inbox, .Today, .Week, .Backlog, .Logbook]
+        for i in 0..pages.len() { page_row(mut ui, app, 41.0 * i.to_f64(), inner, pages[i]) }
+    } else {
+        navigation(mut ui, app, 0.0, inner, .All, "square.grid.2x2.fill", t.accent)
+        navigation(mut ui, app, 41.0, inner, .Today, "sun.max.fill", tint(t, .Orange))
+        navigation(mut ui, app, 82.0, inner, .Starred, "star.fill", t.star)
+        Mac.panel(rect(0.0, 123.0, inner, 38.0), .{})
+        navigation(mut ui, app, 0.0, inner, .Inbox, "tray.fill", t.sub)
+        Mac.drop(bind(mut ui, .Assign(.None)))
+        Mac.end()
+        navigation(mut ui, app, 164.0, inner, .Completed, "checkmark.circle.fill", tint(t, .Green))
+    }
     fill(rect(13.0, 216.0, inner - 26.0, 1.0), 0.0, t.rule)
     text(14.0, 234.0, inner - 56.0, "Lists", 13.0, t.sub, SEMI)
     icon_button(mut ui, inner - 36.0, 228.0, 28.0, "plus", "New list", t.sub, .AddList, 13.0)
@@ -83,18 +88,21 @@ priv fn sidebar(mut ui: UI, app: App, width: f64) needs { Mac } {
 priv fn toolbar(mut ui: UI, app: App, x: f64, found: u64) needs { Mac } {
     let t = ui.theme
     let space = ui.w - x - 24.0
-    let search_w = std.num.clamp(space - 586.0, 154.0, 240.0)
-    let controls = ui.w - 360.0 - search_w
+    let search_w = std.num.clamp(space - 629.0, 154.0, 240.0)
+    let controls = ui.w - 403.0 - search_w
     let planner = app.prefs.layout == .Planner
     let searching = !app.query.trim_view().is_empty()
-    let title = if planner { "Planner" } else if searching { "Search" } else { scope_title(app.store.board, app.scope) }
+    let title = if planner { "Planner" } else if searching { "Search" }
+        else if working(app) && app.scope == .All { page_name(app.workspace.page) } else { scope_title(app.store.board, app.scope) }
     let y = 44.0
-    let warning = app.store.archive_issue.is_some() || app.planner.failed || app.planner.separated
+    let warning = app.store.archive_issue.is_some() || sync_attention(app) || app.planner.failed || app.planner.separated
     let title_w = controls - x - (if warning { 56.0 } else { 16.0 })
     if warning {
         icon_button(mut ui, controls - 45.0, y + 2.0, 36.0, "exclamationmark.triangle.fill",
-            if app.store.archive_issue.is_some() { "Markdown archive needs attention. Click to retry." } else { "Check Calendar" },
-            tint(t, .Orange), if app.store.archive_issue.is_some() { .RefreshArchive } else { .Plan(.Settings) }, 18.0)
+            if app.store.archive_issue.is_some() { "Markdown archive needs attention. Click to retry." }
+                else if sync_attention(app) { "Review Folder Sync" } else { "Check Calendar" },
+            tint(t, .Orange), if app.store.archive_issue.is_some() { .RefreshArchive }
+                else if sync_attention(app) { .FolderSync } else { .Plan(.Settings) }, 18.0)
     }
     let titled_list = app.scope is .List(_) && !searching && !planner
     let label_w = if titled_list { title_w - 41.0 } else { title_w }
@@ -113,21 +121,24 @@ priv fn toolbar(mut ui: UI, app: App, x: f64, found: u64) needs { Mac } {
     }
     Mac.end()
 
-    Mac.glass(rect(ui.w - 348.0, y, 40.0, 40.0), 20.0, 0, 1)
+    Mac.glass(rect(ui.w - 391.0, y, 40.0, 40.0), 20.0, 0, 1)
     let agenda = app.editor is .Week
     if agenda { fill(rect(3.0, 3.0, 34.0, 34.0), 17.0, t.selected) }
     icon_button(mut ui, 0.0, 0.0, 40.0, "calendar.day.timeline.left",
         if agenda { "Hide week" } else { "Show week" }, if agenda { t.accent } else { t.sub }, .Plan(.Week), 17.0)
     Mac.end()
-    Mac.glass(rect(ui.w - 296.0, y, 136.0, 40.0), 20.0, 0, 0)
-    let selected = if planner { 90.0 } else if list_mode(app) { 47.0 } else { 4.0 }
-    fill(rect(selected, 4.0, 41.0, 32.0), 16.0, t.selected)
-    icon(5.0, 0.0, 40.0, "rectangle.split.3x1", 16.0, if selected < 10.0 { t.accent } else { t.sub }, SEMI)
-    icon(47.0, 0.0, 40.0, "list.bullet", 16.0, if selected == 47.0 { t.accent } else { t.sub }, SEMI)
-    icon(90.0, 0.0, 40.0, "calendar", 16.0, if planner { t.accent } else { t.sub }, SEMI)
-    hit(mut ui, rect(4.0, 4.0, 41.0, 32.0), "Board view", .Layout(.Board), 16.0)
-    hit(mut ui, rect(47.0, 4.0, 41.0, 32.0), "List view", .Layout(.List), 16.0)
-    hit(mut ui, rect(90.0, 4.0, 41.0, 32.0), "Calendar planner", .Layout(.Planner), 16.0)
+    Mac.glass(rect(ui.w - 339.0, y, 179.0, 40.0), 20.0, 0, 0)
+    let layouts = [Layout.Workspace, .Board, .List, .Planner]
+    let glyphs = ["list.bullet.rectangle", "rectangle.split.3x1", "list.bullet", "calendar"]
+    let names = ["Workspace", "Board view", "List view", "Calendar planner"]
+    let shown = if working(app) { Layout.Workspace } else if planner { Layout.Planner } else if list_mode(app) { Layout.List } else { Layout.Board }
+    for i in 0..layouts.len() {
+        let left = 4.0 + 43.0 * i.to_f64()
+        let active = shown == layouts[i]
+        if active { fill(rect(left, 4.0, 41.0, 32.0), 16.0, t.selected) }
+        icon(left + 0.5, 0.0, 40.0, glyphs[i], 16.0, if active { t.accent } else { t.sub }, SEMI)
+        hit(mut ui, rect(left, 4.0, 41.0, 32.0), names[i], .Layout(layouts[i]), 16.0)
+    }
     Mac.end()
 
     Mac.glass(rect(ui.w - 148.0, y, 124.0, 40.0), 20.0, 0x076deaff, 1)

@@ -20,7 +20,7 @@ priv fn today_preview(b: Board) -> TodayPreview {
 priv fn capture_input(mut ui: UI, app: App, w: f64, menu: bool) needs { Mac } {
     let t = ui.theme
     let list = app.capture.list
-    let name = list_name(app.store.board, list)
+    let name = list_label(app.store.board, list)
     let dot = if project(app.store.board, list) is .Some(p) { tint(t, p.color) } else { t.faint }
     let size = if menu { 15.0 } else { 19.0 }
     let x = if menu { 14.0 } else { 23.0 }
@@ -51,7 +51,7 @@ priv fn capture_input(mut ui: UI, app: App, w: f64, menu: bool) needs { Mac } {
 
 priv fn menu_task(mut ui: UI, b: Board, task: Task, y: f64, w: f64) needs { Mac } {
     let t = ui.theme
-    let name = list_name(b, task.list)
+    let name = list_label(b, task.list)
     let color = if project(b, task.list) is .Some(p) { tint(t, p.color) } else { t.faint }
     icon_button(mut ui, 13.0, y + 7.0, 34.0, "circle", "Finish ${task.title}", t.sub, .Capture(.Complete(task.id)), 17.0)
     text(53.0, y + 5.0, w - 86.0, task.title, 14.0, t.text, MEDIUM)
@@ -92,6 +92,13 @@ priv fn capture_content(mut ui: UI, app: App, preview: TodayPreview, w: f64, h: 
                 menu_task(mut ui, app.store.board, app.store.board.tasks[row], top + i.to_f64() * 49.0, w)
             }
         }
+        if app.sync.status != .Off {
+            let line = h - 79.0
+            let color = match app.sync.status { .Conflict => tint(t, .Orange), .Failed => tint(t, .Coral), .Waiting => t.accent, _ => tint(t, .Green) }
+            fill(rect(21.0, line + 8.0, 8.0, 8.0), 4.0, color)
+            text(46.0, line + 3.0, w - 72.0, sync_status_line(app), 12.5, t.sub, MEDIUM)
+            hit(mut ui, rect(10.0, line, w - 20.0, 25.0), "Folder Sync", .Capture(.Sync), 9.0)
+        }
         let y = h - 51.0
         fill(rect(19.0, y, w - 38.0, 1.0), 0.5, t.rule)
         icon(16.0, y + 12.0, 24.0, "rectangle.on.rectangle", 13.0, t.accent, MEDIUM)
@@ -103,10 +110,10 @@ priv fn capture_content(mut ui: UI, app: App, preview: TodayPreview, w: f64, h: 
     Mac.end()
 }
 
-priv fn capture_size(kind: CaptureKind, n: u64, warning: bool) -> Rect {
+priv fn capture_size(kind: CaptureKind, n: u64, warning: bool, syncing: bool = false) -> Rect {
     let rows = if n == 0 { 80.0 } else { n.to_f64() * 49.0 }
     let space = if warning { 24.0 } else { 0.0 }
-    if kind == .Menu { rect(0.0, 0.0, 366.0, 196.0 + rows + space) }
+    if kind == .Menu { rect(0.0, 0.0, 366.0, 196.0 + rows + space + (if syncing { 26.0 } else { 0.0 })) }
     else { rect(0.0, 0.0, 548.0, 97.0 + space) }
 }
 
@@ -118,7 +125,7 @@ priv fn draw_capture(mut ui: UI, app: App) needs { Mac } {
         .Preview => 3
     }
     let preview = if app.capture.kind == .Menu { today_preview(app.store.board) } else { TodayPreview {} }
-    let size = capture_size(app.capture.kind, preview.rows.len(), !app.capture.error.is_empty())
+    let size = capture_size(app.capture.kind, preview.rows.len(), !app.capture.error.is_empty(), app.sync.status != .Off)
     if Mac.capture_begin(mode, size.w, size.h) == 0 { return }
     capture_content(mut ui, app, preview, size.w, size.h)
     Mac.capture_finish(mode, flag(app.capture.focus))

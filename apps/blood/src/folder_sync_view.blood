@@ -1,0 +1,229 @@
+namespace today
+
+@derive(Copy, Eq)
+priv enum SyncAction { Tick, Now, Choose, Show, Stop, UseFolder, KeepLocal }
+
+priv const SYNC_DELAY: f64 = 2.0
+
+priv fn sync_message(problem: SyncError, file: str) -> str {
+    let name = if file.is_empty() { "the sync folder" } else { file.clone() }
+    match problem {
+        .Folder => "The sync folder isn’t available. Reconnect its drive or sign in to the cloud service, then sync again."
+        .Download => "today-md-sync.json is still in the cloud. Download it in Finder, then sync again."
+        .Read => "Couldn’t read $name. Check its permissions and UTF-8 encoding."
+        .Format => "$name isn’t a valid sync file. Nothing was changed."
+        .Newer => "$name was saved by a newer version of Today MD. Update this app to keep syncing."
+        .Write => "Couldn’t save to the sync folder. Check free space and permissions."
+        .Changed => "The folder changed during the sync. Your local tasks are safe. Sync again."
+        .Location => "Choose a folder outside Today MD’s own data folder."
+    }
+}
+
+// Remote changes can't replace a board while an unfinished editor still
+// refers to it. The same rule protects imports from the local archive.
+priv fn sync_blocked(app: App) -> bool {
+    pending_edits(app) || app.editor is .List(_) | .Schedule(_) || (app.editor is .Task(e) && e.mode == .New)
+}
+
+priv fn sync_failed(mut app: App, message: str) {
+    app.sync.status = .Failed
+    app.sync.conflict = .None
+    app.sync.notice = message.clone()
+}
+
+priv fn after_sync(mut app: App, changed: bool) {
+    app.sync.revision = app.store.revision
+    if !changed { return }
+    app.planner.align_needed = true
+    if app.editor is .Group(_) { dismiss(mut app) }
+    refresh_task(mut app)
+    if app.scope is .List(id) && project_index(app.store.board, id).is_none() { app.scope = .All }
+}
+
+priv fn sync_folder(mut app: App, choice: Option<bool> = .None) needs { Mac, std.sys.Fs } {
+    if app.sync.status == .Off || app.sync.state.path.is_empty() { return }
+    if app.sync.status == .Conflict && choice.is_none() { return }
+    if sync_blocked(app) { app.sync.status = if choice.is_some() { .Conflict } else { .Waiting }; return }
+    // Bring in edits from the local archive first. Otherwise a received
+    // change could meet a note whose latest text isn't on the board yet.
+    if (try refresh_archive(mut app, false)).is_err() || app.store.archive_issue.is_some() {
+        sync_failed(mut app, "Sync is paused until the local Markdown archive is repaired.")
+        return
+    }
+    try {
+        let changed = if choice is .Some(use_folder) { settle(mut app.store, mut app.sync, use_folder)? }
+            else { exchange(mut app.store, mut app.sync)? }
+        after_sync(mut app, changed)
+    } catch {
+        SyncError.Folder => sync_failed(mut app, sync_message(.Folder, app.sync.file))
+        SyncError.Download => sync_failed(mut app, sync_message(.Download, app.sync.file))
+        SyncError.Read => sync_failed(mut app, sync_message(.Read, app.sync.file))
+        SyncError.Format => sync_failed(mut app, sync_message(.Format, app.sync.file))
+        SyncError.Newer => sync_failed(mut app, sync_message(.Newer, app.sync.file))
+        SyncError.Write => sync_failed(mut app, sync_message(.Write, app.sync.file))
+        SyncError.Changed => sync_failed(mut app, sync_message(.Changed, app.sync.file))
+        SyncError.Location => sync_failed(mut app, sync_message(.Location, app.sync.file))
+        StoreError.TooLarge => sync_failed(mut app, "The workspace is too large to sync. The limit is 64 MB.")
+        StoreError.Changed => sync_failed(mut app, "workspace.json changed on disk. Reopen the app, then sync again.")
+        StoreError.Read | StoreError.Encoding | StoreError.Format | StoreError.Version | StoreError.Save |
+        StoreError.InvalidNote | StoreError.ArchiveChanged | StoreError.ArchiveIO =>
+            sync_failed(mut app, "Couldn’t save the synced tasks on this Mac. Check free space and permissions.")
+    }
+}
+
+priv fn sync_start(mut app: App) needs { Mac, std.sys.Fs } {
+    let path = sync_state_path(app.store)
+    app.sync.revision = app.store.revision
+    if !((try std.sys.Fs.exists(path)) is .Ok(true)) { return }
+    let data = read_file(path) ?? ""
+    let .Ok(state) = try std.json.decode<FolderState>(data) else {
+        sync_failed(mut app, "Couldn’t read folder-sync.json. Choose the folder again to resume syncing.")
+        return
+    }
+    app.sync.state = move state
+    if app.sync.state.path.is_empty() { return }
+    app.sync.status = .Waiting
+    Mac.watch_sync(app.sync.state.path)
+    Mac.sync_after(0.4)
+}
+
+// Every committed board revision moves the deadline. A burst of edits makes
+// one upload and typing never waits for the shared folder.
+priv fn sync_schedule(mut app: App) needs { Mac } {
+    if app.sync.revision == app.store.revision { return }
+    app.sync.revision = app.store.revision
+    if app.sync.status != .Off && app.sync.status != .Conflict { Mac.sync_after(SYNC_DELAY) }
+}
+
+priv fn sync_finish(mut app: App) needs { Mac, std.sys.Fs } {
+    if app.sync.status == .Off || app.sync.status == .Conflict || local_key(app.store.board) == app.sync.state.local { return }
+    sync_folder(mut app)
+}
+
+priv fn untouched_samples(b: Board) -> bool {
+    !b.tasks.any({ task => !task.sample }) && !b.lists.any({ list => !list.sample })
+}
+
+// The app's own archive uses another format in a folder of the same name.
+priv fn can_share(store: Store, chosen: str) -> bool needs { std.sys.Fs } {
+    let path = std.sys.Fs.resolve(chosen) ?? chosen
+    let own = std.sys.Fs.resolve(workspace_folder(store.path)) ?? workspace_folder(store.path)
+    path != own && !std.path.is_under_in(.Posix, path, own) && !std.path.is_under_in(.Posix, own, path)
+}
+
+priv fn connect_folder(mut app: App, chosen: str) needs { Mac, std.sys.Fs } {
+    if !can_share(app.store, chosen) { return }
+    let path = std.sys.Fs.resolve(chosen) ?? chosen
+    let device = app.sync.state.device.clone()
+    if device.is_empty() { device = std.text.lower(new_uuid()) }
+    let ids = std.mem.take(mut app.sync.state.ids)
+    // Sample tasks on a new Mac shouldn't compete with an existing workspace.
+    let local = if untouched_samples(app.store.board) { local_key(app.store.board) } else { "" }
+    app.sync = FolderSync { status: .Waiting, revision: app.store.revision
+        state: FolderState { device, path: path.clone(), local, ids: move ids } }
+    if (try save_sync(app.store, app.sync)).is_err() {
+        sync_failed(mut app, "Couldn’t save the sync settings.")
+        return
+    }
+    Mac.watch_sync(path)
+    sync_folder(mut app)
+}
+
+priv fn change_sync(mut app: App, action: SyncAction) needs { Mac, std.sys.Fs } fails { StoreError } {
+    match action {
+        .Tick | .Now => sync_folder(mut app)
+        .Choose => {
+            let size = Mac.folder("Choose a folder in iCloud Drive, OneDrive, or another synced location.", "Use Folder")
+            if size == 0 { return }
+            let path = payload(size)
+            if !can_share(app.store, path) { alert("Choose another folder", sync_message(.Location, "")); return }
+            connect_folder(mut app, path)
+        }
+        .Show => if !app.sync.state.path.is_empty() { Mac.open_folder(app.sync.state.path) }
+        .Stop => {
+            if Mac.alert("Stop syncing?", "Your tasks stay on this Mac. The files in the sync folder stay where they are.", "Stop Syncing") == 0 { return }
+            let next = FolderSync { revision: app.store.revision
+                state: FolderState { device: app.sync.state.device.clone(), ids: std.mem.take(mut app.sync.state.ids) } }
+            Mac.watch_sync("")
+            app.sync = move next
+            save_sync(app.store, app.sync)?
+        }
+        .UseFolder => sync_folder(mut app, .Some(true))
+        .KeepLocal => sync_folder(mut app, .Some(false))
+    }
+}
+
+priv fn sync_attention(app: App) -> bool { app.sync.status is .Conflict | .Failed }
+
+priv fn sync_label(app: App) -> str {
+    match app.sync.status {
+        .Off => "Off"
+        .Idle => "On"
+        .Waiting => "Waiting"
+        .Conflict => "Review"
+        .Failed => "Paused"
+    }
+}
+
+priv fn sync_status_line(app: App) -> str needs { Mac } {
+    match app.sync.status {
+        .Off => ""
+        .Waiting => "Syncing after this edit"
+        .Conflict => "Choose which version to keep"
+        .Failed => "Sync paused. Click to review."
+        .Idle => {
+            let now = Mac.unix_time()
+            let minutes = if now > app.sync.state.synced { (now - app.sync.state.synced) / 60 } else { 0u64 }
+            if minutes == 0 { "Synced just now" } else if minutes < 60 { "Synced $minutes min ago" }
+            else { "Synced at ${clock_text(Mac.civil_minute(app.sync.state.synced))}" }
+        }
+    }
+}
+
+priv fn sync_summary(app: App) -> str needs { Mac } {
+    match app.sync.status {
+        .Off => "Use the same tasks on your other Macs through iCloud Drive, OneDrive or another synced folder. The Swift app can share this folder."
+        .Conflict => if app.sync.notice.is_empty() {
+            "This Mac and the folder both changed. Choose which version to keep. The other one is saved in Conflict Backups."
+        } else { app.sync.notice.clone() }
+        .Failed => app.sync.notice.clone()
+        .Waiting => "Sync resumes when the current edit is finished."
+        .Idle => {
+            let ago = Mac.unix_time().to_i64() - app.sync.state.synced.to_i64()
+            let minute = std.num.max(Mac.local_minute().to_i64() - std.num.max(ago, 0) / 60, 0).to_u64()
+            "Tasks sync after each change and when you return to the app. Last synced at ${clock_text(minute)}."
+        }
+    }
+}
+
+priv fn sync_fields(mut ui: UI, app: App) needs { Mac } {
+    let t = ui.theme
+    icon_button(mut ui, 18.0, 17.0, 34.0, "chevron.left", "Back to Settings", t.accent, .Settings, 15.0)
+    text(54.0, 22.0, 370.0, "Folder Sync", 18.0, t.text, BOLD)
+    icon_button(mut ui, 452.0, 17.0, 34.0, "xmark", "Close", t.sub, .CloseTask, 12.0)
+    let alerting = sync_attention(app)
+    text(29.0, 67.0, 450.0, sync_summary(app), 13.5, if alerting { tint(t, .Coral) } else { t.sub }, 0.0, WRAP)
+    let path = app.sync.state.path
+    Mac.panel(rect(28.0, 122.0, 452.0, 62.0), .{ fill: t.control, radius: 16.0 })
+    icon(12.0, 13.0, 36.0, if path.is_empty() { "folder.badge.plus" } else { "folder.fill" }, 20.0, t.accent, MEDIUM)
+    text(57.0, 12.0, 380.0, if path.is_empty() { "No folder selected" } else { std.path.file_name(path) ?? path }, 14.0, t.text, SEMI)
+    text(57.0, 34.0, 380.0, if path.is_empty() { "Choose a folder that is available on every Mac." } else { path.clone() }, 12.5, t.sub)
+    Mac.end()
+    if path.is_empty() {
+        button(mut ui, rect(28.0, 206.0, 160.0, 36.0), "Choose Folder…", .Sync(.Choose), true)
+        return
+    }
+    if app.sync.status == .Conflict {
+        button(mut ui, rect(28.0, 206.0, 220.0, 36.0), "Use Folder Version", .Sync(.UseFolder))
+        button(mut ui, rect(260.0, 206.0, 220.0, 36.0), "Keep This Mac’s Version", .Sync(.KeepLocal))
+    } else { button(mut ui, rect(28.0, 206.0, 452.0, 36.0), "Sync Now", .Sync(.Now), true) }
+    button(mut ui, rect(28.0, 254.0, 143.0, 36.0), "Open Folder", .Sync(.Show))
+    button(mut ui, rect(182.0, 254.0, 144.0, 36.0), "Change Folder…", .Sync(.Choose))
+    button(mut ui, rect(337.0, 254.0, 143.0, 36.0), "Stop Syncing…", .Sync(.Stop))
+}
+
+priv fn sync_sheet(mut ui: UI, app: App) needs { Mac } {
+    Mac.sheet(508.0, 318.0)
+    sync_fields(mut ui, app)
+    Mac.end()
+}

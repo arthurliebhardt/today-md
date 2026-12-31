@@ -2,7 +2,7 @@ namespace today
 
 // A directory scan runs on open, activation and external file events. A
 // locally edited task goes through local_plan instead of scanning the vault.
-priv fn scan_archive(mut board: Board, dir: str, previous: ArchiveIndex, mut issue_file: str) -> ArchivePlan
+priv fn scan_archive(mut board: Board, dir: str, previous: ArchiveIndex, mut issue_file: str, clock: u64 = 0) -> ArchivePlan
     needs { std.sys.Fs } fails { StoreError } {
     let .Ok(entries) = try std.sys.Fs.list(dir) else { fail .ArchiveIO }
     let names = Map.new<str,u64>()
@@ -73,7 +73,9 @@ priv fn scan_archive(mut board: Board, dir: str, previous: ArchiveIndex, mut iss
                 local = .Some(board.tasks[j].clone())
             }
         }
+        let before: Option<Task> = if existing is .Some(j) { .Some(board.tasks[j].clone()) } else { .None }
         let index = import_document(mut board, doc, file.name, existing)
+        settle_imported(mut board.tasks[index], before, clock)
         // After an interrupted local save, the editor may have changed the
         // same file before we could retry. Preserve both durable versions.
         if local is .Some(t) && note_revision(board, t) != note_revision(board, board.tasks[index]) {
@@ -102,6 +104,14 @@ priv fn scan_archive(mut board: Board, dir: str, previous: ArchiveIndex, mut iss
         stage_new(mut plan, dir, board, task, name)?
     }
     move plan
+}
+
+priv fn settle_imported(mut task: Task, before: Option<Task>, clock: u64) {
+    if task.plan.placement is .Some(p) && !fits_lane(p, task.lane) { task.plan.placement = .None }
+    let now: Option<u64> = if clock == 0 { .None } else { .Some(clock) }
+    if !task.done { task.plan.completed = .None }
+    else if task.plan.completed.is_none() && !(before is .Some(old) && old.done) { task.plan.completed = now }
+    if before.is_none() && task.created.is_none() { task.created = now }
 }
 
 // While taking ownership of a plain note, remember its assigned ID across
@@ -133,7 +143,7 @@ priv fn reconcile(mut store: Store) -> bool needs { std.sys.Fs } fails { StoreEr
         }
     }
     let next = store.board.clone()
-    let plan = scan_archive(mut next, dir, store.archive, mut store.issue_file)?
+    let plan = scan_archive(mut next, dir, store.archive, mut store.issue_file, store.clock)?
     let changed = next != store.board
     let added = next.tasks.len() > store.board.tasks.len()
     if changed {
