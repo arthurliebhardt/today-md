@@ -450,6 +450,12 @@ Run it only in an isolated macOS desktop session with the built app at
 `dist/Today MD.app`. From this folder, run
 `swift tests/guest-ui.swift --isolated-desktop` in that session.
 
+Each part can also run on its own, so two guests can share the work. Append
+the app's path and one of `--board-only`, `--capture-only`, `--archive-only`,
+`--planner-only`, `--main-only`, `--workspace-only`, `--pages-only`,
+`--sync-only` or `--import-only`. The last four cover Workspace, folder sync
+between two running copies, and imports and exports. They only run when named.
+
 The optional EventKit check uses a [separate test helper](tests/calendar-fixture.swift)
 in a disposable Tart guest. The helper creates a uniquely named local calendar,
 reads back the changes made through Today MD, simulates a move by another
@@ -463,7 +469,8 @@ guest. Set `TODAY_MD_FIXTURE_APP` to its guest path and
 `TODAY_MD_TEST_CAPTURE_DIR` to a fresh directory under
 `/Volumes/My Shared Files/results/calendar-<run>/`. In that expendable guest
 only, add `--events-only` to the interactive test command to exercise the
-real Calendar connection. The test can approve Calendar access for the
+real Calendar connection, or `--swiftcal-only` to link a block created by the
+Swift app. The test can approve Calendar access for the
 two guest test apps. Never run this check in a personal desktop session.
 
 ## Release the app

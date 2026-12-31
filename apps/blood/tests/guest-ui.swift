@@ -64,15 +64,15 @@ final class Session {
         return (try? JSONDecoder().decode(Snapshot.self, from: data).tasks) ?? []
     }
 
-    init(_ directory: URL) throws {
+    init(_ directory: URL, fresh: Bool = false, home: URL? = nil) throws {
         board = directory.appendingPathComponent("workspace.json")
         // New workspaces open in Workspace. These checks start on the board.
         let preferences = directory.appendingPathComponent("preferences.json")
-        if !FileManager.default.fileExists(atPath: preferences.path) {
+        if !fresh && !FileManager.default.fileExists(atPath: preferences.path) {
             try Data(#"{"layout":"Board"}"#.utf8).write(to: preferences)
         }
         let config = NSWorkspace.OpenConfiguration()
-        config.environment = ["TODAY_MD_HOME": directory.path]
+        config.environment = ["TODAY_MD_HOME": directory.path].merging(home.map { ["CFFIXED_USER_HOME": $0.path, "HOME": $0.path] } ?? [:]) { $1 }
         config.createsNewApplicationInstance = true
         bundle = URL(fileURLWithPath: CommandLine.arguments.dropFirst(2).first ?? "dist/Today MD.app")
         var launched: NSRunningApplication?
@@ -108,8 +108,15 @@ final class Session {
         return windows.first
     }
 
+    // An open sheet comes first. The page behind it can have the same fields.
     func item(_ label: String, role: String = "AXButton") -> AXUIElement? {
         let windows: [AXUIElement] = attribute(app, "AXWindows") ?? []
+        for window in windows {
+            let children: [AXUIElement] = attribute(window, "AXChildren") ?? []
+            for child in children where (attribute(child, "AXRole") as String?) == "AXSheet" {
+                if let node = find(child, label: label, role: role) { return node }
+            }
+        }
         for window in windows {
             if let node = find(window, label: label, role: role) { return node }
         }
@@ -1223,14 +1230,15 @@ func checkPlanner(_ folder: URL) throws {
         pump(0.4)
         guard s.tasks.count == 12 else {throw Failure("Cancelling new block created a task")}
         try s.drag(from:source,to:CGPoint(x:head.midX,y:head.maxY+205))
-        try waitFor("drop saved a 30 minute block") { s.block(first)?.minutes == 30 }
+        pump(0.6); print("Dropped block length", s.block(first)?.minutes ?? -1)
+        try waitFor("drop reserves the 45 minute estimate") { s.block(first)?.minutes == 45 }
         guard let slot = s.block(first), slot.start/1440 == monday+1, slot.start%15 == 0 else {
             throw Failure("Wrong day or grid precision")
         }
         let after = try snapshotNotes(vault)
         let changed = after.filter { initial[$0.key] != $0.value }
         guard changed.count == 1, let file = changed.first,
-              String(decoding:file.value.data,as:UTF8.self).contains("today_md_minutes: 30") else {
+              String(decoding:file.value.data,as:UTF8.self).contains("today_md_minutes: 45") else {
             throw Failure("Scheduling should update exactly one note")
         }
         let box = try s.rect("Time block \(first)")
@@ -1240,14 +1248,14 @@ func checkPlanner(_ folder: URL) throws {
         try waitFor("block moved two days and half an hour") { s.block(first)?.start == slot.start+2*1440+30 }
         let moved = try s.rect("Time block \(first)")
         try s.drag(from:CGPoint(x:moved.midX,y:moved.maxY-3),to:CGPoint(x:moved.midX,y:moved.maxY+29))
-        try waitFor("resize lower edge") { s.block(first)?.minutes == 60 }
+        try waitFor("resize lower edge") { s.block(first)?.minutes == 75 }
         let longer = try s.rect("Time block \(first)")
         try s.drag(from:CGPoint(x:longer.midX,y:longer.minY+3),to:CGPoint(x:longer.midX,y:longer.minY-13))
-        try waitFor("resize upper edge") { s.block(first)?.minutes == 75 }
+        try waitFor("resize upper edge") { s.block(first)?.minutes == 90 }
         try s.key(6,flags:.maskCommand)
-        try waitFor("undo resize") { s.block(first)?.minutes == 60 }
+        try waitFor("undo resize") { s.block(first)?.minutes == 75 }
         try s.key(6,flags:[.maskCommand,.maskShift])
-        try waitFor("redo resize") { s.block(first)?.minutes == 75 }
+        try waitFor("redo resize") { s.block(first)?.minutes == 90 }
         print("Drag, move, both resize handles, undo, redo and selective Markdown writes passed.")
         func plan(_ title: String, _ day: Int, _ time: String, _ duration: String) throws {
             try s.press("Schedule \(title)")
@@ -1314,7 +1322,7 @@ func checkPlanner(_ folder: URL) throws {
         try s.close()
         let again = try Session(dir)
         defer { try? again.close() }
-        try waitFor("reopen the planner with saved times") { again.item("Calendar settings") != nil && again.block(first)?.minutes == 75 }
+        try waitFor("reopen the planner with saved times") { again.item("Calendar settings") != nil && again.block(first)?.minutes == 90 }
         try again.close()
         guard try snapshotNotes(vault) == expected else { throw Failure("Reopen rewrote scheduled notes") }
         print("Planner, precise time editing, free time, unscheduling, week view, compact layout and relaunch passed.")
@@ -1354,7 +1362,10 @@ func guestCalendarPrompt(for name: String) -> Bool {
             var words=[String](),accept:AXUIElement?
             inspect(w,depth:0,words:&words,accept:&accept)
             let message=words.joined(separator:" ")
-            let expected = name=="Today MD" ? (message.contains("today md") || message.contains("plannercheck-01a2b89a"))
+            // macOS names the app by its file name, which a test run may change.
+            let tested = URL(fileURLWithPath: CommandLine.arguments.dropFirst(2).first ?? "dist/Today MD.app")
+                .deletingPathExtension().lastPathComponent.lowercased()
+            let expected = name=="Today MD" ? (message.contains("today md") || message.contains(tested))
                 : (message.contains("calendar fixture") || message.contains("calendarfixture"))
             if let accept,expected,message.contains("calendar"), message.contains("access") {
                 if AXUIElementPerformAction(accept,kAXPressAction as CFString) == .success {
@@ -1566,6 +1577,502 @@ func checkEventKit(_ folder: URL) throws {
     }
 }
 
+// ---- Workspace, folder sync and imports ----
+struct Work: Decodable {
+    struct Plan: Decodable { let placement: String?; let minutes: Int?; let completed: Int?; let source: UInt64? }
+    struct List: Decodable { let id: UInt64; let name: String }
+    struct Item: Decodable {
+        let id: UInt64, title: String, note: String, lane: String, done: Bool, starred: Bool
+        let list: UInt64?, plan: Plan
+        var group: String { lane == "Today" ? (plan.placement == "Later" ? "Later" : "Next") : lane == "Week" ? "Week" : (plan.placement == "Inbox" ? "Inbox" : "Backlog") }
+    }
+    let lists: [List], tasks: [Item]
+}
+
+func ok(_ text: String) { print("PASS", text) }
+
+extension Session {
+    var work: Work? { (try? Data(contentsOf: board)).flatMap { try? JSONDecoder().decode(Work.self, from: $0) } }
+    func t(_ title: String) -> Work.Item? { work?.tasks.first { $0.title == title } }
+    var openTitle: String? { field("Task title") }
+    var note: String? { field("Markdown notes", "AXTextArea") }
+
+    func front() throws {
+        for _ in 0..<5 where !running.isActive { _ = running.activate(options: [.activateAllWindows]); pump(0.25) }
+        try waitFor("active window") { self.running.isActive }
+    }
+
+    // Popups, menus and alerts carry a title instead of a description.
+    func titled(_ title: String, _ roles: Set<String>) -> AXUIElement? {
+        func walk(_ el: AXUIElement, _ depth: Int) -> AXUIElement? {
+            let role: String = attribute(el, "AXRole") ?? ""
+            let name: String? = attribute(el, "AXTitle")
+            if roles.contains(role) && name == title { return el }
+            if depth > 14 { return nil }
+            let children: [AXUIElement] = attribute(el, "AXChildren") ?? []
+            for child in children { if let hit = walk(child, depth + 1) { return hit } }
+            return nil
+        }
+        return walk(app, 0)
+    }
+
+    func menu(_ bar: String, _ title: String) throws {
+        try front()
+        guard let root: AXUIElement = attribute(app, "AXMenuBar") else { throw Failure("No menu bar") }
+        let bars: [AXUIElement] = attribute(root, "AXChildren") ?? []
+        for b in bars where (attribute(b, "AXTitle") as String?) == bar {
+            let menus: [AXUIElement] = attribute(b, "AXChildren") ?? []
+            for m in menus {
+                let items: [AXUIElement] = attribute(m, "AXChildren") ?? []
+                if let item = items.first(where: { (attribute($0, "AXTitle") as String?) == title }) {
+                    _ = AXUIElementPerformAction(item, kAXPressAction as CFString)
+                    pump(0.35); return
+                }
+            }
+        }
+        throw Failure("No menu item \(bar) > \(title)")
+    }
+
+    // Open a popup by clicking its button, then pick a row.
+    func pick(_ button: String, _ choice: String) throws {
+        try front()
+        try click(try cardPoint(button))
+        try waitFor("popup row \(choice)") { self.titled(choice, ["AXMenuItem"]) != nil }
+        guard let row = titled(choice, ["AXMenuItem"]) else { throw Failure("No row \(choice)") }
+        // Skip the menu bar: a popup row is on screen and has a size.
+        _ = AXUIElementPerformAction(row, kAXPressAction as CFString)
+        pump(0.35)
+    }
+
+    func answer(_ button: String) throws {
+        try waitFor("dialog button \(button)") { self.titled(button, ["AXButton"]) != nil }
+        guard let b = titled(button, ["AXButton"]), AXUIElementPerformAction(b, kAXPressAction as CFString) == .success
+        else { throw Failure("Cannot answer \(button)") }
+        pump(0.4)
+    }
+
+    func dialogText(_ part: String) -> Bool {
+        func walk(_ el: AXUIElement, _ depth: Int) -> Bool {
+            if let v: String = attribute(el, "AXValue"), v.contains(part) { return true }
+            if depth > 10 { return false }
+            let children: [AXUIElement] = attribute(el, "AXChildren") ?? []
+            return children.contains { walk($0, depth + 1) }
+        }
+        let windows: [AXUIElement] = attribute(app, "AXWindows") ?? []
+        return windows.contains { walk($0, 0) }
+    }
+
+    // Type a path in an open or save panel through the guest's keyboard focus.
+    func panel(_ path: String, confirm: String) throws {
+        try waitFor("file panel") { self.titled(confirm, ["AXButton"]) != nil }
+        try front(); pump(0.5)
+        try guestKey(5, modifiers: [.maskCommand, .maskShift])
+        pump(0.7)
+        try hid(path); pump(0.6)
+        try guestKey(36); pump(0.9)
+        try waitFor("enabled \(confirm)") { self.titled(confirm, ["AXButton"]).flatMap { attribute($0, "AXEnabled") as Bool? } == true }
+        try answer(confirm)
+        try waitFor("closed panel") { self.titled(confirm, ["AXButton"]) == nil }
+    }
+
+    func hid(_ text: String) throws {
+        for down in [true, false] {
+            guard let e = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: down) else { throw Failure("No key event") }
+            var rest = Array(text.utf16)[...]
+            if !down { rest = rest.prefix(1) }
+            while !rest.isEmpty {
+                let part = Array(rest.prefix(18)); rest = rest.dropFirst(18)
+                guard let c = e.copy() else { throw Failure("No key event") }
+                c.keyboardSetUnicodeString(stringLength: part.count, unicodeString: part)
+                c.flags = []; c.post(tap: .cghidEventTap); pump(0.05)
+            }
+        }
+    }
+
+    func add(_ text: String) throws {
+        try front()
+        try focus("Add a task"); try key(0, text: text); try key(36)
+    }
+    func fail(_ name: String) {
+        try? captureSnapshot("failed-\(name)", full: true)
+        print("Controls", visibleControls().filter { !$0.hasPrefix("AXMenu") }.suffix(70))
+    }
+}
+
+func newFolder(_ folder: URL, _ name: String) throws -> URL {
+    let dir = folder.appendingPathComponent(name)
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
+    return dir
+}
+
+func checkWorkspace(_ folder: URL) throws {
+    let dir = try newFolder(folder, "Workspace")
+    let s = try Session(dir, fresh: true)
+    defer { try? s.close() }
+    do {
+        try waitFor("Workspace on a new Mac") { s.item("Add a task", role: "AXTextField") != nil && s.work?.tasks.count == 12 }
+        try s.resize(1320, 757); try s.front()
+        try s.snapshot("workspace")
+        ok("a new workspace opens in Workspace")
+        try s.key(45)
+        try s.key(0, text: "Review copy 20m #Work @next")
+        try waitFor("N focuses the add field") { s.field("Add a task") == "Review copy 20m #Work @next" }
+        try s.snapshot("workspace-capture")
+        try s.key(36)
+        try waitFor("captured task") { s.t("Review copy").map { $0.group == "Next" && $0.plan.minutes == 20 && $0.list == 1 } == true }
+        ok("N, title with 20m #Work @next, Return")
+        let before = s.work!.tasks.count
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString("Buy stamps @week\nCall plumber 15m @inbox\nWrite letter @backlog", forType: .string)
+        try s.focus("Add a task"); try s.key(9, flags: .maskCommand)
+        try waitFor("pasted lines") { s.field("Add a task")?.contains("Write letter") == true }
+        try s.key(36)
+        try waitFor("three pasted tasks") { s.work!.tasks.count == before + 3 }
+        guard s.t("Buy stamps")?.group == "Week", s.t("Call plumber")?.group == "Inbox", s.t("Call plumber")?.plan.minutes == 15,
+              s.t("Write letter")?.group == "Backlog" else { throw Failure("Pasted tasks landed in the wrong place") }
+        ok("pasting three lines adds three tasks in the right places")
+        try s.add("Plain task")
+        try waitFor("plain task in Later") { s.t("Plain task")?.group == "Later" }
+        ok("a plain title goes to Later")
+        try s.key(53); pump(0.2)
+        let start = s.openTitle
+        try s.key(38); try waitFor("J moves") { s.openTitle != start || s.openTitle != nil }
+        try s.key(40); try s.key(40); try s.key(40); try s.key(40); try s.key(40); try s.key(40); try s.key(40); try s.key(40)
+        let top = s.openTitle
+        try s.key(38); try waitFor("J selects the next task") { s.openTitle != nil && s.openTitle != top }
+        try s.key(40); try waitFor("K returns") { s.openTitle == top }
+        ok("J and K move through the list")
+        try s.press("Open Plain task")
+        try waitFor("plain task page") { s.openTitle == "Plain task" }
+        for (code, want): (CGKeyCode, String) in [(35, "Next"), (35, "Later"), (13, "Week"), (11, "Backlog"), (34, "Inbox"), (17, "Next")] {
+            try s.key(code); try waitFor("key \(code) moves to \(want)") { s.t("Plain task")?.group == want }
+        }
+        ok("P, W, B, I and T move the open task")
+        try s.key(7); try waitFor("X completes") { s.t("Plain task").map { $0.done && $0.plan.completed != nil } == true }
+        try s.key(7); try waitFor("X reopens") { s.t("Plain task").map { !$0.done && $0.plan.completed == nil } == true }
+        ok("X completes with a time and reopens")
+        try s.key(14); pump(0.2)
+        try s.key(0, text: "First sentence.\nAsk the printer for paper samples.")
+        try waitFor("note saved") { s.t("Plain task")?.note == "First sentence.\nAsk the printer for paper samples." }
+        try s.key(53); pump(0.2)
+        try s.key(37); try s.key(0, text: "Sent the draft"); try s.key(36)
+        try waitFor("work log") { s.t("Plain task")?.note.contains("## Work log") == true && s.t("Plain task")!.note.hasSuffix("Sent the draft") }
+        try s.key(0, text: "Got a reply"); try s.key(36)
+        try waitFor("second update") { s.t("Plain task")!.note.contains("Got a reply") }
+        try s.snapshot("work-log")
+        ok("E edits notes, L logs updates")
+        try s.press("Edit update")
+        try s.key(0, flags: .maskCommand); try s.key(0, text: "Got two replies"); try s.key(36)
+        try waitFor("corrected update") { s.t("Plain task")!.note.contains("Got two replies") && !s.t("Plain task")!.note.contains("Got a reply") }
+        ok("clicking an update corrects it")
+        let text = s.note ?? ""
+        let r = (text as NSString).range(of: "Ask the printer for paper samples.")
+        guard r.location != NSNotFound else { throw Failure("Note text missing: \(text)") }
+        try s.selectNoteText(CFRange(location: r.location, length: r.length))
+        try s.key(36, flags: [.maskCommand, .maskShift])
+        try waitFor("follow-up") { s.t("Ask the printer for paper samples.").map { $0.group == "Inbox" && $0.plan.source == s.t("Plain task")!.id } == true }
+        try s.press("Inbox"); try s.press("Open Ask the printer for paper samples.")
+        try waitFor("source link") { s.item("Open the original task") != nil }
+        try s.snapshot("follow-up")
+        try s.press("Open the original task")
+        try waitFor("original") { s.openTitle == "Plain task" }
+        ok("a follow-up goes to Inbox and links back")
+        let target = s.t("Pick up film rolls")!
+        guard target.group == "Later" else { throw Failure("Unexpected sample group") }
+        try s.card("Open Pick up film rolls", dropOn: "Collapse Up next")
+        try waitFor("dragged to Up next") { s.t("Pick up film rolls")?.group == "Next" }
+        try s.key(6, flags: .maskCommand)
+        try waitFor("undo drag") { s.t("Pick up film rolls")?.group == "Later" }
+        try s.card("Open Pick up film rolls", dropOn: "This Week")
+        try waitFor("dragged onto a sidebar page") { s.t("Pick up film rolls")?.group == "Week" }
+        ok("dragging to a section and to the sidebar, with undo")
+        try s.close()
+        let again = try Session(dir, fresh: true); defer { try? again.close() }
+        try waitFor("relaunch in Workspace") { again.item("Add a task", role: "AXTextField") != nil && again.t("Plain task")?.note.contains("Got two replies") == true }
+        try again.close()
+        ok("everything survives a relaunch")
+    } catch { s.fail("workspace"); throw error }
+}
+
+func checkPages(_ folder: URL) throws {
+    let dir = try newFolder(folder, "Pages")
+    let s = try Session(dir, fresh: true)
+    defer { try? s.close() }
+    do {
+        try waitFor("workspace") { s.item("Add a task", role: "AXTextField") != nil && s.work?.tasks.count == 12 }
+        try s.resize(1320, 757); try s.front()
+        try s.press("Open Send notes to the team")
+        try waitFor("page") { s.openTitle == "Send notes to the team" }
+        try s.pick("Set a time estimate", "45m")
+        try waitFor("estimate 45") { s.t("Send notes to the team")?.plan.minutes == 45 }
+        try s.pick("Set a time estimate", "No Estimate")
+        try waitFor("no estimate") { s.t("Send notes to the team")!.plan.minutes == nil }
+        ok("the estimate menu sets and clears a value")
+        try s.pick("Move task", "Later")
+        try waitFor("moved by menu") { s.t("Send notes to the team")?.group == "Later" }
+        try s.pick("Change list", "Travel")
+        try waitFor("list by menu") { s.t("Send notes to the team")?.list == 4 }
+        ok("the move and list menus work")
+        NSPasteboard.general.clearContents()
+        try s.pick("Task options", "Copy Markdown")
+        try waitFor("clipboard") { NSPasteboard.general.string(forType: .string)?.contains("Include the timeline and a link") == true }
+        print("Clipboard:", NSPasteboard.general.string(forType: .string) ?? "")
+        ok("Copy Markdown puts the note on the clipboard")
+        try s.selectNoteText(CFRange(location: 0, length: 7))
+        try s.pick("Format text", "Insert Link")
+        try waitFor("link") { s.t("Send notes to the team")!.note.hasPrefix("[Include](") }
+        print("Link:", s.t("Send notes to the team")!.note)
+        ok("Insert Link wraps the selected text")
+        try s.press("Focus on writing")
+        try waitFor("writing view") { s.item("Show task list") != nil && s.item("Add a task", role: "AXTextField") == nil }
+        try s.snapshot("writing")
+        let open = s.openTitle, text = s.note
+        for writing in [true, false] {
+            try s.menu("File", "Folder Sync…")
+            try waitFor("sheet") { s.item("Choose Folder…") != nil }
+            guard open != nil, s.openTitle == open, s.note == text, (s.item("Show task list") != nil) == writing
+            else { throw Failure("The open task disappeared behind a sheet") }
+            try s.captureSnapshot(writing ? "sheet-writing" : "sheet-page", full: true)
+            try s.press("Close"); try waitFor("closed sheet") { s.item("Choose Folder…") == nil && s.openTitle == open }
+            if writing {
+                try s.press("Show task list")
+                try waitFor("list back") { s.item("Add a task", role: "AXTextField") != nil }
+            }
+        }
+        ok("the open task stays visible behind a sheet")
+        ok("Focus on writing hides and restores the list")
+        try s.press("Collapse Later"); try waitFor("collapsed") { s.item("Open Book a climbing session") == nil }
+        try s.press("Expand Later"); try waitFor("expanded") { s.item("Open Book a climbing session") != nil }
+        try s.press("Complete Polish the onboarding flow")
+        try waitFor("done") { s.t("Polish the onboarding flow")?.done == true }
+        try s.press("Logbook")
+        try waitFor("logbook") { s.item("Open Polish the onboarding flow") != nil && s.hasText("Earlier completions") }
+        try s.snapshot("logbook")
+        ok("Logbook shows today's completion and earlier ones")
+        for page in ["Inbox", "This Week", "Backlog", "Today"] { try s.press(page); try waitFor(page) { s.item("Add a task", role: "AXTextField") != nil } }
+        try s.key(3, flags: .maskCommand); try s.key(0, text: "kyoto")
+        try waitFor("search") { s.item("Open Plan the Kyoto trip") != nil && s.item("Open Book a climbing session") == nil }
+        try s.snapshot("workspace-search"); try s.key(53)
+        try waitFor("search cleared") { s.item("Open Book a climbing session") != nil }
+        ok("search works in Workspace")
+        try s.key(45, flags: [.maskCommand, .maskShift])
+        try waitFor("list sheet") { s.item("List name", role: "AXTextField") != nil }
+        try s.replace("List name", with: "Garden"); try s.snapshot("list-sheet"); try s.key(36)
+        try waitFor("new list") { s.work!.lists.contains { $0.name == "Garden" } }
+        ok("a new list is saved")
+        try s.press("Settings"); try s.press("Dark"); try s.press("Close"); pump(0.4)
+        try s.press("Today"); try s.press("Open Send notes to the team"); try s.snapshot("workspace-dark")
+        try s.resize(900, 600); try s.snapshot("workspace-narrow")
+        try s.resize(1320, 757)
+        for (code, label): (CGKeyCode, String) in [(18, "board"), (19, "list"), (20, "planner"), (21, "workspace")] {
+            try s.key(code, flags: .maskCommand); pump(0.3)
+            let there = switch label { case "board": s.item("Focus Today") != nil; case "planner": s.item("Calendar settings") != nil
+                case "workspace": s.item("Add a task", role: "AXTextField") != nil; default: s.item("Edit Plan the Kyoto trip") != nil }
+            guard there else { throw Failure("⌘ key for \(label) did not switch the view") }
+        }
+        ok("⌘1 to ⌘4 switch between all four views")
+    } catch { s.fail("pages"); throw error }
+}
+
+func syncFile(_ f: URL) -> String { (try? String(contentsOf: f.appendingPathComponent("today-md-sync.json"), encoding: .utf8)) ?? "" }
+
+func checkSync(_ folder: URL) throws {
+    let shared = try newFolder(folder, "Shared"), da = try newFolder(folder, "Mac A"), db = try newFolder(folder, "Mac B")
+    let path = shared.resolvingSymlinksInPath().path
+    let a = try Session(da, fresh: true); defer { try? a.close() }
+    var b: Session?
+    defer { try? b?.close() }
+    func titles(_ s: Session) -> Set<String> { Set(s.work?.tasks.map(\.title) ?? []) }
+    func connect(_ s: Session) throws {
+        try s.menu("File", "Folder Sync…")
+        try s.press("Choose Folder…")
+        try s.panel(path, confirm: "Use Folder")
+        try waitFor("connected") { s.item("Sync Now") != nil }
+        try s.snapshot(s === a ? "sync-a" : "sync-b")
+        try s.press("Close"); pump(0.4)
+    }
+    do {
+        try waitFor("A") { a.item("Add a task", role: "AXTextField") != nil && a.work?.tasks.count == 12 }
+        try a.resize(1100, 700)
+        try a.add("Paint the fence")
+        try waitFor("own task") { a.t("Paint the fence") != nil }
+        try connect(a)
+        try waitFor("uploaded") { syncFile(shared).contains("Paint the fence") }
+        let archive = shared.appendingPathComponent("Markdown Archive")
+        try waitFor("shared notes") { ((try? FileManager.default.subpathsOfDirectory(atPath: archive.path))?.filter { $0.hasSuffix(".md") }.count ?? 0) == 13 }
+        ok("Mac A uploads its tasks through the folder dialog")
+        let bs = try Session(db, fresh: true); b = bs
+        try waitFor("B") { bs.item("Add a task", role: "AXTextField") != nil && bs.work?.tasks.count == 12 }
+        try bs.resize(1100, 700)
+        try connect(bs)
+        try waitFor("adopted") { titles(bs) == titles(a) && bs.work!.tasks.count == 13 }
+        ok("Mac B with only samples adopts the folder")
+        try bs.add("Order seeds 30m @week")
+        try waitFor("B to A") { a.t("Order seeds").map { $0.group == "Week" && $0.plan.minutes == 30 } == true }
+        ok("a task from B reaches A with place and estimate")
+        try a.front(); try a.press("Open Paint the fence"); try a.focus("Markdown notes", "AXTextArea"); try a.key(0, text: "Two coats of white.")
+        try waitFor("A to B") { bs.t("Paint the fence")?.note == "Two coats of white." }
+        ok("a note from A reaches B")
+        // Both change before either has uploaded.
+        try a.add("Only on A"); try bs.add("Only on B")
+        try waitFor("both local") { a.t("Only on A") != nil && bs.t("Only on B") != nil }
+        try waitFor("conflict on one Mac") { a.item("Review Folder Sync") != nil || bs.item("Review Folder Sync") != nil }
+        var loser = a.item("Review Folder Sync") != nil ? a : bs, other = loser === a ? bs : a
+        try loser.front(); try loser.press("Review Folder Sync")
+        try waitFor("choices") { loser.item("Use Folder Version") != nil }
+        try loser.snapshot("sync-conflict")
+        try loser.press("Use Folder Version")
+        try waitFor("same boards") { titles(loser) == titles(other) }
+        let backups = shared.appendingPathComponent("Conflict Backups")
+        let saved = (try? FileManager.default.contentsOfDirectory(atPath: backups.path)) ?? []
+        guard !saved.isEmpty else { throw Failure("No conflict backup") }
+        try loser.press("Close"); pump(0.4)
+        ok("Use Folder Version matches both Macs and saves a backup: \(saved)")
+        try a.add("Second on A"); try bs.add("Second on B")
+        try waitFor("second conflict") { a.item("Review Folder Sync") != nil || bs.item("Review Folder Sync") != nil }
+        loser = a.item("Review Folder Sync") != nil ? a : bs; other = loser === a ? bs : a
+        let mine = titles(loser)
+        try loser.front(); try loser.press("Review Folder Sync")
+        try waitFor("choices") { loser.item("Keep This Mac’s Version") != nil }
+        try loser.press("Keep This Mac’s Version")
+        try waitFor("other Mac follows") { titles(other) == mine && titles(loser) == mine }
+        try loser.press("Close"); pump(0.4)
+        ok("Keep This Mac's Version wins on both Macs")
+        let files = try FileManager.default.subpathsOfDirectory(atPath: archive.path)
+        guard let name = files.first(where: { $0.contains("fence") || ((try? String(contentsOf: archive.appendingPathComponent($0), encoding: .utf8))?.contains("Paint the fence") ?? false) }) else { throw Failure("No fence note in \(files)") }
+        let f = archive.appendingPathComponent(name)
+        try Data(try String(contentsOf: f, encoding: .utf8).replacingOccurrences(of: "Two coats of white.", with: "Three coats of green.").utf8).write(to: f, options: .atomic)
+        try waitFor("shared Markdown edit on both") { a.t("Paint the fence")?.note == "Three coats of green." && bs.t("Paint the fence")?.note == "Three coats of green." }
+        ok("an edit to a shared Markdown file reaches both Macs")
+        try bs.add("Added right before quitting"); try bs.close(); b = nil
+        guard syncFile(shared).contains("Added right before quitting") else { throw Failure("Quit did not upload the last task") }
+        try waitFor("A has the last task") { a.t("Added right before quitting") != nil }
+        ok("quitting right after an edit still uploads it")
+        let keep = syncFile(shared), count = a.work!.tasks.count
+        try a.menu("File", "Folder Sync…"); try a.press("Stop Syncing…"); try a.answer("Stop Syncing")
+        try waitFor("off") { a.item("Choose Folder…") != nil }
+        guard syncFile(shared) == keep, a.work!.tasks.count == count else { throw Failure("Stopping changed data") }
+        try a.press("Close"); ok("Stop Syncing leaves tasks and files alone")
+    } catch { a.fail("sync-a"); b?.fail("sync-b"); throw error }
+}
+
+func makeSwiftDatabase(_ swift: URL) throws -> URL {
+        try FileManager.default.createDirectory(at: swift, withIntermediateDirectories: false)
+        let db = swift.appendingPathComponent("today-md.sqlite")
+        let p = Process(); p.executableURL = URL(fileURLWithPath: "/usr/bin/sqlite3")
+        p.arguments = [db.path, """
+        CREATE TABLE task_lists (id TEXT PRIMARY KEY, name TEXT, icon TEXT, color_name TEXT, sort_order INTEGER);
+        CREATE TABLE tasks (id TEXT PRIMARY KEY, list_id TEXT, title TEXT, is_done INTEGER, block_raw TEXT, sort_order INTEGER, creation_date REAL, scheduling_state_raw TEXT);
+        CREATE TABLE task_notes (task_id TEXT PRIMARY KEY, content TEXT, last_modified REAL);
+        CREATE TABLE subtasks (id TEXT PRIMARY KEY, task_id TEXT, title TEXT, is_completed INTEGER, sort_order INTEGER);
+        INSERT INTO task_lists VALUES ('AAAAAAAA-0000-4000-8000-00000000000A','Küche','fork.knife','green',0);
+        INSERT INTO tasks VALUES ('AAAAAAAA-0000-4000-8000-000000000001','AAAAAAAA-0000-4000-8000-00000000000A','Messer schärfen',0,'today',0,1700000000,'unscheduled'),
+         ('AAAAAAAA-0000-4000-8000-000000000002',NULL,'Alte Quittungen',1,'backlog',0,1700000100,'unscheduled');
+        INSERT INTO task_notes VALUES ('AAAAAAAA-0000-4000-8000-000000000001','Beim Laden fragen',1700000000);
+        INSERT INTO subtasks VALUES ('AAAAAAAA-0000-4000-8000-000000000003','AAAAAAAA-0000-4000-8000-000000000001','Stein kaufen',0,0);
+        """]
+        try p.run(); p.waitUntilExit()
+        return db
+}
+
+func checkImport(_ folder: URL) throws {
+    let dir = try newFolder(folder, "Import"), out = try newFolder(folder, "Exports")
+    let home = try newFolder(folder, "Home")
+    try FileManager.default.createDirectory(at: home.appendingPathComponent("Library/Application Support"), withIntermediateDirectories: true)
+    let swift = home.appendingPathComponent("Library/Application Support/today-md")
+    let s = try Session(dir, fresh: true, home: home); defer { try? s.close() }
+    do {
+        try waitFor("workspace") { s.item("Add a task", role: "AXTextField") != nil && s.work?.tasks.count == 12 }
+        try s.resize(1200, 720)
+        try s.menu("File", "Import from Swift App…")
+        try waitFor("missing database") { s.dialogText("export a backup in the Swift app") }
+        try s.answer("Cancel"); ok("a missing Swift database is explained")
+        let db = try makeSwiftDatabase(swift)
+        let bytes = try Data(contentsOf: db)
+        try s.menu("File", "Import from Swift App…")
+        try waitFor("import choice") { s.dialogText("Merge adds 2 tasks and 1 list") }
+        try s.captureSnapshot("import-swift", full: true)
+        try s.answer("Merge")
+        try waitFor("merged") { s.work!.tasks.count == 14 && s.t("Messer schärfen")?.note == "Beim Laden fragen\n- [ ] Stein kaufen" && s.t("Alte Quittungen")?.done == true }
+        guard try Data(contentsOf: db) == bytes else { throw Failure("The Swift database changed") }
+        ok("Swift import merges tasks, list, note and steps, database unchanged")
+        try s.menu("File", "Import from Swift App…"); try waitFor("second import") { s.dialogText("skips 2 tasks") }
+        try s.answer("Merge"); pump(0.5)
+        guard s.work!.tasks.count == 14 else { throw Failure("Second merge duplicated tasks") }
+        ok("a second import adds nothing")
+        try s.menu("File", "Export Backup…"); try s.panel(out.path, confirm: "Export Here")
+        func json() -> URL? { (try? FileManager.default.subpathsOfDirectory(atPath: out.path))?.first { $0.hasSuffix(".json") }.map { out.appendingPathComponent($0) } }
+        try waitFor("backup") { json() != nil }
+        let md = try FileManager.default.subpathsOfDirectory(atPath: out.path).filter { $0.hasSuffix(".md") }.count
+        guard md == 14 else { throw Failure("Backup has \(md) notes instead of 14") }
+        ok("Export Backup writes JSON and 14 notes")
+        try s.front(); try s.press("Settings"); try s.press("Remove Sample Tasks…"); try s.answer("Remove")
+        try waitFor("samples removed") { s.work!.tasks.count == 2 }
+        if s.item("Close") != nil { try s.press("Close") }; pump(0.4)
+        ok("Remove Sample Tasks keeps the imported ones")
+        try s.menu("File", "Import Backup…"); try s.panel(json()!.path, confirm: "Open")
+        try waitFor("backup choice") { s.dialogText("Merge adds 12 tasks") }
+        try s.answer("Replace")
+        try waitFor("restored") { s.work!.tasks.count == 14 }
+        guard FileManager.default.fileExists(atPath: dir.appendingPathComponent("before-restore.json").path) else { throw Failure("No before-restore.json") }
+        try s.front(); try s.key(53); try s.key(6, flags: .maskCommand)
+        try waitFor("undo restore") { s.work!.tasks.count == 2 }
+        ok("Import Backup restores all tasks and can be undone")
+        try s.menu("File", "Export Markdown…"); try s.panel(out.path, confirm: "Save")
+        try waitFor("exported board") { (try? String(contentsOf: out.appendingPathComponent("Today.md"), encoding: .utf8))?.contains("Messer schärfen") == true }
+        ok("Export Markdown writes the board")
+        let note = out.appendingPathComponent("Idea.md"); try Data("# Balkon bepflanzen\n\nMit Kräutern.".utf8).write(to: note)
+        try s.menu("File", "New Task from Markdown…"); try s.panel(note.path, confirm: "Open")
+        try waitFor("draft from file") { s.field("Task title") == "Balkon bepflanzen" }
+        try s.snapshot("markdown-draft")
+        let behind = s.t("Messer schärfen")?.note
+        try s.type("Balkon planen")
+        try waitFor("typed title") { s.field("Task title") == "Balkon planen" }
+        let word = ((s.note ?? "") as NSString).range(of: "Kräutern")
+        try s.selectNoteText(CFRange(location: word.location, length: word.length)); try s.key(11, flags: .maskCommand)
+        try waitFor("bold in the draft") { s.note?.contains("Mit **Kräutern**.") == true }
+        try s.press("Add Task")
+        try waitFor("task from file") { s.t("Balkon planen")?.note.contains("Mit **Kräutern**.") == true }
+        guard behind != nil, s.t("Messer schärfen")?.note == behind, s.work!.tasks.count == 3 else { throw Failure("The draft changed the task behind it") }
+        ok("New Task from Markdown opens a draft, edits it and saves it")
+        try s.menu("File", "Updates…"); pump(0.5); try s.snapshot("updates"); try s.press("Close")
+    } catch { s.fail("import"); throw error }
+}
+
+func checkSwiftBlocks(_ folder: URL) throws {
+    let fixture = try Fixture()
+    let dir = try newFolder(folder, "Swift blocks"), home = try newFolder(folder, "Home")
+    let support = home.appendingPathComponent("Library/Application Support")
+    try FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
+    _ = try makeSwiftDatabase(support.appendingPathComponent("today-md"))
+    var s = try Session(dir, fresh: true, home: home)
+    defer { try? s.close() }
+    defer { if FileManager.default.fileExists(atPath: fixture.file.path) { do { try fixture.perform("cleanup") } catch { print("Cleanup issue", error) } } }
+    let title = "Messer schärfen"
+    do {
+        try waitFor("workspace") { s.item("Add a task", role: "AXTextField") != nil }
+        try s.menu("File", "Import from Swift App…"); try s.answer("Merge")
+        try waitFor("imported") { s.t(title) != nil }
+        try s.close(); s = try Session(dir, fresh: true)
+        try waitFor("reopened") { s.item("Calendar planner") != nil && s.t(title) != nil }
+        try s.resize(1320, 757)
+        let seed = try fixture.perform("seed"); try fixture.perform("swift")
+        try s.front(); try s.press("Calendar planner"); try s.press("Calendar settings"); try s.press("Connect macOS Calendar")
+        let toggle = "Toggle calendar \(seed["title"] as! String)", end = Date().addingTimeInterval(18)
+        while s.item(toggle) == nil && Date() < end { _ = guestCalendarPrompt(for: "Today MD"); pump(0.3) }
+        try s.press("Link Swift App Blocks…")
+        try waitFor("result") { s.dialogText("Moving a block in Today MD") || s.dialogText("Only upcoming events") }
+        try s.captureSnapshot("swift-blocks", full: true)
+        guard s.dialogText("Moving a block in Today MD") else { throw Failure("The Swift event was not linked") }
+        try s.answer("OK")
+        try waitFor("block on the task") { s.block(title).map { $0.start == (localDay()+1)*1440+900 && $0.minutes == 45 } == true }
+        let read = try fixture.perform("read-swift")
+        guard read["blocks"] as? Int == 1, (read["items"] as! [[String: Any]]).filter({ $0["title"] as? String == title }).count == 1
+        else { throw Failure("Expected one linked event, got \(read)") }
+        ok("an event from the Swift app links to the imported task without a duplicate")
+    } catch { s.fail("swift-blocks"); throw error }
+}
+
 func check() throws {
     guard CommandLine.arguments.dropFirst().first == "--isolated-desktop" else {
         throw Failure("Run on a separate macOS desktop with --isolated-desktop [path-to-app]")
@@ -1575,15 +2082,20 @@ func check() throws {
     try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
     defer { try? FileManager.default.removeItem(at: dir) }
     if CommandLine.arguments.contains("--events-only") { try checkEventKit(dir); return }
+    for (flag, part) in [("--workspace-only", checkWorkspace), ("--pages-only", checkPages), ("--sync-only", checkSync), ("--import-only", checkImport), ("--swiftcal-only", checkSwiftBlocks)] {
+        if CommandLine.arguments.contains(flag) { try part(dir); print("Part passed", flag); return }
+    }
     if CommandLine.arguments.contains("--planner-only") { try checkPlanner(dir); return }
     if CommandLine.arguments.contains("--capture-only") { try checkCapture(dir); return }
     if CommandLine.arguments.contains("--board-only") { try checkBoardEntry(dir); return }
-    try checkArchive(dir)
-    if CommandLine.arguments.contains("--archive-only") { return }
-    try checkBoardEntry(dir)
-    try checkCapture(dir)
-    try checkPlanner(dir)
-    if ProcessInfo.processInfo.environment["TODAY_MD_FIXTURE_APP"] != nil { try checkEventKit(dir) }
+    if !CommandLine.arguments.contains("--main-only") {
+        try checkArchive(dir)
+        if CommandLine.arguments.contains("--archive-only") { return }
+        try checkBoardEntry(dir)
+        try checkCapture(dir)
+        try checkPlanner(dir)
+        if ProcessInfo.processInfo.environment["TODAY_MD_FIXTURE_APP"] != nil { try checkEventKit(dir) }
+    }
     do {
         let first = try Session(dir)
         defer { try? first.close() }

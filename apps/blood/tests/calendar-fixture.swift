@@ -85,6 +85,17 @@ let result = out.appendingPathComponent("fixture-\(args[2]).json")
         report(["ok":true,"removed":true,"title":name])
         return
     }
+    if action == "swift" {
+        // The same notes that the Swift app writes into its events.
+        let event = EKEvent(eventStore:store)
+        event.calendar = fixture
+        event.title = "Messer schärfen"
+        event.notes = "Created from today-md\nTask ID: AAAAAAAA-0000-4000-8000-000000000001"
+        let d = cal.date(byAdding:.day,value:1,to:today)!
+        event.startDate = cal.date(bySettingHour:15,minute:0,second:0,of:d)!
+        event.endDate = cal.date(byAdding:.minute,value:45,to:event.startDate)!
+        try store.save(event,span:.thisEvent,commit:true)
+    }
     let predicate = store.predicateForEvents(withStart:start,end:end,calendars:[fixture])
     let events = store.events(matching:predicate)
     let blocks = events.filter{$0.url?.absoluteString.hasPrefix("today-md-blood://block/")==true}

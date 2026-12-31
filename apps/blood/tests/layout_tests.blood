@@ -417,6 +417,27 @@ test "Workspace fits every supported window with its list, document, search and 
     }
 }
 
+test "the open task stays on its page behind a sheet, without the sheet's error" {
+    provide { Mac, Probe } {
+        let app = App { store: .{ path: "", board: samples(), clock: 1798350000 } }
+        app.prefs.layout = .Workspace
+        app.workspace.current = .Some(app.store.board.tasks[1].id)
+        app.editor = .Settings
+        app.error = "Choose another folder."
+        for writing in [false, true] {
+            app.workspace.writing = writing
+            let ui = UI { w: 1320.0, h: 757.0, theme: theme(false) }
+            Probe.prepare(ui.w, ui.h)
+            let _ = Mac.begin(1, "behind")
+            work_view(mut ui, mut app, 97.0, work_sections(app))
+            Mac.finish(0, 0, 0, 0, 0)
+            assert Probe.inspect() > 0
+            assert ui.actions.contains(.Prose) && !ui.actions.contains(.Discard)
+            assert ui.actions.contains(.Work(.Draft)) != writing
+        }
+    }
+}
+
 test "large Workspace lists and Logbooks only create the rows in view" {
     provide { Mac, Probe } {
         let app = App { store: .{ path: "", board: empty_board(), clock: 1798350000 } }

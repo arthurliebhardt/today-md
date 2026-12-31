@@ -13,15 +13,15 @@ priv fn work_view(mut ui: UI, mut app: App, x: f64, sections: Vec<WorkSection>) 
     let span = ui.w - x - 24.0
     app.workspace.span = span
     if in_logbook(app) { logbook_view(mut ui, app, x, span); return }
-    let writing = app.workspace.writing && open_id(app).is_some()
-    if writing { work_page(mut ui, app, x, span); return }
+    let shown = page_editor(app)
+    if app.workspace.writing && shown.is_some() { work_page(mut ui, app, shown, x, span); return }
     let list = list_pane_width(span, app.prefs.list_width)
     work_list(mut ui, app, sections, x, list)
     let page = span - list - GUTTER
     Mac.divider(rect(x + list, 117.0, GUTTER, ui.h - 137.0), page, PAGE_MIN, std.num.max(PAGE_MIN, span - GUTTER - LIST_MIN),
         bind(mut ui, .Work(.Resize)), bind(mut ui, .Work(.EndResize)))
     if app.editor is .Group(group) { group_panel(mut ui, app, group, page) }
-    else { work_page(mut ui, app, x + list + GUTTER, page) }
+    else { work_page(mut ui, app, shown, x + list + GUTTER, page) }
 }
 
 priv fn work_capture(mut ui: UI, app: App, w: f64) -> f64 needs { Mac } {
@@ -187,18 +187,17 @@ priv fn work_chip(mut ui: UI, x: f64, glyph: str, color: u32, label: str, room: 
     x + w + 54.0
 }
 
-priv fn work_page(mut ui: UI, app: App, x: f64, full: f64) needs { Mac } {
+priv fn work_page(mut ui: UI, app: App, shown: Option<TaskEditor>, x: f64, full: f64) needs { Mac } {
     let t = ui.theme
     let h = work_surface(mut ui, x, full)
-    if !(app.editor is .Task(e) && e.mode != .New) {
+    let .Some(e) = shown else {
         let found = searching(app)
         icon(full / 2.0 - 22.0, h * 0.34, 44.0, if found { "doc.text.magnifyingglass" } else { "square.and.pencil" }, 28.0, t.accent)
-        text(16.0, h * 0.34 + 54.0, full - 32.0, if found { "No task selected" } else { "Plan your first task" }, 18.0, t.text, SEMI, CENTER)
+        text(16.0, h * 0.34 + 54.0, full - 32.0, if found { "No task selected" } else if app.store.board.tasks.is_empty() { "Plan your first task" } else { "No tasks here" }, 18.0, t.text, SEMI, CENTER)
         text(24.0, h * 0.34 + 84.0, full - 48.0, "Each task has a page for notes, steps and progress updates.", 13.5, t.sub, 0.0, CENTER | WRAP)
         Mac.end()
         return
     }
-    let .Task(e) = app.editor else { Mac.end(); return }
     // Long lines are hard to follow in a wide window.
     let w = std.num.min(full, 860.0)
     let task = e.draft
@@ -234,8 +233,9 @@ priv fn work_page(mut ui: UI, app: App, x: f64, full: f64) needs { Mac } {
         hit(mut ui, rect(18.0, 101.0, w - 40.0, 26.0), "Open the original task", .Open(origin))
         dy = 34.0
     }
-    let foot = if app.error.is_empty() { 14.0 } else { 58.0 }
-    let bottom = h - foot
+    // Behind a sheet, an error belongs to the sheet.
+    let failed = inspecting(app) && !app.error.is_empty()
+    let bottom = h - (if failed { 58.0 } else { 14.0 })
     if e.raw { notes_field(mut ui, e, w, bottom, dy) }
     else {
         let log = work_log(e.draft.note)
@@ -251,7 +251,7 @@ priv fn work_page(mut ui: UI, app: App, x: f64, full: f64) needs { Mac } {
         task_steps(mut ui, e, checks, w, split, steps_bottom)
         work_updates(mut ui, app, e, log, w, bottom - log_h, log_h)
     }
-    edit_status(mut ui, app, w, h)
+    if failed { edit_status(mut ui, app, w, h) }
     Mac.end()
     Mac.end()
 }

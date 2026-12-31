@@ -91,20 +91,37 @@ priv fn show_task(mut app: App, task: Task) {
     else { app.workspace.folded.retain { item => item != group } }
 }
 
+// The last open task, or the first one listed when it is gone.
+priv fn resting_task(app: App) -> Option<TaskId> needs { Mac } {
+    if app.workspace.current is .Some(id) && task_index(app.store.board, id).is_some() { return .Some(id) }
+    let ids = work_ids(app)
+    if ids.is_empty() { .None } else { .Some(ids[0]) }
+}
+
 // Sheets replace the open editor. When one closes, or the open task is
 // deleted, the document pane returns to a task instead of going blank.
 priv fn keep_selection(mut app: App) needs { Mac } {
     if !working(app) { return }
     if app.editor is .Task(e) && e.mode != .New { app.workspace.current = .Some(e.draft.id); return }
     if !(app.editor is .None) || in_logbook(app) { return }
-    let id = app.workspace.current
-    if !(id is .Some(known) && task_index(app.store.board, known).is_some()) {
-        let ids = work_ids(app)
-        id = if ids.is_empty() { .None } else { .Some(ids[0]) }
-    }
+    let id = resting_task(app)
     app.workspace.current = id
     if id is .Some(task) && task_index(app.store.board, task) is .Some(i) {
         app.editor = .Task(task_editor(app.store.board.tasks[i].clone(), .Details))
+    }
+}
+
+// A sheet takes the place of the open editor. Until it closes, the page
+// behind it keeps showing the task that keep_selection will return to.
+priv fn page_editor(app: App) -> Option<TaskEditor> needs { Mac } {
+    match app.editor {
+        .Task(e) if e.mode != .New => .Some(e.clone())
+        .None | .Group(_) => .None
+        _ => {
+            let .Some(id) = resting_task(app) else { return .None }
+            let .Some(i) = task_index(app.store.board, id) else { return .None }
+            .Some(task_editor(app.store.board.tasks[i].clone(), .Details))
+        }
     }
 }
 

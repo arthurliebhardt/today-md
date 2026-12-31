@@ -141,12 +141,14 @@ test "sheets and deletions return to a task" {
         capture_text(mut app, "A\nB")?
         press(mut app, .Settings)?
         assert app.editor is .Settings
+        assert page_editor(app) is .Some(behind) && behind.draft.title == "A"
         press(mut app, .CloseTask)?
         assert open_title(app) == "A"
         let .Some(id) = app.workspace.current else { assert false; return }
         apply(mut app.store, .Delete(id))?
         refresh_task(mut app)
         press(mut app, .FolderSync)?
+        assert page_editor(app) is .Some(next) && next.draft.title == "B"
         press(mut app, .CloseTask)?
         assert open_title(app) == "B"
         press(mut app, .Layout(.Board))?
@@ -157,6 +159,9 @@ test "sheets and deletions return to a task" {
         press(mut app, .Scope(.Completed))?
         press(mut app, .Layout(.Workspace))?
         assert app.scope == .All && open_title(app) == "B"
+        press(mut app, .Work(.Page(.Inbox)))?
+        press(mut app, .Settings)?
+        assert page_editor(app).is_none()
     }
 }
 
