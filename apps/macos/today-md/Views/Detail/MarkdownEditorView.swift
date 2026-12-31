@@ -2,16 +2,22 @@ import AppKit
 import SwiftUI
 
 enum MarkdownNoteDraftPersistence {
+    static func hasChanges(editorText: String, storedMarkdown: String) -> Bool {
+        editorText != MarkdownInlineDisplay.display(from: storedMarkdown)
+    }
+
     @MainActor
     static func flush(
         saveTask: inout DispatchWorkItem?,
-        markdownText: String,
+        editorText: String,
         taskID: UUID,
         store: TodayMdStore
     ) {
         saveTask?.cancel()
         saveTask = nil
-        store.updateTaskNote(id: taskID, content: markdownText)
+        guard let task = store.task(id: taskID),
+              hasChanges(editorText: editorText, storedMarkdown: task.note?.content ?? "") else { return }
+        store.updateTaskNote(id: taskID, content: MarkdownInlineDisplay.markdown(from: editorText))
     }
 }
 
@@ -21,15 +27,16 @@ struct MarkdownEditorView: View {
     let task: TaskItem
 
     @State private var hoveredToolbarButtonID: String?
-    @State private var markdownText = ""
     @State private var editorText = ""
     @State private var saveTask: DispatchWorkItem?
     @State private var suppressAutoContinue = false
-    @State private var suppressInlineNormalization = false
     @State private var cachedTextView: NSTextView?
 
     private var searchQuery: SearchPresentationQuery { SearchPresentationQuery(store.searchText) }
-    private var matchingNoteExcerpts: [String] { searchQuery.matchingExcerpts(in: markdownText) }
+    private var matchingNoteExcerpts: [String] {
+        guard !searchQuery.isEmpty else { return [] }
+        return searchQuery.matchingExcerpts(in: MarkdownInlineDisplay.markdown(from: editorText))
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -47,24 +54,15 @@ struct MarkdownEditorView: View {
 
             editorView
         }
-        .onAppear {
-            suppressInlineNormalization = true
-            loadNoteContent(task.note?.content ?? "")
-        }
         .onChange(of: task.id, initial: true) { oldValue, newValue in
             if oldValue != newValue {
                 flushPendingSave(taskID: oldValue)
             }
-            suppressInlineNormalization = true
-            loadNoteContent(task.note?.content ?? "")
+            editorText = MarkdownInlineDisplay.display(from: task.note?.content ?? "")
             cachedTextView = nil
         }
         .onChange(of: task.note?.content) { _, newValue in
-            let current = newValue ?? ""
-            if current != markdownText {
-                suppressInlineNormalization = true
-                loadNoteContent(current)
-            }
+            editorText = MarkdownInlineDisplay.display(from: newValue ?? "")
         }
         .onChange(of: editorText) { oldValue, newValue in
             handleEditorChange(oldValue: oldValue, newValue: newValue)
@@ -79,10 +77,12 @@ struct MarkdownEditorView: View {
                 break
             }
         }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in
+            flushPendingSave()
+        }
         .onDisappear {
             hoveredToolbarButtonID = nil
-            guard scenePhase != .active else { return }
-            flushPendingSave()
+            if saveTask != nil { flushPendingSave() }
         }
     }
 
@@ -490,20 +490,15 @@ struct MarkdownEditorView: View {
     }
 
     private func debouncedSave() {
-        saveTask?.cancel()
-        let work = DispatchWorkItem { saveNote() }
+        let work = DispatchWorkItem { flushPendingSave() }
         saveTask = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.4, execute: work)
-    }
-
-    private func saveNote() {
-        store.updateTaskNote(id: task.id, content: markdownText)
     }
 
     private func flushPendingSave(taskID: UUID? = nil) {
         MarkdownNoteDraftPersistence.flush(
             saveTask: &saveTask,
-            markdownText: markdownText,
+            editorText: editorText,
             taskID: taskID ?? task.id,
             store: store
         )
@@ -528,24 +523,16 @@ struct MarkdownEditorView: View {
             .shadow(color: Color.black.opacity(0.05), radius: 18, y: 6)
     }
 
-    private func loadNoteContent(_ content: String) {
-        let displayText = MarkdownInlineDisplay.display(from: content)
-        let normalized = MarkdownInlineDisplay.normalizeEditorState(
-            text: displayText,
-            selection: NSRange(location: (displayText as NSString).length, length: 0)
-        )
-        markdownText = normalized.markdown
-        editorText = normalized.text
-    }
-
     private func handleEditorChange(oldValue: String, newValue: String) {
+        saveTask?.cancel()
+        saveTask = nil
+        // Loading an empty note may not emit a change. Compare values instead of skipping the next edit.
+        guard MarkdownNoteDraftPersistence.hasChanges(
+            editorText: newValue,
+            storedMarkdown: task.note?.content ?? ""
+        ) else { return }
+
         captureActiveEditorTextView()
-
-        if suppressInlineNormalization {
-            suppressInlineNormalization = false
-            return
-        }
-
         let textView = cachedTextView ?? activeTextView
         let normalized = MarkdownInlineDisplay.normalizeEditorState(
             text: newValue,
@@ -553,15 +540,11 @@ struct MarkdownEditorView: View {
         )
 
         if normalized.text != newValue {
-            suppressInlineNormalization = true
-            markdownText = normalized.markdown
-            debouncedSave()
             editorText = normalized.text
             restoreSelection(normalized.selection, in: textView)
             return
         }
 
-        markdownText = normalized.markdown
         debouncedSave()
         autoContinueList(old: oldValue, new: newValue)
     }

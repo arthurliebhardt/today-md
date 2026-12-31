@@ -62,6 +62,9 @@ final class TodayMdStore {
     @ObservationIgnored
     private var hasPendingSyncNotification = false
 
+    @ObservationIgnored
+    private var hasUnpersistedChanges = false
+
     init(
         databaseURL: URL? = nil,
         shouldSeedShowcaseData: Bool = true,
@@ -80,7 +83,7 @@ final class TodayMdStore {
                 persist()
             }
 
-            if allTasks.isEmpty {
+            if isEmpty {
                 if shouldSeedShowcaseData {
                     loadShowcaseData()
                 } else {
@@ -104,7 +107,7 @@ final class TodayMdStore {
     }
 
     var isEmpty: Bool {
-        allTasks.isEmpty
+        unassignedTasks.isEmpty && lists.allSatisfy { $0.items.isEmpty }
     }
 
     func configureUndoManager(_ manager: UndoManager) {
@@ -125,7 +128,12 @@ final class TodayMdStore {
     }
 
     func task(id: UUID) -> TaskItem? {
-        allTasks.first(where: { $0.id == id })
+        for list in lists {
+            if let task = list.items.first(where: { $0.id == id }) {
+                return task
+            }
+        }
+        return unassignedTasks.first { $0.id == id }
     }
 
     func filteredTasks(_ tasks: [TaskItem]) -> [TaskItem] {
@@ -481,8 +489,9 @@ final class TodayMdStore {
                 draggedTask.isDone = false
             }
 
-            var active = allTasks.filter { !$0.isDone }.sorted(by: taskSort)
-            let done = allTasks.filter(\.isDone).sorted(by: taskSort)
+            let ordered = allTasks
+            var active = ordered.filter { !$0.isDone }
+            let done = ordered.filter(\.isDone)
 
             guard let draggedIndex = active.firstIndex(where: { $0.id == draggedID }) else { return }
             let moving = active.remove(at: draggedIndex)
@@ -523,8 +532,9 @@ final class TodayMdStore {
                 draggedTask.isDone = false
             }
 
-            var active = allTasks.filter { !$0.isDone }.sorted(by: taskSort)
-            let done = allTasks.filter(\.isDone).sorted(by: taskSort)
+            let ordered = allTasks
+            var active = ordered.filter { !$0.isDone }
+            let done = ordered.filter(\.isDone)
 
             guard let draggedIndex = active.firstIndex(where: { $0.id == draggedID }) else { return }
             let moving = active.remove(at: draggedIndex)
@@ -1007,6 +1017,8 @@ final class TodayMdStore {
     }
 
     func flushPendingPersistence() {
+        // Inactive and background events can arrive together. Only flush unsaved changes.
+        guard hasUnpersistedChanges else { return }
         pendingPersistToken += 1
         let shouldNotifySync = hasPendingSyncNotification
         hasPendingSyncNotification = false
@@ -1029,6 +1041,7 @@ final class TodayMdStore {
         notifyMarkdownArchive: Bool = true
     ) {
         let archive = makeArchive()
+        hasUnpersistedChanges = true
 
         // Conflict detection must see in-memory edits before a deferred save finishes.
         if notifySync {
@@ -1058,6 +1071,7 @@ final class TodayMdStore {
             try persistenceQueue.sync {
                 try database.replaceAll(with: archive)
             }
+            hasUnpersistedChanges = false
             refreshSearch()
             if notifySync {
                 syncHandler?()
@@ -1126,6 +1140,7 @@ final class TodayMdStore {
             return
         }
 
+        hasUnpersistedChanges = false
         refreshSearch()
 
         if shouldNotifySync {

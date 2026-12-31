@@ -50,10 +50,16 @@ enum TodayMdObsidianBridge {
         let deletedTaskIDs = Set(archive.syncDeletedTaskIDs ?? [])
         var hasConflicts = false
 
+        // A task keeps its identity as documents move it between lists.
+        var tasksByID = Dictionary(
+            (lists.flatMap(\.items) + unassignedTasks).lazy.map { ($0.id, $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
+
         for document in documents {
             let resolvedTaskID = document.taskID
             guard !deletedTaskIDs.contains(resolvedTaskID) else { continue }
-            let existingTask = locateTask(id: resolvedTaskID, lists: lists, unassignedTasks: unassignedTasks)
+            let existingTask = tasksByID[resolvedTaskID]
             let previousContent = existingTask.map { MarkdownTaskContent(task: $0).revisionID }
             // Unchanged exports are mirrors, regardless of cloud delivery order or mtime.
             if existingTask != nil, let baseline = document.baselineRevision,
@@ -81,6 +87,7 @@ enum TodayMdObsidianBridge {
             let targetBlock = document.block ?? task.block
 
             if existingTask == nil {
+                tasksByID[resolvedTaskID] = task
                 attach(task: task, to: targetList, lists: &lists, unassignedTasks: &unassignedTasks)
                 task.sortOrder = nextSortOrder(for: targetList, block: targetBlock, lists: lists, unassignedTasks: unassignedTasks)
             }
@@ -188,14 +195,6 @@ enum TodayMdObsidianBridge {
         return newList
     }
 
-    private static func locateTask(
-        id: UUID,
-        lists: [TaskList],
-        unassignedTasks: [TaskItem]
-    ) -> TaskItem? {
-        (lists.flatMap(\.items) + unassignedTasks).first(where: { $0.id == id })
-    }
-
     private static func makeTask(
         from document: MarkdownTaskDocument,
         taskID: UUID,
@@ -286,7 +285,7 @@ enum TodayMdObsidianBridge {
             tasks = unassignedTasks
         }
 
-        return (tasks.filter { $0.block == block }.map(\.sortOrder).max() ?? -1) + 1
+        return (tasks.lazy.filter { $0.block == block }.map(\.sortOrder).max() ?? -1) + 1
     }
 
     private static func normalizeListSortOrder(_ lists: inout [TaskList]) {
