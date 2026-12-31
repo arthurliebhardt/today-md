@@ -1,0 +1,232 @@
+namespace today
+
+// A checkbox points at the exact byte within the original document. Identical
+// labels, indentation, mixed line endings, and inline formatting stay intact.
+@derive(Eq)
+priv struct Check {
+    offset: u64
+    done: bool
+    label: str
+}
+
+priv struct Checklist {
+    items: Vec<Check> = []
+    done: u64 = 0
+    // Only a trailing run of checklist lines can be separated from prose
+    // without moving headings, paragraphs, or code around in the source.
+    tail: Option<u64> = .None
+}
+
+priv fn code_line(mut fence: str, row: view str) -> bool {
+    if !fence.is_empty() {
+        if row.starts_with(fence) && row[fence.len()..].trim_view().is_empty() {
+            fence = ""
+        }
+        return true
+    }
+    if row.starts_with("```") || row.starts_with("~~~") {
+        let n: u64 = 3
+        while n < row.len() && row.byte(n) == row.byte(0) { n += 1 }
+        fence = row[0..n].clone()
+        return true
+    }
+    false
+}
+
+// The list, board preview and editor use exactly the same Markdown markers.
+priv fn check_mark(row: view str) -> Option<bool> {
+    if row.len() < 7 || !(row.starts_with("- [") || row.starts_with("* [") || row.starts_with("+ [")) {
+        return .None
+    }
+    let mark = row.byte(3)
+    if mark != ' ' && mark != 'x' && mark != 'X' { return .None }
+    if row.byte(4) != ']' || (row.byte(5) != ' ' && row.byte(5) != '\t') || row[6..].trim_view().is_empty() {
+        return .None
+    }
+    .Some(mark != ' ')
+}
+
+priv fn checklist(note: str) -> Checklist {
+    let checks = Checklist {}
+    let start: u64 = 0
+    let fence = ""
+    while start < note.len() {
+        let line = start
+        let end = note.find_from("\n", start) ?? note.len()
+        let row = note[start..end].trim_start_view()
+        let offset = end - row.len() + 3
+        start = end + 1
+        let previous = checks.tail
+        if !row.is_empty() { checks.tail = .None }
+        if code_line(mut fence, row) { continue }
+        let .Some(done) = check_mark(row) else { continue }
+        let label = row[6..].trim()
+        if done { checks.done += 1 }
+        checks.tail = .Some(previous ?? line)
+        checks.items.push(Check { offset, done, label })
+    }
+    move checks
+}
+
+// Sort only the visible rows. Source offsets keep duplicate labels and
+// interleaved prose attached to the right checkbox.
+priv fn steps_for_display(note: str) -> Checklist {
+    let checks = checklist(note)
+    if checks.done == 0 || checks.done == checks.items.len() { return move checks }
+    let open: Vec<Check> = []
+    let completed: Vec<Check> = []
+    for step in move checks.items {
+        if step.done { completed.push(move step) }
+        else { open.push(move step) }
+    }
+    open.append_move(move completed)
+    Checklist { items: move open, done: checks.done, tail: checks.tail }
+}
+
+priv fn prose_end(note: str) -> u64 {
+    let .Some(tail) = checklist(note).tail else { return note.len() }
+    let end = tail
+    for _ in 0..2u64 {
+        if end == 0 || note.byte(end - 1) != '\n' { break }
+        end -= 1
+        if end > 0 && note.byte(end - 1) == '\r' { end -= 1 }
+    }
+    end
+}
+
+priv fn replace_prose(note: str, end: u64, move prose: str) -> str {
+    if end == note.len() { return move prose }
+    let tail = note[end..]
+    if !prose.is_empty() && !tail.starts_with("\n") && !tail.starts_with("\r\n") {
+        prose.push(if tail.contains("\r\n") { "\r\n\r\n" } else { "\n\n" })
+    }
+    prose.push(tail)
+    move prose
+}
+
+priv fn toggle_check(note: str, offset: u64) -> str fails { EditError } {
+    for check in checklist(note).items {
+        if check.offset == offset {
+            let mark = if check.done { " " } else { "x" }
+            return "${note[..offset]}$mark${note[offset + 1..]}"
+        }
+    }
+    fail .Missing
+}
+
+priv fn remove_check(note: str, offset: u64) -> str fails { EditError } {
+    if !checklist(note).items.any({ item => item.offset == offset }) { fail .Missing }
+    let start = line_start(note, offset)
+    if (try note.find_from("\n", offset)) is .Ok(end) {
+        return "${note[..start]}${note[end + 1..]}"
+    }
+    let end = if start == 0 { 0u64 } else if note[..start].ends_with("\r\n") { start - 2 } else { start - 1 }
+    note[..end].clone()
+}
+
+priv fn add_check(note: str, title: str, done: bool) -> str {
+    let spacer = if note.is_empty() || note.ends_with("\n") { "" } else { "\n" }
+    let mark = if done { "x" } else { " " }
+    "$note$spacer- [$mark] ${title.trim()}"
+}
+
+priv fn markdown(b: Board) -> str {
+    let output = "# Today MD\n"
+    for lane in [Lane.Today, .Week, .Backlog] {
+        output.push("\n## ${lane_name(lane)}\n\n")
+        for t in b.tasks {
+            if t.lane != lane { continue }
+            let mark = if t.done { "x" } else { " " }
+            let prefix = if t.starred { "★ " } else { "" }
+            output.push("- [$mark] $prefix${t.title}")
+            if project(b, t.list) is .Some(p) { output.push(" (${p.name})") }
+            output.push("\n")
+            if !t.note.is_empty() {
+                for line in t.note.lines() {
+                    output.push("    $line\n")
+                }
+            }
+        }
+    }
+    move output
+}
+
+// Per-task exports use quoted strings accepted by both YAML and JSON. IDs are
+// deliberately absent. Opening a note always creates a new, unsaved draft.
+priv fn note_markdown(b: Board, task: Task) -> str {
+    let output = "---\ntoday_md_format: 2\n"
+    output.push("title: ${std.json.encode(task.title)}\n")
+    output.push("list: ${std.json.encode(list_name(b, task.list))}\n")
+    output.push("lane: ${std.json.encode(lane_name(task.lane))}\n")
+    output.push("starred: ${task.starred}\ndone: ${task.done}\n")
+    if task.block is .Some(block) {
+        output.push("today_md_start: \"${block_date(block.start)}\"\ntoday_md_minutes: ${block.minutes}\n")
+    }
+    output.push("---\n\n")
+    output.push(task.note)
+    move output
+}
+
+priv fn note_filename(task: Task) -> str {
+    let safe = task.title.replace("/", "-").replace(":", "-").replace("\n", " ")
+    let end = safe.floor_char_boundary(std.num.min(100u64, safe.len()))
+    if safe.starts_with(".") { "Task ${safe[..end]}.md" } else { "${safe[..end]}.md" }
+}
+
+priv fn read_header(line: str, prefix: str) -> str {
+    let raw = line[prefix.len()..].trim()
+    std.json.decode<str>(raw) ?? raw
+}
+
+priv fn from_markdown(b: Board, scope: Scope, path: str, data: str) -> Task {
+    let t = new_task(b, scope, .Today)
+    let name = std.path.file_name(path) ?? "Untitled"
+    t.title = std.path.with_extension(name, "") ?? name
+    let normalized = data.replace("\r\n", "\n")
+    let first = normalized.find("\n") ?? normalized.len()
+    let line = normalized[..first].trim()
+    t.note = data.clone()
+    if line.starts_with("# ") {
+        t.title = line[2..].trim()
+    }
+    if line != "---" { return move t }
+    let .Ok(end) = try normalized.find_from("\n---\n", first) else { return move t }
+    if end <= first { return move t }
+    let fields = normalized[first + 1..end].lines()
+    let legacy = fields.any({ field => field.starts_with("task_id:") }) &&
+        fields.any({ field => field.starts_with("lane:") }) && fields.any({ field => field.starts_with("title:") })
+    let own = legacy || fields.contains("today_md_format: 2")
+    for field in fields {
+        if field.starts_with("title:") {
+            let title = read_header(field, "title:")
+            if !title.trim_view().is_empty() { t.title = move title }
+        }
+        if !own { continue }
+        if field.starts_with("list:") {
+            let list = read_header(field, "list:")
+            if list == "Unassigned" || list == "Inbox" {
+                t.list = .None
+            } else if b.lists.find({ p => std.text.eq_fold(p.name, list) }) is .Some(p) {
+                t.list = .Some(p.id)
+            }
+        }
+        if field.starts_with("lane:") {
+            t.lane = match read_header(field, "lane:") {
+                "This Week" => .Week
+                "Backlog" => .Backlog
+                _ => .Today
+            }
+        }
+        if field == "done: true" { t.done = true }
+        if field.starts_with("starred:") { t.starred = read_header(field, "starred:") == "true" }
+    }
+    if own {
+        let start = end + 5
+        let body = normalized[start..]
+        t.note = if body.starts_with("\n") { body[1..].clone() } else { body.clone() }
+        if (try parse_document(data)) is .Ok(doc) && doc.start is .Some(at) {
+            t.block = .Some(.{ start: at, minutes: doc.minutes ?? 60 })
+        }
+    }
+    move t
+}

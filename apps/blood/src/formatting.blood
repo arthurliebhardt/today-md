@@ -1,0 +1,223 @@
+namespace today
+
+// Ranges are UTF-8 bytes. The new selection is relative to the replacement.
+priv struct TextEdit { span: TextRange, replacement: str, selection: TextRange }
+
+priv fn insertion(span: TextRange, move text: str) -> TextEdit {
+    let end = text.len()
+    TextEdit { span, replacement: move text, selection: .{ start: end, end } }
+}
+
+priv fn wrap_selection(text: view str, span: TextRange, marker: str, hint: str) -> TextEdit {
+    let body = if span.start == span.end { hint.clone() } else { text[span.start..span.end].clone() }
+    let n = marker.len()
+    if span.start >= n && text[..span.start].ends_with(marker) && text[span.end..].starts_with(marker) {
+        let outer = TextRange { start: span.start - n, end: span.end + n }
+        let end = body.len()
+        return TextEdit { span: outer, replacement: move body, selection: .{ start: 0, end } }
+    }
+    TextEdit { span, replacement: "$marker$body$marker", selection: .{ start: n, end: n + body.len() } }
+}
+
+priv fn line_start(text: view str, at: u64) -> u64 {
+    if (try std.text.rfind(text[..at], "\n")) is .Ok(i) { i + 1 } else { 0 }
+}
+
+priv fn line_end(text: view str, at: u64) -> u64 {
+    let end = text.find_from("\n", at) ?? text.len()
+    if end > at && text.byte(end - 1) == '\r' { end - 1 } else { end }
+}
+
+priv fn previous_line(text: view str, at: u64) -> str {
+    if at == 0 { return "" }
+    let start = line_start(text, at - 1)
+    let end = if at > 1 && text.byte(at - 2) == '\r' { at - 2 } else { at - 1 }
+    text[start..end].clone()
+}
+
+priv fn leading_spaces(line: view str) -> u64 {
+    let i = 0u64
+    while i < line.len() && (line.byte(i) == ' ' || line.byte(i) == '\t') { i += 1 }
+    i
+}
+
+@derive(Copy, Eq)
+priv enum ListKind { Bullet, Check, Number }
+
+priv struct Marker { kind: ListKind, width: u64, next: str }
+
+// The caller strips indentation first. Do not treat a hyphen in a word or
+// a decimal point in a price as a list marker.
+priv fn marker(row: view str) -> Option<Marker> {
+    for bullet in ["- ", "* ", "+ ", "• "] {
+        if row.starts_with(bullet) {
+            let tail = row[bullet.len()..]
+            if (tail.starts_with("[ ]") || tail.starts_with("[x]") || tail.starts_with("[X]")) &&
+                (tail.len() == 3 || tail.byte(3) == ' ' || tail.byte(3) == '\t') {
+                return .Some(Marker { kind: .Check, width: std.num.min(row.len(), bullet.len() + 4), next: "$bullet[ ] " })
+            }
+            return .Some(Marker { kind: .Bullet, width: bullet.len(), next: bullet.clone() })
+        }
+    }
+    let i = 0u64
+    while i < row.len() && std.text.is_ascii_digit(row.byte(i)) { i += 1 }
+    if i == 0 || i > 9 || i + 2 > row.len() { return .None }
+    if (row.byte(i) != '.' && row.byte(i) != ')') || row.byte(i + 1) != ' ' { return .None }
+    let sep = row[i..i + 2]
+    let n = std.num.parse_u64(row[..i]) ?? 0u64
+    .Some(Marker { kind: .Number, width: i + 2, next: "${n + 1}$sep" })
+}
+
+priv fn in_fence(text: view str) -> bool {
+    if !text.contains("```") && !text.contains("~~~") { return false }
+    let fence = ""
+    let pos = 0u64
+    while pos < text.len() {
+        let next = text.find_from("\n", pos) ?? text.len()
+        let _ = code_line(mut fence, text[pos..next].trim_start_view())
+        pos = next + 1
+    }
+    !fence.is_empty()
+}
+
+priv fn new_line(text: view str, span: TextRange, newline: str) -> TextEdit {
+    let start = line_start(text, span.start)
+    let line = text[start..span.start]
+    let level = leading_spaces(line)
+    let .Some(m) = marker(line[level..]) else { return insertion(span, newline.clone()) }
+    if in_fence(text[..start]) { return insertion(span, newline.clone()) }
+    if line[level + m.width..].trim_view().is_empty() && span.end == line_end(text, span.end) {
+        let prev = previous_line(text, start)
+        if marker(prev.trim_start_view()) is .Some(before) && before.kind == m.kind {
+            return insertion(.{ start, end: span.end }, newline.clone())
+        }
+    }
+    insertion(span, "$newline${line[..level]}${m.next}")
+}
+
+priv fn heading_width(s: view str) -> u64 {
+    let i = 0u64
+    while i < s.len() && s.byte(i) == '#' { i += 1 }
+    if i > 0 && i <= 6 && i < s.len() && s.byte(i) == ' ' { i + 1 } else { 0 }
+}
+
+priv fn restyle_line(line: view str, style: Format, number: u64) -> str {
+    let level = leading_spaces(line)
+    let indent = line[..level]
+    let row = line[level..]
+    let old = marker(row)
+    if style is .Indent | .Outdent {
+        if old.is_none() { return line.to_owned() }
+        if style == .Indent {
+            let columns = 0u64
+            for i in 0..level { columns += if line.byte(i) == '\t' { 4u64 } else { 1u64 } }
+            if columns + 4 > 12 { return line.to_owned() }
+            return "    $line"
+        }
+        let cut = if indent.starts_with("\t") { 1u64 } else { std.num.min(4u64, level) }
+        return line[cut..].clone()
+    }
+    if style is .Heading(n) {
+        return "$indent${"#".repeat(n)} ${row[heading_width(row)..]}"
+    }
+    let start = if old is .Some(m) { m.width } else { 0 }
+    let prefix = match style {
+        .Numbered => "$number. "
+        .Bullet => "- "
+        .Check => if old is .Some(m) && m.kind == .Check { row[..start].clone() } else { "- [ ] " }
+        _ => ""
+    }
+    "$indent$prefix${row[start..]}"
+}
+
+priv fn edit_lines(text: view str, span: TextRange, style: Format) -> Option<TextEdit> {
+    let start = line_start(text, span.start)
+    let last = if span.end > span.start && text.byte(span.end - 1) == '\n' { span.end - 1 } else { span.end }
+    let end = line_end(text, last)
+    let selected = text[start..end].clone()
+    let output = ""
+    let number = 1u64
+    if style == .Numbered && span.start == span.end {
+        let prev = previous_line(text, start)
+        if marker(prev.trim_start_view()) is .Some(m) && m.kind == .Number {
+            number = std.num.parse_u64(m.next[..m.next.len() - 2]) ?? 1
+        }
+    }
+    let lines = std.text.split_views(selected, "\n")
+    for i in 0..lines.len() {
+        let line = lines[i]
+        if i > 0 { output.push("\n") }
+        if lines.len() > 1 && line.trim_view().is_empty() {
+            output.push(line)
+        } else {
+            output.push(restyle_line(line, style, number))
+            number += 1
+        }
+    }
+    if selected == output { return .None }
+    let size = output.len()
+    let selection = if span.start != span.end {
+        TextRange { start: 0, end: size }
+    } else {
+        // Prefix edits keep the caret at the same distance from the end of the line.
+        let caret = size - std.num.min(size, end - span.start)
+        TextRange { start: caret, end: caret }
+    }
+    .Some(TextEdit { span: .{ start, end }, replacement: move output, selection })
+}
+
+priv fn format_edit(text: view str, span: TextRange, style: Format) -> Option<TextEdit> {
+    if span.start > span.end || span.end > text.len() ||
+        !text.is_char_boundary(span.start) || !text.is_char_boundary(span.end) { return .None }
+    let nl = if text.contains("\r\n") { "\r\n" } else { "\n" }
+    match style {
+        .Bold => .Some(wrap_selection(text, span, "**", "bold"))
+        .Italic => .Some(wrap_selection(text, span, "_", "italic"))
+        .Strike => .Some(wrap_selection(text, span, "~~", "text"))
+        .Code => .Some(wrap_selection(text, span, "`", "code"))
+        .Fence => {
+            let body = text[span.start..span.end]
+            let left = if span.start > 0 && text.byte(span.start - 1) != '\n' { nl.clone() } else { "" }
+            let right = if span.end < text.len() && text.byte(span.end) != '\n' { nl.clone() } else { "" }
+            let start = left.len() + 3 + nl.len()
+            .Some(TextEdit { span, replacement: "${left}```$nl$body${nl}```$right",
+                selection: .{ start, end: start + body.len() } })
+        }
+        .Divider => .Some(insertion(span, "${nl}---$nl"))
+        .Continue => .Some(new_line(text, span, nl))
+        .Indent | .Outdent | .Check | .Heading(_) | .Numbered | .Bullet => edit_lines(text, span, style)
+    }
+}
+
+priv fn format_selection(mut app: App, style: Format) needs { Mac, std.sys.Fs } fails { EditError, StoreError } {
+    let .Task(e) = app.editor else { return }
+    let end = if e.raw { e.draft.note.len() } else { e.prose_end }
+    let .Some(change) = format_edit(e.draft.note[..end], Mac.selection(), style) else { return }
+    let action = if e.raw { Intent.Note } else { Intent.Prose }
+    let result = Mac.replace_text(change.span, change.replacement, change.selection)
+    if result > 0 { update_task(mut app, action, payload(result - 1))? }
+}
+
+priv struct FormatCommand {
+    style: Format
+    label: str
+    key: str
+    shortcut: str
+}
+
+priv fn formatting_commands() -> Vec<FormatCommand> {
+    [
+        FormatCommand { style: .Heading(1), label: "Heading 1", key: "1", shortcut: "⌘1" }
+        .{ style: .Heading(2), label: "Heading 2", key: "2", shortcut: "⌘2" }
+        .{ style: .Heading(3), label: "Heading 3", key: "3", shortcut: "⌘3" }
+        .{ style: .Bold, label: "Bold", key: "b", shortcut: "⌘B" }
+        .{ style: .Italic, label: "Italic", key: "i", shortcut: "⌘I" }
+        .{ style: .Strike, label: "Strikethrough", key: "S", shortcut: "⇧⌘S" }
+        .{ style: .Code, label: "Inline Code", key: "k", shortcut: "⌘K" }
+        .{ style: .Fence, label: "Code Block", key: "`", shortcut: "⌘`" }
+        .{ style: .Bullet, label: "Bullet List", key: "L", shortcut: "⇧⌘L" }
+        .{ style: .Numbered, label: "Numbered List", key: "O", shortcut: "⇧⌘O" }
+        .{ style: .Check, label: "Checklist", key: "T", shortcut: "⇧⌘T" }
+        .{ style: .Divider, label: "Divider", key: "D", shortcut: "⇧⌘D" }
+    ]
+}

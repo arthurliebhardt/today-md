@@ -190,16 +190,32 @@ enum TodayMdMarkdownArchiveService {
     private static var lastArchiveWriteRequestedAt: Date?
     private static var lastArchiveWriteAt: Date?
 
+    // Keep an immutable copy of the fields that generate a local file.
+    // The sync fingerprint excludes updated_at, so compare it separately.
+    private struct LocalFile {
+        let filename: String
+        let content: MarkdownTaskContent
+        let updatedAt: Date
+    }
+
+    private static var localMirror: (directory: URL, files: [UUID: LocalFile])?
+    private static let timestampFormatter: ISO8601DateFormatter = {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return formatter
+    }()
+
     static func reconcileArchive(with store: TodayMdStore) throws {
         try importExternalChanges(into: store)
+        // Recheck the directory after importing external changes, including
+        // new files whose canonical filenames now contain a task ID.
+        localMirror = nil
         try syncNotes(for: store.allTasks)
     }
 
     static func syncArchiveAfterApplicationDidBecomeActive(with store: TodayMdStore) throws {
         guard shouldImportExternalChangesAfterActivation() else { return }
-
-        try importExternalChanges(into: store)
-        try syncNotes(for: store.allTasks)
+        try reconcileArchive(with: store)
     }
 
     static func importExternalChanges(into store: TodayMdStore) throws {
@@ -236,7 +252,7 @@ enum TodayMdMarkdownArchiveService {
             withIntermediateDirectories: true,
             attributes: nil
         )
-        try writeNotes(tasks, to: directoryURL, removeStaleFiles: true)
+        try writeNotes(tasks, to: directoryURL, includeSyncBaseline: false)
         lastArchiveWriteAt = Date()
     }
 
@@ -246,43 +262,65 @@ enum TodayMdMarkdownArchiveService {
             withIntermediateDirectories: true,
             attributes: nil
         )
-        try writeNotes(tasks, to: directoryURL, removeStaleFiles: true, includeSyncBaseline: true)
+        try writeNotes(tasks, to: directoryURL, includeSyncBaseline: true)
     }
 
     private static func writeNotes(
         _ tasks: [TaskItem],
         to directoryURL: URL,
-        removeStaleFiles: Bool,
-        includeSyncBaseline: Bool = false
+        includeSyncBaseline: Bool
     ) throws {
-        let fileManager = FileManager.default
+        // A single directory listing detects missing files without opening or
+        // statting every note. Generated names are always lowercase.
+        let names = try FileManager.default.contentsOfDirectory(atPath: directoryURL.path)
+        let volume = try directoryURL.resourceValues(forKeys: [.volumeSupportsCaseSensitiveNamesKey])
+        var remaining = volume.volumeSupportsCaseSensitiveNames == false
+            ? Set(names.lazy.map { $0.lowercased() })
+            : Set(names)
 
-        let noteFiles = tasks
-            .sorted { $0.id.uuidString < $1.id.uuidString }
-            .map { task in
-                (
-                    filename: archiveFilename(for: task),
-                    content: renderMarkdown(for: task, includeSyncBaseline: includeSyncBaseline)
-                )
+        let previous = localMirror?.directory == directoryURL ? localMirror?.files : nil
+        // Do not trust a partially written snapshot if any operation throws.
+        if previous != nil { localMirror = nil }
+        var next: [UUID: LocalFile] = [:]
+        if !includeSyncBaseline { next.reserveCapacity(tasks.count) }
+        for task in tasks {
+            let content = MarkdownTaskContent(task: task)
+            let updatedAt = task.note?.lastModified ?? task.creationDate
+            if !includeSyncBaseline, let prior = previous?[task.id],
+               prior.content == content, prior.updatedAt == updatedAt,
+               remaining.remove(prior.filename) != nil {
+                next[task.id] = prior
+                continue
             }
 
-        let expectedFilenames = Set(noteFiles.map(\.filename))
-        if removeStaleFiles {
-            let existingFiles = try fileManager.contentsOfDirectory(
-                at: directoryURL,
-                includingPropertiesForKeys: nil,
-                options: [.skipsHiddenFiles]
-            )
-
-            for fileURL in existingFiles where fileURL.pathExtension.lowercased() == "md" {
-                guard !expectedFilenames.contains(fileURL.lastPathComponent) else { continue }
-                try? fileManager.removeItem(at: fileURL)
+            let filename = archiveFilename(for: task)
+            let url = directoryURL.appendingPathComponent(filename, isDirectory: false)
+            let baseline = includeSyncBaseline ? content.revisionID : nil
+            let bytes = Data(renderMarkdown(for: task, baseline: baseline).utf8)
+            // A cold start, a fresh export or a sync-folder push can find an
+            // identical document on disk. Keep its file identity and mtime.
+            let exists = remaining.remove(filename) != nil
+            if try !exists || Data(contentsOf: url) != bytes {
+                try bytes.write(to: url, options: .atomic)
+            }
+            if !includeSyncBaseline {
+                next[task.id] = LocalFile(filename: filename, content: content, updatedAt: updatedAt)
             }
         }
 
-        for noteFile in noteFiles {
-            let fileURL = directoryURL.appendingPathComponent(noteFile.filename, isDirectory: false)
-            try noteFile.content.write(to: fileURL, atomically: true, encoding: .utf8)
+        // Publish renamed notes before deleting old filenames. During local
+        // edits leave new external documents for the next reconciliation.
+        if !remaining.isEmpty, !includeSyncBaseline, let previous {
+            remaining.formIntersection(previous.values.lazy.map(\.filename))
+        }
+        for filename in remaining where !filename.hasPrefix(".") && filename.lowercased().hasSuffix(".md") {
+            let url = directoryURL.appendingPathComponent(filename, isDirectory: false)
+            let values = try url.resourceValues(forKeys: [.isRegularFileKey, .isHiddenKey])
+            guard values.isRegularFile == true, values.isHidden != true else { continue }
+            try FileManager.default.removeItem(at: url)
+        }
+        if !includeSyncBaseline {
+            localMirror = (directoryURL, next)
         }
     }
 
@@ -346,7 +384,7 @@ enum TodayMdMarkdownArchiveService {
         return String(fallback.prefix(60))
     }
 
-    private static func renderMarkdown(for task: TaskItem, includeSyncBaseline: Bool) -> String {
+    private static func renderMarkdown(for task: TaskItem, baseline: String?) -> String {
         var lines = [
             "---",
             "task_id: \"\(task.id.uuidString)\"",
@@ -364,8 +402,8 @@ enum TodayMdMarkdownArchiveService {
             task.note?.content ?? ""
         ]
 
-        if includeSyncBaseline {
-            lines.insert("today_md_baseline: \"\(MarkdownTaskContent(task: task).revisionID)\"", at: 1)
+        if let baseline {
+            lines.insert("today_md_baseline: \"\(baseline)\"", at: 1)
         }
         return lines.joined(separator: "\n")
     }
@@ -377,9 +415,7 @@ enum TodayMdMarkdownArchiveService {
     }
 
     private static func iso8601String(from date: Date) -> String {
-        let formatter = ISO8601DateFormatter()
-        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        return formatter.string(from: date)
+        timestampFormatter.string(from: date)
     }
 }
 

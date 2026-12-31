@@ -1,0 +1,91 @@
+namespace today
+
+// Style spans only. Markdown punctuation stays in the document so native
+// selection, copy, undo and the source view all address the same bytes.
+priv const ITALIC: u32 = 64
+priv const LINK: u32 = 128
+priv const SYNTAX: u32 = 256
+priv const CHECK_MARK: u32 = 512
+
+priv fn add_run(mut runs: Vec<TextRun>, start: u64, end: u64, ink: Ink) {
+    if end > start { runs.push(TextRun { start, end, ink }) }
+}
+
+priv fn inline_styles(mut runs: Vec<TextRun>, line: view str, start: u64, size: f64, t: Theme) {
+    let dim = Ink { size: size - 1.0, color: t.faint, flags: SYNTAX }
+    let i = 0u64
+    while i < line.len() {
+        let c = line.byte(i)
+        let next = if i + 1 < line.len() { line.byte(i + 1) } else { 0u8 }
+        if c == '\\' { i += 2; continue }
+        if c == '[' {
+            let close = i + 1
+            while close < line.len() && line.byte(close) != ']' && line.byte(close) != '[' { close += 1 }
+            if close > i + 1 && close + 1 < line.len() && line.byte(close) == ']' &&
+                line.byte(close + 1) == '(' && (try line.find_from(")", close + 2)) is .Ok(end) {
+                add_run(mut runs, start + i, start + i + 1, dim)
+                add_run(mut runs, start + i + 1, start + close, .{ size, color: t.accent, flags: LINK })
+                add_run(mut runs, start + close, start + end + 1, dim)
+                i = end + 1
+                continue
+            }
+        }
+        let token = if c == '`' { "`" }
+            else if c == '*' && next == '*' { "**" }
+            else if c == '~' && next == '~' { "~~" }
+            else if c == '_' && (i == 0 || !std.text.is_ascii_alnum(line.byte(i - 1))) { "_" }
+            else if c == '*' { "*" }
+            else { i += 1; continue }
+        let body = i + token.len()
+        if body == line.len() || std.text.is_ascii_space(line.byte(body)) {
+            i = body
+            continue
+        }
+        let .Ok(close) = try line.find_from(token, body) else { i = body; continue }
+        if close == body || std.text.is_ascii_space(line.byte(close - 1)) { i = body; continue }
+        if c == '_' && close + 1 < line.len() && std.text.is_ascii_alnum(line.byte(close + 1)) {
+            i = body
+            continue
+        }
+        let style = match token {
+            "**" => Ink { size, weight: BOLD, color: t.text }
+            "~~" => Ink { size, color: t.sub, flags: STRIKE }
+            "`" => Ink { size: size - 1.0, color: t.text, flags: MONO }
+            _ => Ink { size, color: t.text, flags: ITALIC }
+        }
+        add_run(mut runs, start + i, start + body, dim)
+        add_run(mut runs, start + body, start + close, style)
+        i = close + token.len()
+        add_run(mut runs, start + close, start + i, dim)
+    }
+}
+
+priv fn note_styles(text: view str, size: f64, t: Theme, raw: bool = false) -> Vec<TextRun> {
+    let runs: Vec<TextRun> = []
+    let fence = ""
+    let start = 0u64
+    while start < text.len() {
+        let end = text.find_from("\n", start) ?? text.len()
+        let row = text[start..end].trim_start_view()
+        let pos = end - row.len()
+        let marker_len = heading_width(row)
+        if code_line(mut fence, row) {
+            if !raw { add_run(mut runs, start, end, .{ size: size - 1.0, color: t.sub, flags: MONO }) }
+        } else if check_mark(row) is .Some(done) {
+            add_run(mut runs, pos, pos + 5, .{ size, color: if done { tint(t, .Green) } else { t.accent }, flags: CHECK_MARK })
+            if !raw { inline_styles(mut runs, row[5..], pos + 5, size, t) }
+        } else if raw {
+            // Source mode leaves every character visible.
+        } else if marker_len > 0 {
+            let extra = if marker_len == 2 { 7.0 } else if marker_len == 3 { 4.0 } else { 2.0 }
+            add_run(mut runs, pos, pos + marker_len, .{ size: size - 1.0, color: t.faint, flags: SYNTAX })
+            add_run(mut runs, pos + marker_len, end, .{ size: size + extra, color: t.text, weight: BOLD })
+        } else if row.trim_view() == "---" {
+            add_run(mut runs, pos, end, .{ size, color: t.faint, weight: SEMI })
+        } else {
+            inline_styles(mut runs, row, pos, size, t)
+        }
+        start = end + 1
+    }
+    move runs
+}

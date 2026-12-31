@@ -1,0 +1,227 @@
+namespace today
+
+// These tests drive the same commands as the native controls. They never open
+// a window. File operations run against an isolated in-memory file system.
+test "a task draft stays private until Save and keeps both checklist views in sync" {
+    provide { Mac, std.sys.MemFs } {
+        let app = App { store: open_store("/board")? }
+        let previous = app.store.board.clone()
+        act(mut app, .Scope(.List(previous.lists[2].id)), 0, "")?
+        act(mut app, .Add(.Week), 0, "")?
+        act(mut app, .Title, 0, " Finishing touches 🎨 ")?
+        act(mut app, .Note, 0, "Check the proposal.\n\n- [ ] Call Zoë")?
+        act(mut app, .Step, 0, "Review the mockups")?
+        act(mut app, .AddStep, 0, "")?
+        act(mut app, .Step, 0, "Send notes")?
+        act(mut app, .Favorite, 0, "")?
+        assert open_store("/board")?.board == previous
+        act(mut app, .Submit, 0, "")?
+        let task = app.store.board.tasks[0].clone()
+        assert task.note == "Check the proposal.\n\n- [ ] Call Zoë\n- [ ] Review the mockups\n- [ ] Send notes"
+        assert task.title == "Finishing touches 🎨"
+        assert task.list == .Some(previous.lists[2].id)
+        assert task.lane == .Week
+        assert task.starred
+        let first = checklist(task.note).items[0].offset
+        act(mut app, .Toggle(task.id, first), 0, "")?
+        assert open_store("/board")?.board.tasks[0].note.contains("- [x] Call Zoë")
+        act(mut app, .Open(task.id), 0, "")?
+        act(mut app, .Check(first), 0, "")?
+        act(mut app, .SetLane(.Today), 0, "")?
+        act(mut app, .SetList(.None), 0, "")?
+        act(mut app, .Mark, 0, "")?
+        act(mut app, .Submit, 0, "")?
+        let saved = open_store("/board")?.board
+        assert saved.tasks[0].note == task.note
+        assert saved.tasks[0].lane == .Today
+        assert saved.tasks[0].list.is_none()
+        assert saved.tasks[0].done
+    }
+}
+
+test "cancel discards a new task and preserves history" {
+    provide { Mac, std.sys.MemFs } {
+        let app = App { store: open_store("/board")? }
+        let initial = app.store.board.clone()
+        act(mut app, .Add(.Today), 0, "")?
+        act(mut app, .Title, 0, "Changed")?
+        act(mut app, .Mark, 0, "")?
+        act(mut app, .Dismiss, 0, "")?
+        assert app.editor is .None
+        assert app.store.board == initial
+        assert app.store.undo.is_empty()
+        assert open_store("/board")?.board == initial
+    }
+}
+
+test "undoing a new list returns to all tasks and restores the list on redo" {
+    provide { Mac, std.sys.MemFs } {
+        let app = App { store: open_store("/board")? }
+        act(mut app, .AddList, 0, "")?
+        act(mut app, .Name, 0, "Garden")?
+        act(mut app, .PickIcon(.Leaf), 0, "")?
+        act(mut app, .PickColor(.Green), 0, "")?
+        act(mut app, .Submit, 0, "")?
+        assert app.scope is .List(_)
+        let saved = app.store.board.clone()
+        assert saved.lists[4].icon == .Leaf
+        assert saved.lists[4].color == .Green
+        act(mut app, .Undo, 0, "")?
+        assert app.scope == .All
+        assert app.store.board.lists.len() == 4
+        act(mut app, .Redo, 0, "")?
+        assert app.store.board == saved
+    }
+}
+
+test "drops are scoped by stable identifiers and settings survive reopening" {
+    provide { Mac, std.sys.MemFs } {
+        let app = App { store: open_store("/board")? }
+        let id = app.store.board.tasks[0].id
+        let dest = app.store.board.lists[3].id
+        act(mut app, .Assign(.Some(dest)), id.raw, "")?
+        act(mut app, .Drop(.Backlog, .None), id.raw, "")?
+        act(mut app, .Appearance(.Dark), 0, "")?
+        act(mut app, .Sidebar, 0, "")?
+        act(mut app, .Layout(.List), 0, "")?
+        let store = open_store("/board")?
+        let t = store.board.tasks[store.board.tasks.len() - 1]
+        assert t.list == .Some(dest)
+        assert t.id == id
+        assert t.lane == .Backlog
+        assert preferences(store) == Preferences { layout: .List, appearance: .Dark, sidebar: false }
+    }
+}
+
+test "date labels follow the supplied local clock" {
+    provide { std.sys.Clock.Fixed } {
+        assert date_label() == "Thursday, January 1"
+    }
+}
+
+test "the selected task saves on idle and on switching without another click" {
+    provide { Mac, std.sys.MemFs } {
+        let app = App { store: open_store("/board")? }
+        let a = app.store.board.tasks[4].clone()
+        let b = app.store.board.tasks[1].clone()
+        act(mut app, .Open(a.id), 0, "")?
+        assert app.editor is .Task(e) && e.mode == .Details
+        act(mut app, .Prose, 0, "Start early")?
+        act(mut app, .Prose, 0, "Start early in Kyoto.")?
+        assert open_store("/board")?.board.tasks[4] == a
+        act(mut app, .Autosave, 0, "")?
+        assert app.store.undo.len() == 1
+        let trip = open_store("/board")?.board.tasks[4].clone()
+        assert trip.note.starts_with("Start early in Kyoto.\n\n- [x] Compare flights")
+        assert checklist(trip.note).items.len() == 4
+        act(mut app, .Title, 0, "Kyoto weekend")?
+        act(mut app, .Step, 0, "Pack the camera")?
+        act(mut app, .Open(b.id), 0, "")?
+        assert app.editor is .Task(next) && next.draft == b && next.step.is_empty()
+        let saved = open_store("/board")?.board
+        assert saved.tasks[4].title == "Kyoto weekend"
+        assert saved.tasks[4].note.ends_with("\n- [ ] Pack the camera")
+        assert saved.tasks[1] == b
+        act(mut app, .Autosave, 0, "")?
+        act(mut app, .CloseTask, 0, "")?
+        assert app.store.undo.len() == 2
+        assert app.editor is .None
+    }
+}
+
+test "expanded editing, Markdown and checkboxes operate on one draft" {
+    provide { Mac, std.sys.MemFs } {
+        let app = App { store: open_store("/board")? }
+        let id = app.store.board.tasks[1].id
+        act(mut app, .Open(id), 0, "")?
+        act(mut app, .Source, 0, "")?
+        act(mut app, .Note, 0, "Travel 🗾\r\n\r\n- [x] Train\r\n- [ ] Train")?
+        act(mut app, .Source, 0, "")?
+        assert app.editor is .Task(e) && !e.raw && e.prose_end == "Travel 🗾".len()
+        act(mut app, .Prose, 0, "Train notes")?
+        act(mut app, .Expand, 0, "")?
+        assert app.editor is .Task(expanded) && expanded.mode == .Expanded
+        let offset = checklist(app.store.board.tasks[1].note).items[1].offset
+        act(mut app, .Check(offset), 0, "")?
+        act(mut app, .Dismiss, 0, "")?
+        assert app.editor is .Task(panel) && panel.mode == .Details
+        assert open_store("/board")?.board.tasks[1].note == "Train notes\r\n\r\n- [x] Train\r\n- [x] Train"
+        act(mut app, .Prose, 0, "From the train")?
+        act(mut app, .Dismiss, 0, "")?
+        assert app.editor is .None
+        assert open_store("/board")?.board.tasks[1].note.starts_with("From the train\r\n\r\n- [x]")
+    }
+}
+
+test "card actions, moves and undo cannot be overwritten by a stale details draft" {
+    provide { Mac, std.sys.MemFs } {
+        let app = App { store: open_store("/board")? }
+        let a = app.store.board.tasks[0].clone()
+        act(mut app, .Open(a.id), 0, "")?
+        act(mut app, .Prose, 0, "Introduction")?
+        let note = replace_prose(a.note, 0, "Introduction")
+        let offset = checklist(note).items[2].offset
+        act(mut app, .Toggle(a.id, offset), 0, "")?
+        assert app.editor is .Task(e) && checklist(e.draft.note).done == 3
+        act(mut app, .Undo, 0, "")?
+        assert app.editor is .Task(undone) && undone.draft.note == note
+        act(mut app, .Redo, 0, "")?
+        act(mut app, .Drop(.Backlog, .None), a.id.raw, "")?
+        act(mut app, .Star(a.id), 0, "")?
+        act(mut app, .Title, 0, "Updated")?
+        act(mut app, .Scope(.Inbox), 0, "")?
+        let saved = open_store("/board")?.board
+        let t = saved.tasks[saved.tasks.len() - 1]
+        assert t.id == a.id && t.title == "Updated"
+        assert t.lane == .Backlog && !t.starred
+        assert checklist(t.note).done == 3
+        assert app.editor is .None
+    }
+}
+
+test "unsaved text survives invalid titles and conflicting saves" {
+    provide { Mac, std.sys.MemFs } {
+        let app = App { store: open_store("/board")? }
+        let a = app.store.board.tasks[0].id
+        let b = app.store.board.tasks[1].id
+        act(mut app, .Open(a), 0, "")?
+        act(mut app, .Prose, 0, "Keep this")?
+        act(mut app, .Title, 0, " ")?
+        let rejected: Option<()> = try act(mut app, .Open(b), 0, "")
+        assert rejected.is_none()
+        assert app.editor is .Task(e) && e.draft.id == a && e.dirty && e.draft.note.starts_with("Keep this")
+        act(mut app, .Title, 0, "Updated")?
+        let previous = read_file("/board")?
+        save("/board", "external edit")?
+        let conflict: Option<()> = try act(mut app, .Dismiss, 0, "")
+        assert conflict.is_none()
+        assert read_file("/board")? == "external edit"
+        assert app.editor is .Task(pending) && pending.dirty && pending.draft.title == "Updated"
+        assert app.store.undo.is_empty()
+        save("/board", previous)?
+        act(mut app, .SaveEdits, 0, "")?
+        assert open_store("/board")?.board.tasks[0].note.starts_with("Keep this")
+        assert app.store.undo.len() == 1
+    }
+}
+
+test "the split adapts to room without overwriting earlier sidebar preferences" {
+    assert dock_width(1320.0, 380, .Details) == 380.0
+    assert dock_width(1320.0, 800, .Details) == 444.0
+    assert dock_width(1195.0, 380, .Details) == 0.0
+    assert dock_width(1196.0, 380, .Details) == 320.0
+    assert dock_width(1800.0, 380, .Expanded) == 0.0
+    assert dock_width(1800.0, 380, .New) == 0.0
+    provide { Mac, std.sys.MemFs } {
+        let app = App { store: open_store("/board")? }
+        save(prefs_path(app.store), r#"{"layout":"List","appearance":"Dark","sidebar":false}"#)?
+        app.prefs = preferences(app.store)
+        assert !app.prefs.sidebar && app.prefs.layout == .List && app.prefs.details_width == 380
+        act(mut app, .Resize, 415, "")?
+        assert preferences(app.store).details_width == 380
+        act(mut app, .EndResize, 419, "")?
+        assert preferences(app.store).details_width == 419
+        act(mut app, .EndResize, 0, "")?
+        assert preferences(app.store).details_width == 380 && !preferences(app.store).sidebar
+    }
+}

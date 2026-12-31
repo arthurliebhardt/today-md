@@ -1,0 +1,125 @@
+namespace today
+
+// Keep the panel compact. Only the six displayed cards need controls.
+priv struct TodayPreview {
+    count: u64 = 0
+    rows: Vec<u64> = []
+}
+
+priv fn today_preview(b: Board) -> TodayPreview {
+    let preview = TodayPreview {}
+    for i in 0..b.tasks.len() {
+        let task = b.tasks[i]
+        if task.lane != .Today || task.done { continue }
+        preview.count += 1
+        if preview.rows.len() < 6 { preview.rows.push(i) }
+    }
+    move preview
+}
+
+priv fn capture_input(mut ui: UI, app: App, w: f64, menu: bool) needs { Mac } {
+    let t = ui.theme
+    let list = app.capture.list
+    let name = list_name(app.store.board, list)
+    let dot = if project(app.store.board, list) is .Some(p) { tint(t, p.color) } else { t.faint }
+    let size = if menu { 15.0 } else { 19.0 }
+    let x = if menu { 14.0 } else { 23.0 }
+    let y = if menu { 10.0 } else { 17.0 }
+    let right = w - x
+    let cy = if menu { 46.0 } else { 58.0 }
+    let add = if menu { 31.0 } else { 37.0 }
+    Mac.input(rect(x, y, w - x * 2.0 - add - 7.0, size + 10.0), "capture", app.capture.title, "Add a task to Today",
+        .{ size, color: t.text, weight: MEDIUM }, bind(mut ui, .Capture(.Title)), bind(mut ui, .Capture(.Create)))
+    let ready = !app.capture.title.trim_view().is_empty()
+    fill(rect(right - add, y - 3.0, add, add), add / 2.0, if ready { 0x096ef2ff } else { t.control })
+    icon_button(mut ui, right - add, y - 3.0, add, "return", "Add to Today now",
+        if ready { 0xffffffff } else { t.faint }, .Capture(.Create), 15.0)
+    let list_x = if menu { x } else { x + 91.0 }
+    if !menu {
+        icon(x - 3.0, cy - 2.0, 22.0, "sun.max.fill", 14.0, tint(t, .Orange), MEDIUM)
+        text(x + 24.0, cy, 47.0, "Today", 13.0, t.sub, MEDIUM)
+        fill(rect(x + 76.0, cy + 2.0, 1.0, 14.0), 0.5, t.rule)
+        text(right - 73.0, cy, 71.0, "Esc   Cancel", 12.0, t.sub, MEDIUM, RIGHT)
+        hit(mut ui, rect(right - 81.0, cy - 8.0, 89.0, 34.0), "Cancel Quick Add", .Capture(.Cancel))
+    }
+    let list_w = std.num.min(190.0, Mac.measure(name, .{ size: 13.0, color: t.sub, weight: MEDIUM }) + 2.0)
+    fill(rect(list_x, cy + 5.0, 8.0, 8.0), 4.0, dot)
+    text(list_x + 15.0, cy, list_w, name, 13.0, t.sub, MEDIUM)
+    icon(list_x + list_w + 16.0, cy, 19.0, "chevron.down", 9.0, t.sub, SEMI)
+    hit(mut ui, rect(list_x - 8.0, cy - 6.0, list_w + 47.0, 30.0), "Quick Add list: $name", .Capture(.ChooseList))
+}
+
+priv fn menu_task(mut ui: UI, b: Board, task: Task, y: f64, w: f64) needs { Mac } {
+    let t = ui.theme
+    let name = list_name(b, task.list)
+    let color = if project(b, task.list) is .Some(p) { tint(t, p.color) } else { t.faint }
+    icon_button(mut ui, 13.0, y + 7.0, 34.0, "circle", "Finish ${task.title}", t.sub, .Capture(.Complete(task.id)), 17.0)
+    text(53.0, y + 5.0, w - 86.0, task.title, 14.0, t.text, MEDIUM)
+    fill(rect(53.0, y + 30.0, 6.0, 6.0), 3.0, color)
+    text(65.0, y + 25.0, w - 92.0, name, 12.0, t.sub, MEDIUM)
+    if task.starred { icon(w - 32.0, y + 6.0, 17.0, "star.fill", 12.0, t.star) }
+    hit(mut ui, rect(47.0, y, w - 57.0, 47.0), "Open ${task.title} in Today MD", .Capture(.Open(task.id)))
+}
+
+priv fn capture_content(mut ui: UI, app: App, preview: TodayPreview, w: f64, h: f64) needs { Mac } {
+    let t = ui.theme
+    let menu = app.capture.kind == .Menu
+    let radius = if menu { 23.0 } else { 25.0 }
+    Mac.glass(rect(0.0, 0.0, w, h), radius, 0, 0)
+    fill(rect(0.0, 0.0, w, h), radius, if t.dark { 0x172335de } else { 0xf6faffd9 }, t.edge)
+    if menu {
+        icon(16.0, 14.0, 27.0, "sun.max.fill", 18.0, tint(t, .Orange), SEMI)
+        text(50.0, 14.0, 115.0, "Today", 19.0, t.text, BOLD)
+        text(w - 165.0, 19.0, 142.0, "${preview.count} open", 13.0, t.sub, MEDIUM, RIGHT)
+        Mac.panel(rect(13.0, 54.0, w - 26.0, 76.0), .{ fill: t.card, radius: 15.0, stroke: t.edge })
+        capture_input(mut ui, app, w - 26.0, true)
+        Mac.end()
+    } else {
+        capture_input(mut ui, app, w, false)
+    }
+    let top = if menu { 139.0 } else { 86.0 }
+    if !app.capture.error.is_empty() {
+        text(22.0, top, w - 44.0, app.capture.error, 12.0, tint(t, .Coral), MEDIUM)
+        top += 24.0
+    }
+    if menu {
+        if preview.count == 0 {
+            icon(w / 2.0 - 16.0, top + 8.0, 32.0, "checkmark.circle", 24.0, tint(t, .Green), MEDIUM)
+            text(14.0, top + 45.0, w - 28.0, "All clear for today", 14.0, t.sub, MEDIUM, CENTER)
+        } else {
+            for i in 0..preview.rows.len() {
+                let row = preview.rows[i]
+                menu_task(mut ui, app.store.board, app.store.board.tasks[row], top + i.to_f64() * 49.0, w)
+            }
+        }
+        let y = h - 51.0
+        fill(rect(19.0, y, w - 38.0, 1.0), 0.5, t.rule)
+        icon(16.0, y + 12.0, 24.0, "rectangle.on.rectangle", 13.0, t.accent, MEDIUM)
+        let label = if preview.count > 6 { "Open Today MD  ·  ${preview.count - 6} more" } else { "Open Today MD" }
+        text(46.0, y + 15.0, w - 113.0, label, 13.0, t.accent, SEMI)
+        hit(mut ui, rect(10.0, y + 5.0, w - 68.0, 37.0), "Open Today MD", .Capture(.Workspace), 13.0)
+        icon_button(mut ui, w - 50.0, y + 6.0, 36.0, "power", "Quit Today MD", t.sub, .Capture(.Quit), 14.0)
+    }
+    Mac.end()
+}
+
+priv fn capture_size(kind: CaptureKind, n: u64, warning: bool) -> Rect {
+    let rows = if n == 0 { 80.0 } else { n.to_f64() * 49.0 }
+    let space = if warning { 24.0 } else { 0.0 }
+    if kind == .Menu { rect(0.0, 0.0, 366.0, 196.0 + rows + space) }
+    else { rect(0.0, 0.0, 548.0, 97.0 + space) }
+}
+
+priv fn draw_capture(mut ui: UI, app: App) needs { Mac } {
+    let mode: u64 = match app.capture.kind {
+        .Hidden => 0
+        .Menu => 1
+        .Quick => 2
+        .Preview => 3
+    }
+    let preview = if app.capture.kind == .Menu { today_preview(app.store.board) } else { TodayPreview {} }
+    let size = capture_size(app.capture.kind, preview.rows.len(), !app.capture.error.is_empty())
+    if Mac.capture_begin(mode, size.w, size.h) == 0 { return }
+    capture_content(mut ui, app, preview, size.w, size.h)
+    Mac.capture_finish(mode, flag(app.capture.focus))
+}

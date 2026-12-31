@@ -96,6 +96,30 @@ final class TodayMdSyncServiceTests: XCTestCase {
         XCTAssertEqual(markdownFiles.filter { $0.pathExtension == "md" }.count, 1)
     }
 
+    func testPushingCompletionPreservesUnchangedCloudMarkdown() throws {
+        let context = try makeContext(debounceInterval: 100)
+        defer { context.service.disableSync() }
+        let changed = createTask(in: context.store, title: "Complete this")
+        let other = createTask(in: context.store, title: "Leave this alone", note: "Original")
+        try context.service.enableSync(at: context.syncFolderURL)
+        let untouched = try markdownFile(in: context.syncFolderURL, taskID: other.id)
+        let contents = try Data(contentsOf: untouched)
+        let marker = Date(timeIntervalSince1970: 1_700_000_000)
+        try FileManager.default.setAttributes([.modificationDate: marker], ofItemAtPath: untouched.path)
+
+        context.store.toggleTask(id: changed.id)
+        context.service.syncNow()
+
+        XCTAssertEqual(context.service.status, .idle)
+        XCTAssertEqual(try Data(contentsOf: untouched), contents)
+        let attributes = try FileManager.default.attributesOfItem(atPath: untouched.path)
+        XCTAssertEqual(attributes[.modificationDate] as? Date, marker)
+        let updated = try markdownFile(in: context.syncFolderURL, taskID: changed.id)
+        let text = try String(contentsOf: updated, encoding: .utf8)
+        XCTAssertTrue(text.contains("done: true"))
+        XCTAssertTrue(text.contains("today_md_baseline: \"\(MarkdownTaskContent(task: changed).revisionID)\""))
+    }
+
     func testExistingLegacyRemoteSnapshotPopulatesEmptyStoreWithoutShowcaseSeedData() throws {
         let sourceContext = try makeContext()
         _ = createTask(in: sourceContext.store, title: "Cloud task", note: "Pulled from remote")

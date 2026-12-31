@@ -1,0 +1,435 @@
+namespace today
+
+test "a fresh workspace mirrors every task once including completed and empty tasks" {
+    provide { std.sys.MemFs } {
+        let s = open_store("/workspace.json")?
+        assert s.archive_issue.is_none()
+        assert s.archive.records.len() == s.board.tasks.len()
+        for task in s.board.tasks {
+            let path = note_path(s, task.id)?
+            let data = read_file(path)?
+            let doc = parse_document(data)?
+            assert doc.id == .Some(task.id) && doc.body == task.note
+            assert doc.lane == .Some(task.lane) && doc.done == .Some(task.done)
+            assert doc.starred == .Some(task.starred)
+            assert render_document(doc, s.board, task) == data
+        }
+        let reloaded = open_store(s.path)?
+        assert reloaded.archive_issue.is_none()
+        assert reloaded.board == s.board && reloaded.archive == s.archive
+    }
+}
+
+test "Swift restores leave sample files behind and keep the same UUID linked across later imports" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("today-md-transfer")?
+        defer std.r#test.TempDir.close(move dir)?
+        let data = read_file("../macos/ExampleBackup/today-md-eport-2026-03-22-0839/today-md-backup-2026-03-22-0839.json")?
+        let store = open_store(dir.join("workspace.json")?)?
+        let initial = store.board.clone()
+        let next = restore_board(data, store.board)?
+        assert next.tasks.len() == 8 && next.tasks[0].id.raw >= initial.next_id
+        publish(mut store, move next, .Import)?
+        assert store.archive.records.len() == 8
+        for task in store.board.tasks {
+            assert !task.swift_id.is_empty() && note_path(store, task.id)?.ends_with(archive_name(task))
+        }
+        let reopened = open_store(store.path)?
+        assert reopened.archive_issue.is_none() && reopened.board == store.board
+        let same = restore_board(data, reopened.board)?
+        assert same == reopened.board && local_plan(reopened, same, .Import)?.writes.is_empty()
+        let changed = restore_board(data.replace("Book dentist appointment", "Call dentist"), reopened.board)?
+        let plan = local_plan(reopened, changed, .Import)?
+        assert plan.writes.len() == 1
+        assert plan.writes[0].name == archive_name(store.board.tasks[0])
+        undo(mut store)?
+        assert store.board == initial && store.archive.records.len() == 12
+        redo(mut store)?
+        assert store.board == reopened.board && store.archive == reopened.archive
+    }
+}
+
+test "real files keep their identity, time and content on a no-op, reordering and restart" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("today-md-mirror")?
+        defer std.r#test.TempDir.close(move dir)?
+        let path = dir.join("workspace.json")?
+        let s = open_store(path)?
+        assert s.archive_issue.is_none()
+        let first = s.board.tasks[0].id
+        let paths: Vec<str> = []
+        let stats: Vec<std.sys.Stat> = []
+        let data: Vec<str> = []
+        for task in s.board.tasks {
+            let file = note_path(s, task.id)?
+            stats.push(std.sys.Fs.stat(file)?)
+            data.push(read_file(file)?)
+            paths.push(move file)
+        }
+        let index = std.sys.Fs.stat(index_path(path))?
+        apply(mut s, .Move(first, .Today, .None))?
+        assert !reconcile(mut s)?
+        let next = open_store(path)?
+        assert next.archive_issue.is_none()
+        assert std.sys.Fs.stat(index_path(path))?.inode == index.inode
+        for i in 0..paths.len() {
+            let now = std.sys.Fs.stat(paths[i])?
+            assert now.inode == stats[i].inode && now.modified.ns == stats[i].modified.ns
+            assert read_file(paths[i])? == data[i]
+        }
+        apply(mut next, .Complete(first))?
+        for i in 0..paths.len() {
+            let now = std.sys.Fs.stat(paths[i])?
+            if i == 0 {
+                assert now.inode != stats[i].inode
+                assert read_file(paths[i])?.contains("done: true")
+            } else {
+                assert now.inode == stats[i].inode && now.modified.ns == stats[i].modified.ns
+                assert read_file(paths[i])? == data[i]
+            }
+        }
+        undo(mut next)?
+        assert read_file(paths[0])? == data[0]
+    }
+}
+
+test "outside edits import metadata and body without reformatting the file" {
+    provide { std.sys.MemFs } {
+        let s = open_store("/workspace.json")?
+        let task = s.board.tasks[4].clone()
+        let file = note_path(s, task.id)?
+        let old = read_file(file)?
+        let edited = old.replace("title: \"Plan the Kyoto trip\"", "title: 'Kyoto ✈️'")
+            .replace("lane: \"This Week\"", "lane: Today").replace("list: \"Travel\"", "list: Japan")
+            .replace("done: false", "done: true").replace("starred: true", "starred: false")
+            .replace("- [ ] Find a ryokan", "- [X] Find a ryokan")
+            .replace("today_md_format: 2", "today_md_format: 2\ntags:\n  - planning\naliases: [Trip]")
+        save(file, edited)?
+        assert reconcile(mut s)?
+        assert read_file(file)? == edited
+        let current = s.board.tasks[4]
+        assert current.done && !current.starred && current.title == "Kyoto ✈️"
+        assert current.lane == .Today && current.id == task.id
+        assert list_name(s.board, current.list) == "Japan"
+        assert checklist(current.note).done == 2
+        apply(mut s, .Complete(task.id))?
+        assert read_file(file)? == edited.replace("done: true", "done: false")
+        assert !reconcile(mut s)?
+    }
+}
+
+test "importing a new Obsidian note and renaming it never duplicates the task" {
+    provide { std.sys.MemFs } {
+        let s = open_store("/workspace.json")?
+        let folder = archive_dir(s.path)
+        let note = std.path.join(folder, "Recipe.md")
+        let data = "---\naliases:\n  - Dinner\nlist: Home\n---\n\n# Soup\n- [ ] Buy miso"
+        save(note, data)?
+        assert reconcile(mut s)?
+        let task = s.board.tasks[12].clone()
+        assert task.title == "Soup" && task.note == "# Soup\n- [ ] Buy miso"
+        assert list_name(s.board, task.list) == "Home"
+        assert read_file(note)?.contains("aliases:\n  - Dinner")
+        let moved = std.path.join(folder, "Dinner.md")
+        std.sys.Fs.rename(note, moved)?
+        assert !reconcile(mut s)?
+        assert note_path(s, task.id)? == moved
+        let reopened = open_store(s.path)?
+        assert reopened.archive_issue.is_none()
+        assert reopened.board.tasks.len() == 13 && reopened.board.tasks[12] == task
+        let edited = task.clone()
+        edited.title = "Miso"
+        apply(mut reopened, .SaveTask(move edited))?
+        assert !std.sys.Fs.exists(note)?
+        assert read_file(moved)?.contains("title: \"Miso\"")
+    }
+}
+
+test "a filename-only change never fills back omitted properties or resets undo" {
+    provide { std.sys.MemFs } {
+        let s = open_store("/workspace.json")?
+        let id = s.board.tasks[4].id
+        let file = note_path(s, id)?
+        let data = read_file(file)?.replace("today_md_format: 2\n", "aliases: [Trip]\n")
+            .replace("starred: true\n", "")
+        save(file, data)?
+        assert !reconcile(mut s)?
+        let other = s.board.tasks[0].id
+        apply(mut s, .Complete(other))?
+        let moved = std.path.join(archive_dir(s.path), "Train & Hotel.md")
+        std.sys.Fs.rename(file, moved)?
+        let next = s.board.clone()
+        assert scan_archive(mut next, archive_dir(s.path), s.archive, mut s.issue_file)?.writes.is_empty()
+        assert !reconcile(mut s)?
+        assert note_path(s, id)? == moved && read_file(moved)? == data
+        assert s.undo.len() == 1
+        undo(mut s)?
+        assert read_file(moved)? == data
+    }
+}
+
+test "a list rename only stages that list and deletion removes only its owned file" {
+    provide { std.sys.MemFs } {
+        let s = open_store("/workspace.json")?
+        let before = s.board.clone()
+        let next = s.board.clone()
+        next.lists[3].name = "Holidays"
+        let plan = local_plan(s, next)?
+        assert plan.writes.len() == count_in(before, .List(before.lists[3].id))
+        publish(mut s, move next, .Edit)?
+        let id = before.tasks[4].id
+        let file = note_path(s, id)?
+        assert read_file(file)?.contains("list: \"Holidays\"")
+        let hidden = std.path.join(archive_dir(s.path), ".ignore.md")
+        save(hidden, "keep")?
+        apply(mut s, .Delete(id))?
+        assert !std.sys.Fs.exists(file)?
+        assert read_file(hidden)? == "keep"
+        undo(mut s)?
+        assert read_file(file)?.contains("list: \"Holidays\"")
+        std.sys.Fs.remove(file)?
+        assert !reconcile(mut s)?
+        assert std.sys.Fs.exists(file)?
+        assert s.board.tasks.len() == before.tasks.len()
+    }
+}
+
+test "a pending vault edit survives an unrelated save and blocks overwriting that same task" {
+    provide { std.sys.MemFs } {
+        let s = open_store("/workspace.json")?
+        let a = s.board.tasks[0].id
+        let b = s.board.tasks[1].id
+        let path = note_path(s, a)?
+        let edited = "${read_file(path)?}\nOutside edit"
+        save(path, edited)?
+        apply(mut s, .Star(b))?
+        assert read_file(path)? == edited && s.undo.len() == 1
+        let saved = s.saved.clone()
+        let failed: Option<()> = try apply(mut s, .Complete(a))
+        assert failed.is_none() && s.saved == saved
+        assert read_file(path)? == edited && read_file(s.path)? == saved
+        assert reconcile(mut s)?
+        assert s.board.tasks[0].note.ends_with("Outside edit")
+        assert s.undo.is_empty() && s.redo.is_empty()
+    }
+}
+
+test "outside edits update an open editor and undo cannot erase an import" {
+    provide { Mac, std.sys.MemFs } {
+        let app = App { store: open_store("/workspace.json")? }
+        let current = app.store.board.tasks[1].clone()
+        let other = app.store.board.tasks[3].id
+        let file = note_path(app.store, current.id)?
+        act(mut app, .Star(other), 0, "")?
+        act(mut app, .Open(current.id), 0, "")?
+        save(file, read_file(file)?.replace(current.note, "New text from Obsidian\n- [ ] Send it"))?
+        act(mut app, .ArchiveEvent, 0, "")?
+        assert app.editor is .Task(e) && e.draft.note == "New text from Obsidian\n- [ ] Send it"
+        assert app.store.undo.is_empty()
+        assert app.store.board.tasks[3].starred
+        assert open_store("/workspace.json")?.board == app.store.board
+    }
+}
+
+test "simultaneous changes can keep both drafts without replacing the external note" {
+    provide { Mac, std.sys.MemFs } {
+        let app = App { store: open_store("/workspace.json")? }
+        let task = app.store.board.tasks[1].clone()
+        let file = note_path(app.store, task.id)?
+        act(mut app, .Open(task.id), 0, "")?
+        act(mut app, .Prose, 0, "In the app")?
+        let external = read_file(file)?.replace(task.note, "In Obsidian")
+        save(file, external)?
+        act(mut app, .ArchiveEvent, 0, "")?
+        assert app.refresh_pending
+        let ui = UI { w: 1320.0, h: 757.0, theme: theme(false) }
+        let token = bind(mut ui, .Autosave)
+        dispatch(mut app, mut ui, .{ token, source: 0, length: 0 })
+        assert app.note_conflict && pending_edits(app)
+        assert read_file(file)? == external
+        act(mut app, .KeepBoth, 0, "")?
+        assert !app.note_conflict && !pending_edits(app)
+        let saved = open_store(app.store.path)?
+        assert saved.board.tasks.len() == 13 && saved.archive.records.len() == 13
+        assert saved.board.tasks[0].note == "In the app" && saved.board.tasks[0].id != task.id
+        assert saved.board.tasks[2].id == task.id && saved.board.tasks[2].note == "In Obsidian"
+        assert read_file(file)? == external
+    }
+}
+
+test "a pending new task reserves its ID until an external addition can be scanned" {
+    provide { Mac, std.sys.MemFs } {
+        let app = App { store: open_store("/workspace.json")? }
+        act(mut app, .Add(.Week), 0, "")?
+        act(mut app, .Title, 0, "Inside")?
+        let file = std.path.join(archive_dir(app.store.path), "Outside.md")
+        save(file, "# Outside\nNotes")?
+        act(mut app, .ArchiveEvent, 0, "")?
+        assert app.refresh_pending && app.store.board.tasks.len() == 12
+        act(mut app, .Submit, 0, "")?
+        assert app.store.board.tasks.len() == 14 && !app.refresh_pending
+        assert app.store.board.tasks[0].title == "Inside"
+        assert app.store.board.tasks[13].title == "Outside"
+        assert app.store.board.tasks[0].id != app.store.board.tasks[13].id
+    }
+}
+
+test "an interruption after saving JSON repairs just the stale file on reopen" {
+    provide { std.sys.MemFs } {
+        let s = open_store("/workspace.json")?
+        let task = s.board.tasks[1].clone()
+        let file = note_path(s, task.id)?
+        let next = s.board.clone()
+        next.tasks[1].done = true
+        save(s.path, std.json.encode(next))?
+        let recovered = open_store(s.path)?
+        assert recovered.archive_issue.is_none()
+        assert recovered.board.tasks[1].done && read_file(file)?.contains("done: true")
+        assert recovered.archive.records[0] == s.archive.records[0]
+    }
+}
+
+test "both copies survive if an outside edit lands between an interrupted save and recovery" {
+    provide { std.sys.MemFs } {
+        let s = open_store("/workspace.json")?
+        let task = s.board.tasks[4].clone()
+        let file = note_path(s, task.id)?
+        let next = s.board.clone()
+        next.tasks[4].note = "Saved in Today MD"
+        save(s.path, std.json.encode(next))?
+        let edited = read_file(file)?.replace(task.note, "Written in Obsidian")
+        save(file, edited)?
+        let recovered = open_store(s.path)?
+        assert recovered.archive_issue.is_none()
+        assert recovered.board.tasks.len() == 13 && recovered.archive.records.len() == 13
+        assert recovered.board.tasks[4].note == "Written in Obsidian" && read_file(file)? == edited
+        let local = recovered.board.tasks[12]
+        assert local.title.ends_with("(local copy)") && local.id != task.id && !local.sample
+        assert read_file(note_path(recovered, local.id)?)?.ends_with("Saved in Today MD")
+        let reopened = open_store(s.path)?
+        assert reopened.archive_issue.is_none() && reopened.board == recovered.board
+    }
+}
+
+test "rebuilding the index adopts matching files exactly and waits for unfinished Obsidian notes" {
+    provide { std.sys.MemFs } {
+        let s = open_store("/workspace.json")?
+        let draft = std.path.join(archive_dir(s.path), "Untitled.md")
+        save(draft, "\n  ")?
+        std.sys.Fs.remove(index_path(s.path))?
+        let recovered = open_store(s.path)?
+        assert recovered.archive_issue.is_none() && recovered.board == s.board
+        assert recovered.archive == s.archive && read_file(draft)? == "\n  "
+        save(draft, "Just started typing")?
+        assert reconcile(mut recovered)? && recovered.board.tasks.len() == 13
+        assert recovered.board.tasks[12].title == "Untitled"
+        assert recovered.board.tasks[12].note == "Just started typing"
+    }
+}
+
+test "a plain note interrupted before the identity write is taken in exactly once" {
+    provide { std.sys.MemFs } {
+        let s = open_store("/workspace.json")?
+        let dir = archive_dir(s.path)
+        let file = std.path.join(dir, "Outside.md")
+        save(file, "# Added\nBody")?
+        let next = s.board.clone()
+        let plan = scan_archive(mut next, dir, s.archive, mut s.issue_file)?
+        let encoded = std.json.encode(next)
+        let entry = Intake { workspace: fingerprint(encoded), index: plan.index.clone() }
+        save(intake_path(s.path), std.json.encode(entry))?
+        save(s.path, encoded)?
+        let recovered = open_store(s.path)?
+        assert recovered.archive_issue.is_none()
+        assert recovered.board == next && recovered.board.tasks.len() == 13
+        assert read_file(file)?.contains("today_md_id: ")
+        assert !std.sys.Fs.exists(intake_path(s.path))?
+        assert open_store(s.path)?.board == next
+    }
+}
+
+test "duplicate identity and invalid YAML do not replace either version" {
+    provide { std.sys.MemFs } {
+        let s = open_store("/workspace.json")?
+        let t = s.board.tasks[1].clone()
+        let original = note_path(s, t.id)?
+        let duplicate = std.path.join(archive_dir(s.path), "Second.md")
+        let bytes = read_file(original)?
+        save(duplicate, bytes)?
+        assert (try reconcile(mut s)) is .Err(.InvalidNote)
+        assert read_file(duplicate)? == bytes && read_file(original)? == bytes
+        std.sys.Fs.remove(duplicate)?
+        let broken = bytes.replace("done: false", "done: maybe")
+        save(original, broken)?
+        let reopened = open_store(s.path)?
+        assert reopened.archive_issue is .Some(.InvalidNote)
+        assert reopened.issue_file == std.path.file_name(original)?
+        let other = s.board.tasks[2].id
+        apply(mut reopened, .Complete(other))?
+        assert read_file(original)? == broken && reopened.board.tasks[1] == t
+        save(original, bytes)?
+        assert !reconcile(mut reopened)?
+        assert reopened.archive_issue.is_none() && reopened.issue_file.is_empty()
+    }
+}
+
+test "a folder or a symlink with a Markdown extension is never a task or a delete target" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("today-md-vault")?
+        defer std.r#test.TempDir.close(move dir)?
+        let s = open_store(dir.join("workspace.json")?)?
+        let link = std.path.join(archive_dir(s.path), "external.md")
+        let sub = std.path.join(archive_dir(s.path), "folder.md")
+        let outside = dir.join("private.md")?
+        save(outside, "unrelated")?
+        std.sys.Fs.symlink(outside, link)?
+        std.sys.Fs.make_dir_all(sub)?
+        assert !reconcile(mut s)?
+        let id = s.board.tasks[0].id
+        let path = note_path(s, id)?
+        std.sys.Fs.remove(path)?
+        std.sys.Fs.symlink(outside, path)?
+        let blocked: Option<()> = try apply(mut s, .Delete(id))
+        assert blocked.is_none()
+        assert std.sys.Fs.read_link(path)? == outside
+        assert read_file(outside)? == "unrelated"
+    }
+}
+
+test "deleting and undoing a task restores its own Obsidian filename, metadata and line endings" {
+    provide { std.sys.MemFs } {
+        let s = open_store("/workspace.json")?
+        let file = std.path.join(archive_dir(s.path), "Meeting notes.md")
+        let body = "---\r\ntitle: 'Café'\r\ntags:\r\n  - planning\r\n---\r\n\r\n## Meeting\r\n* [X] Done\r\n"
+        save(file, body)?
+        assert reconcile(mut s)?
+        let task = s.board.tasks[12].clone()
+        let managed = read_file(file)?
+        assert managed.contains("tags:\r\n  - planning\r\n")
+        assert managed.ends_with("## Meeting\r\n* [X] Done\r\n")
+        apply(mut s, .Delete(task.id))?
+        assert !std.sys.Fs.exists(file)?
+        undo(mut s)?
+        assert note_path(s, task.id)? == file && read_file(file)? == managed
+        redo(mut s)?
+        assert !std.sys.Fs.exists(file)?
+        undo(mut s)?
+        assert read_file(file)? == managed
+    }
+}
+
+test "case-only list changes update the right metadata but color-only changes do not stage notes" {
+    provide { std.sys.MemFs } {
+        let s = open_store("/workspace.json")?
+        let t = s.board.tasks[4].clone()
+        let file = note_path(s, t.id)?
+        let changed = s.board.clone()
+        changed.lists[3].color = .Gold
+        assert local_plan(s, changed)?.writes.is_empty()
+        changed.lists[3].name = "TRAVEL"
+        publish(mut s, move changed, .Edit)?
+        assert read_file(file)?.contains("list: \"TRAVEL\"")
+        let again = open_store(s.path)?
+        assert again.archive_issue.is_none() && again.board == s.board
+    }
+}

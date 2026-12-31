@@ -1,0 +1,209 @@
+namespace today
+
+// The sidecar lives outside the vault. Separate fingerprints distinguish a
+// change in the task from a change in the bytes that Obsidian last saved.
+@derive(Eq, std.Json)
+priv struct NoteRecord {
+    id: TaskId
+    name: str
+    document: str
+    model: str
+}
+
+@derive(Eq, std.Json)
+priv struct ArchiveIndex { records: Vec<NoteRecord> = [] }
+
+priv struct NoteWrite {
+    name: str
+    expected: Option<str>
+    content: Option<str>
+}
+
+priv struct ArchivePlan {
+    index: ArchiveIndex = .{}
+    writes: Vec<NoteWrite> = []
+    retired: ArchiveIndex = .{}
+}
+
+priv fn workspace_folder(path: str) -> str {
+    std.path.parent(path) ?? "."
+}
+
+priv fn archive_dir(path: str) -> str {
+    std.path.join(workspace_folder(path), "Markdown Archive")
+}
+
+priv fn index_path(path: str) -> str {
+    std.path.join(workspace_folder(path), "markdown-index.json")
+}
+
+priv fn markdown_file(name: str) -> bool {
+    name.len() > 3 && !name.starts_with(".") && !name.contains("/") && !name.contains("\0") &&
+        std.text.lower(name).ends_with(".md")
+}
+
+priv fn archive_exists(path: str) -> bool needs { std.sys.Fs } fails { StoreError } {
+    // A dangling link is an occupied path as well.
+    if (try std.sys.Fs.lstat(path)).is_ok() { return true }
+    let .Ok(exists) = try std.sys.Fs.exists(path) else { fail .ArchiveIO }
+    exists
+}
+
+priv fn ensure_folder(path: str) needs { std.sys.Fs } fails { StoreError } {
+    if !archive_exists(path)? && (try std.sys.Fs.make_dir_all(path)).is_err() { fail .ArchiveIO }
+    let .Ok(info) = try std.sys.Fs.lstat(path) else { fail .ArchiveIO }
+    if info.kind != .Dir { fail .ArchiveIO }
+}
+
+priv fn read_markdown(path: str) -> str needs { std.sys.Fs } fails { StoreError } {
+    let .Ok(bytes) = try std.sys.Fs.read_regular_bounded_nofollow(path, MAX_BYTES) else { fail .ArchiveIO }
+    let .Ok(data) = try bytes.to_str() else { fail .InvalidNote }
+    move data
+}
+
+priv fn load_index(path: str) -> ArchiveIndex needs { std.sys.Fs } fails { StoreError } {
+    let file = index_path(path)
+    if !archive_exists(file)? { return ArchiveIndex {} }
+    let raw = read_markdown(file)?
+    let .Ok(index) = try std.json.decode<ArchiveIndex>(raw) else { fail .InvalidNote }
+    let ids = Set.new<u64>()
+    let names = Set.new<str>()
+    for r in index.records {
+        if r.id.raw == 0 || !markdown_file(r.name) || !names.insert(r.name.clone()) ||
+            !ids.insert(r.id.raw) || r.document.len() != 64 || r.model.len() != 64 { fail .InvalidNote }
+    }
+    move index
+}
+
+priv fn note_positions(index: ArchiveIndex) -> Map<u64,u64> {
+    let positions = Map.new<u64,u64>()
+    for i in 0..index.records.len() { positions.insert(index.records[i].id.raw, i) }
+    move positions
+}
+
+priv fn note_path(store: Store, id: TaskId) -> str fails { StoreError } {
+    let .Some(record) = store.archive.records.find({ r => r.id == id }) else { fail .ArchiveIO }
+    std.path.join(archive_dir(store.path), record.name)
+}
+
+priv fn note_revision(b: Board, task: Task) -> str {
+    fingerprint(note_markdown(b, task))
+}
+
+priv fn unchanged(before: Board, old: Task, after: Board, task: Task) -> bool {
+    if old.title != task.title || old.done != task.done || old.starred != task.starred ||
+        old.lane != task.lane || old.list != task.list || old.note != task.note ||
+        !same_schedule(old.block, task.block) { return false }
+    if task.list.is_none() { return true }
+    let .Some(a) = project(before, old.list) else { return false }
+    let .Some(b) = project(after, task.list) else { return false }
+    a.name == b.name
+}
+
+priv fn stage_note(mut plan: ArchivePlan, b: Board, task: Task, name: str, move prior: Option<str>, move data: str)
+    fails { StoreError } {
+    if data.len() > MAX_BYTES { fail .TooLarge }
+    let doc = fingerprint(data)
+    if !(prior is .Some(previous) && previous == doc) {
+        plan.writes.push(NoteWrite { name: name.clone(), expected: move prior, content: .Some(move data) })
+    }
+    plan.index.records.push(NoteRecord { id: task.id, name: name.clone(), document: doc, model: note_revision(b, task) })
+}
+
+priv fn stage_new(mut plan: ArchivePlan, dir: str, b: Board, task: Task, name: str)
+    needs { std.sys.Fs } fails { StoreError } {
+    if archive_exists(std.path.join(dir, name))? { fail .ArchiveChanged }
+    stage_note(mut plan, b, task, name, .None, render_document(.{}, b, task))?
+}
+
+priv fn verified_source(dir: str, record: NoteRecord) -> str needs { std.sys.Fs } fails { StoreError } {
+    let path = std.path.join(dir, record.name)
+    if !archive_exists(path)? { fail .ArchiveChanged }
+    let data = read_markdown(path)?
+    if fingerprint(data) != record.document { fail .ArchiveChanged }
+    move data
+}
+
+// A hot save compares in-memory task fields. It opens only files whose
+// exported fields changed, even for undo, bulk edits, or a list rename.
+priv fn local_plan(store: Store, next: Board, change: Write = .Edit) -> ArchivePlan needs { std.sys.Fs } fails { StoreError } {
+    let dir = archive_dir(store.path)
+    ensure_folder(dir)?
+    let plan = ArchivePlan {}
+    let previous = task_positions(store.board)
+    let positions = note_positions(store.archive)
+    let restoring = match change {
+        .Undo => store.undo[store.undo.len() - 1].retired.clone()
+        .Redo => store.redo[store.redo.len() - 1].retired.clone()
+        _ => ArchiveIndex {}
+    }
+    let restored = note_positions(restoring)
+    let keep = Set.new<u64>()
+    for task in next.tasks {
+        let _ = keep.insert(task.id.raw)
+        let .Some(i) = positions.get_cloned(task.id.raw) else {
+            if restored.get_cloned(task.id.raw) is .Some(k) {
+                let record = restoring.records[k]
+                let copy = retired_path(store.path, record.name, record.document)?
+                if archive_exists(copy)? {
+                    let original = read_markdown(copy)?
+                    if fingerprint(original) != record.document || archive_exists(std.path.join(dir, record.name))? {
+                        fail .ArchiveChanged
+                    }
+                    stage_note(mut plan, next, task, record.name, .None, move original)?
+                    continue
+                }
+            }
+            stage_new(mut plan, dir, next, task, archive_name(task))?
+            continue
+        }
+        let record = store.archive.records[i]
+        if previous.get_cloned(task.id.raw) is .Some(j) && unchanged(store.board, store.board.tasks[j], next, task) {
+            plan.index.records.push(record.clone())
+            continue
+        }
+        let raw = verified_source(dir, record)?
+        let doc = parse_document(raw)?
+        stage_note(mut plan, next, task, record.name, .Some(record.document.clone()), render_document(doc, next, task))?
+    }
+    for record in store.archive.records {
+        if keep.contains(record.id.raw) { continue }
+        let _ = verified_source(dir, record)?
+        plan.writes.push(NoteWrite { name: record.name.clone(), expected: .Some(record.document.clone()), content: .None })
+        plan.retired.records.push(record.clone())
+    }
+    move plan
+}
+
+// Never remove an unrecognized file. Retired notes remain recoverable outside
+// the vault, without being imported again the next time it is scanned.
+priv fn retired_path(path: str, name: str, digest: str) -> str needs { std.sys.Fs } fails { StoreError } {
+    let folder = std.path.join(workspace_folder(path), "Deleted Notes")
+    ensure_folder(folder)?
+    let end = name.floor_char_boundary(std.num.min(100u64, name.len() - 3))
+    std.path.join(folder, "${name[..end]}--$digest.md")
+}
+
+priv fn retire_note(path: str, file: str, digest: str) needs { std.sys.Fs } fails { StoreError } {
+    let target = retired_path(path, std.path.file_name(file) ?? "note.md", digest)?
+    if archive_exists(target)? {
+        if fingerprint(read_markdown(target)?) != digest { fail .ArchiveChanged }
+        if (try std.sys.Fs.remove(file)).is_err() { fail .ArchiveIO }
+    } else if (try std.sys.Fs.rename(file, target)).is_err() { fail .ArchiveIO }
+}
+
+priv fn write_plan(path: str, previous: ArchiveIndex, mut plan: ArchivePlan) needs { std.sys.Fs } fails { StoreError } {
+    let dir = archive_dir(path)
+    plan.index.records.sort_by_key { record => record.id.raw }
+    let data = if plan.index != previous { std.json.encode(plan.index) } else { "" }
+    if data.len() > MAX_BYTES { fail .TooLarge }
+    for write in plan.writes {
+        let file = std.path.join(dir, write.name)
+        if write.expected is .Some(expected) {
+            if fingerprint(read_markdown(file)?) != expected { fail .ArchiveChanged }
+            if write.content.is_none() { retire_note(path, file, expected)?; continue }
+        } else if archive_exists(file)? { fail .ArchiveChanged }
+        if write.content is .Some(content) { save(file, content)? }
+    }
+    if !data.is_empty() { save(index_path(path), data)? }
+}

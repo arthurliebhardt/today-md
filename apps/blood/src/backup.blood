@@ -1,0 +1,184 @@
+namespace today
+
+// Version 1 was emitted by the Swift app. Only the import boundary knows its
+// nested representation. The importer never opens the old SQLite store.
+@derive(Copy, std.Json)
+priv struct Header { version: u64 }
+
+@derive(std.Json)
+priv struct Archive {
+    lists: Vec<ArchivedList>
+    @std.Json(rename: "unassignedTasks")
+    inbox: Vec<ArchivedTask>
+}
+
+@derive(std.Json)
+priv struct ArchivedList {
+    id: str = ""
+    @std.Json(rename: "sortOrder")
+    order: i64 = 0
+    name: str
+    icon: str
+    @std.Json(rename: "colorName")
+    color: str
+    tasks: Vec<ArchivedTask>
+}
+
+@derive(std.Json)
+priv struct ArchivedTask {
+    id: str = ""
+    @std.Json(rename: "sortOrder")
+    order: i64 = 0
+    title: str
+    @std.Json(rename: "isDone")
+    done: bool
+    @std.Json(rename: "blockRaw")
+    lane: str
+    @std.Json(omit_empty)
+    note: Option<ArchivedNote>
+    subtasks: Vec<ArchivedCheck>
+}
+
+@derive(std.Json)
+priv struct ArchivedNote { content: str }
+
+@derive(std.Json)
+priv struct ArchivedCheck {
+    @std.Json(rename: "sortOrder")
+    order: i64 = 0
+    title: str
+    @std.Json(rename: "isCompleted")
+    done: bool
+}
+
+priv fn archived_color(name: str) -> Color {
+    match name {
+        "purple" => .Purple
+        "pink" => .Pink
+        "red" => .Coral
+        "orange" => .Orange
+        "yellow" => .Gold
+        "green" => .Green
+        "teal" => .Teal
+        _ => .Blue
+    }
+}
+
+priv fn archived_icon(name: str) -> Symbol {
+    match name {
+        "briefcase" => .Case
+        "person" => .Person
+        "heart" => .Heart
+        "house" => .House
+        "airplane" => .Plane
+        "book" => .Book
+        "paintbrush" => .Brush
+        "leaf" => .Leaf
+        "chevron.left.forwardslash.chevron.right" => .Code
+        _ => .Folder
+    }
+}
+
+priv fn archived_note(task: ArchivedTask) -> str {
+    let note = if task.note is .Some(n) { n.content.clone() } else { "" }
+    // A subtask may also be present in the note. Match each occurrence once.
+    let checks = checklist(note)
+    let used = Vec.filled(checks.items.len(), false)
+    for sub in task.subtasks {
+        let title = sub.title.trim()
+        if title.is_empty() { continue }
+        let found = for i in 0..checks.items.len() {
+            if !used[i] && std.text.eq_fold(checks.items[i].label, title) {
+                used[i] = true
+                break true
+            }
+        } else { false }
+        if !found { note = add_check(note, title, sub.done) }
+    }
+    move note
+}
+
+priv struct ArchivedRow { list: Option<ListId>, task: ArchivedTask }
+
+priv fn archived_lane(lane: str) -> Lane {
+    match lane {
+        "today" => .Today
+        "thisWeek" => .Week
+        _ => .Backlog
+    }
+}
+
+priv fn import_board(data: str) -> Board fails { StoreError } {
+    restore_board(data, empty_board())?
+}
+
+// Swift UUIDs are independent of this workspace's local numbers. Reusing the
+// row position could attach a sample note's name and properties to a real task.
+priv fn imported_id(mut b: Board, known: Map<str,u64>, key: str) -> u64 {
+    if !key.is_empty() && known.get_cloned(key) is .Some(id) { return id }
+    let id = b.next_id
+    b.next_id += 1
+    id
+}
+
+priv fn restore_board(data: str, current: Board) -> Board fails { StoreError } {
+    let .Ok(header) = try std.json.decode<Header>(data) else { fail .Format }
+    if header.version == 2 {
+        let next = decode_board(data)?
+        // A portable backup does not authorize writes to another Mac's
+        // calendars. Only retain links already owned by this workspace.
+        for task in mut next.tasks {
+            if task.block.clone() is .Some(block) && !block.key.is_empty() {
+                if task_index(current, task.id) is .Some(i) && current.tasks[i].block is .Some(prior) &&
+                    prior.key == block.key && prior.calendar == block.calendar { continue }
+                task.block = .Some(TimeBlock { start: block.start, minutes: block.minutes })
+            }
+        }
+        return move next
+    }
+    if header.version != 1 { fail .Version }
+    let .Ok(old) = try std.json.decode<Archive>(data) else { fail .Format }
+    let b = empty_board()
+    b.next_id = current.next_id
+    let lists = Map.new<str,u64>()
+    let tasks = Map.new<str,u64>()
+    for p in current.lists { if !p.swift_id.is_empty() { lists.insert(p.swift_id.clone(), p.id.raw) } }
+    for t in current.tasks { if !t.swift_id.is_empty() { tasks.insert(t.swift_id.clone(), t.id.raw) } }
+    let rows: Vec<ArchivedRow> = []
+    old.lists.sort_by_key { p => p.order }
+    for p in move old.lists {
+        let key = std.text.lower(p.id)
+        let id = ListId { raw: imported_id(mut b, lists, key) }
+        b.lists.push(Project {
+            id, swift_id: key
+            name: p.name.clone()
+            icon: archived_icon(p.icon)
+            color: archived_color(p.color)
+        })
+        for task in move p.tasks { rows.push(ArchivedRow { list: .Some(id), task }) }
+    }
+    for task in move old.inbox { rows.push(ArchivedRow { list: .None, task }) }
+
+    // The Swift archive nests tasks under lists, but the all-tasks board
+    // interleaves those lists by sort order within each lane.
+    rows.sort_by_key { row => row.task.order }
+    for row in mut rows { row.task.subtasks.sort_by_key { step => step.order } }
+    for lane in [Lane.Today, .Week, .Backlog] {
+        for row in rows {
+            if archived_lane(row.task.lane) != lane { continue }
+            let key = std.text.lower(row.task.id)
+            let id = TaskId { raw: imported_id(mut b, tasks, key) }
+            b.tasks.push(Task {
+                id, swift_id: key
+                title: row.task.title.clone()
+                note: archived_note(row.task)
+                lane
+                done: row.task.done
+                list: row.list
+                starred: false
+            })
+        }
+    }
+    validate(b)?
+    move b
+}

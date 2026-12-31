@@ -1,0 +1,339 @@
+namespace today
+
+priv extern service Probe {
+    fn prepare(w: f64, h: f64) = "td_prepare"
+    fn inspect() -> u64 = "td_check"
+    fn reposition(fraction: f64) -> u64 = "td_position"
+    fn time_in_zone(zone: [u8], start: u64, minutes: u64) -> u64 = "td_time_in_zone"
+}
+
+test "time blocks reject nonexistent spring times and handle autumn and midnight boundaries" {
+    provide { Probe } {
+        let west = "America/Los_Angeles"
+        let march = 20891u64 * DAY
+        let november = 21129u64 * DAY
+        let berlin = 20905u64 * DAY
+        assert Probe.time_in_zone(west, march + 150, 30) == 0
+        assert Probe.time_in_zone(west, march + 90, 60) == 0
+        assert Probe.time_in_zone(west, march + 180, 60) == 1
+        assert Probe.time_in_zone(west, november + 90, 60) == 1
+        assert Probe.time_in_zone(west, november + 1380, 60) == 1
+        assert Probe.time_in_zone("Europe/Berlin", berlin + 150, 30) == 0
+        assert Probe.time_in_zone("Europe/Berlin", march + 150, 30) == 1
+        assert Probe.time_in_zone("Asia/Tokyo", berlin + 150, 30) == 1
+    }
+}
+
+test "real AppKit offscreen geometry" {
+    provide { Mac, Probe } {
+        let app = App { store: .{ path: "", board: samples() }, date: "Thursday, September 30" }
+        for width in [860.0f64, 980.0, 1059.0, 1060.0, 1199.0, 1200.0, 1320.0, 1600.0, 2056.0] {
+            for height in [560.0f64, 679.0, 804.0, 1200.0] {
+                Probe.prepare(width, height)
+                app.prefs.layout = .Board
+                let _ = draw(mut app)
+                assert Probe.inspect() > 0
+                app.prefs.layout = .List
+                let _ = draw(mut app)
+                assert Probe.inspect() > 0
+            }
+        }
+    }
+}
+
+test "large board offscreen geometry" {
+    provide { Mac, Probe } {
+        let app = App { store: .{ path: "", board: samples() }, date: "Thursday, September 30" }
+        for i in 0..1000u64 {
+            sample(mut app.store.board, if i % 2 == 0 { .Today } else { .Week }, 1,
+                "Prepare project $i for the Monday planning meeting", false, "Agenda\n- [ ] Collect notes\n- [x] Invite the team")
+        }
+        Probe.prepare(1320.0, 804.0)
+        let ui = draw(mut app)
+        let nodes = Probe.inspect()
+        assert nodes > 0 && nodes < 500
+        let last = app.store.board.tasks[app.store.board.tasks.len() - 1].id
+        let mid = app.store.board.tasks[app.store.board.tasks.len() / 2].id
+        assert ui.actions.len() < 250
+        assert !ui.actions.contains(.Open(last))
+        assert Probe.reposition(1.0) == 1
+        let bottom = draw(mut app)
+        assert bottom.actions.contains(.Open(last))
+        assert Probe.inspect() > 0
+        assert Probe.reposition(0.5) == 1
+        let middle = draw(mut app)
+        assert middle.actions.contains(.Open(mid))
+        assert Probe.inspect() > 0
+        app.prefs.layout = .List
+        let top_list = draw(mut app)
+        assert top_list.actions.len() < 250
+        assert !top_list.actions.contains(.Open(last))
+        assert Probe.reposition(1.0) == 1
+        let end_list = draw(mut app)
+        assert end_list.actions.contains(.Open(last))
+        assert Probe.inspect() > 0
+        app.query = "project 895"
+        let found = draw(mut app)
+        assert found.actions.contains(.Open(app.store.board.tasks[app.store.board.tasks.len() - 105].id))
+        assert !found.actions.contains(.Open(last))
+        assert Probe.inspect() > 0
+    }
+}
+
+test "the task and list editors fit at minimum height without a window" {
+    provide { Mac, Probe } {
+        let app = App { store: .{ path: "", board: samples() } }
+        let editor = task_editor(app.store.board.tasks[4].clone(), .New)
+        for height in [488.0f64, 562.0] {
+            for raw in [false, true] {
+                Probe.prepare(608.0, height)
+                let _ = Mac.begin(1, "task")
+                let ui = UI { w: 608.0, h: height, theme: theme(false) }
+                editor.raw = raw
+                task_fields(mut ui, app, editor, ui.w, ui.h)
+                Mac.finish(0, 0, 0, 0, 0)
+                assert ui.actions.contains(.Submit)
+                assert Probe.inspect() > 0
+            }
+        }
+        let ui = UI { w: 502.0, h: 394.0, theme: theme(false) }
+        Probe.prepare(ui.w, ui.h)
+        let _ = Mac.begin(1, "list")
+        list_fields(mut ui, app, app.store.board.lists[0], ui.w, ui.h)
+        Mac.finish(0, 0, 0, 0, 0)
+        assert Probe.inspect() > 0
+        Probe.prepare(508.0, 488.0)
+        let _ = Mac.begin(1, "settings")
+        settings_fields(mut ui, app, 508.0, 488.0)
+        Mac.finish(0, 0, 0, 0, 0)
+        assert Probe.inspect() > 0
+    }
+}
+
+
+test "the docked editor leaves all three lanes usable and fits beside search and list results" {
+    provide { Mac, Probe } {
+        let app = App { store: .{ path: "", board: samples() }, date: "Thursday, September 30" }
+        let task = app.store.board.tasks[4].clone()
+        let editor = task_editor(task.clone(), .Details)
+        for width in [1196.0f64, 1200.0, 1320.0, 1455.0, 1456.0, 1600.0, 1990.0] {
+            for height in [560.0f64, 757.0, 1050.0] {
+                Probe.prepare(width, height)
+                for preferred in [320u64, 380, 600] {
+                    app.prefs.details_width = preferred
+                    for raw in [false, true] {
+                        editor.raw = raw
+                        app.editor = .Task(editor.clone())
+                        app.prefs.layout = .Board
+                        let ui = draw(mut app)
+                        assert Probe.inspect() > 0
+                        assert app.docked && app.prefs.sidebar
+                        assert app.compact == (width - dock_width(width, preferred, .Details) - GUTTER < 1060.0)
+                        assert ui.actions.contains(.StartEntry(.Today)) && ui.actions.contains(.StartEntry(.Week))
+                        assert ui.actions.contains(.StartEntry(.Backlog))
+                        assert ui.actions.contains(.Expand) && ui.actions.contains(.CloseTask)
+                        assert ui.actions.contains(.Prose) == !raw && ui.actions.contains(.Note) == raw
+                        assert ui.actions.contains(.Step) == !raw
+                        assert ui.actions.contains(.Resize) && ui.actions.contains(.EndResize)
+                        app.prefs.layout = .List
+                        let list = draw(mut app)
+                        assert list.actions.contains(.Open(task.id)) && list.actions.contains(.Expand)
+                        assert Probe.inspect() > 0
+                    }
+                }
+                app.query = "train"
+                let found = draw(mut app)
+                assert found.actions.contains(.Open(task.id))
+                assert Probe.inspect() > 0
+                app.query = ""
+                dismiss(mut app)
+                let closed = draw(mut app)
+                assert !app.docked && !app.compact && !closed.actions.contains(.Resize)
+                assert Probe.inspect() > 0
+            }
+        }
+    }
+}
+
+test "inline entry and both drop targets fit with folded columns" {
+    provide { Mac, Probe } {
+        let app = App { store: .{ path: "", board: samples() } }
+        for width in [860.0f64, 1060.0, 1320.0, 1800.0] {
+            for fold in [false, true] {
+                app.prefs.columns = Columns { week_hidden: fold, backlog_hidden: fold }
+                app.prefs.expanded = .{ today: true }
+                start_entry(mut app, .Today)
+                Probe.prepare(width, 560.0)
+                let ui = draw(mut app)
+                assert ui.actions.contains(.ExpandEntry) && ui.actions.contains(.EntryTitle)
+                assert ui.actions.contains(.Drop(.Week, .None)) && ui.actions.contains(.Drop(.Backlog, .None))
+                assert ui.actions.contains(.StartEntry(.Week)) != fold
+                assert ui.actions.contains(.StartEntry(.Backlog)) != fold
+                assert Probe.inspect() > 0
+            }
+        }
+    }
+}
+
+test "a long checklist is virtualized and can scroll to its last item" {
+    provide { Mac, Probe } {
+        let app = App { store: .{ path: "", board: samples() } }
+        let task = app.store.board.tasks[1].clone()
+        for i in 0..500u64 { task.note.push("\n- [ ] Step $i") }
+        let list = checklist(task.note)
+        let last = list.items[499].offset
+        app.editor = .Task(task_editor(move task, .Details))
+        app.error = "Enter a task title."
+        Probe.prepare(1196.0, 560.0)
+        let first = draw(mut app)
+        assert !first.actions.contains(.Check(last)) && first.actions.contains(.Discard)
+        assert first.actions.len() < 200
+        assert Probe.inspect() > 0
+        assert Probe.reposition(1.0) == 1
+        let end = draw(mut app)
+        assert end.actions.contains(.Check(last))
+        assert Probe.inspect() > 0
+    }
+}
+
+test "archive status and conflict actions fit the narrowest details panel" {
+    provide { Mac, Probe } {
+        let app = App { store: .{ path: "", board: samples(), archive_issue: .Some(.InvalidNote) } }
+        let task = app.store.board.tasks[4].clone()
+        app.prefs.details_width = 320
+        app.editor = .Task(task_editor(task.clone(), .Details))
+        app.error = "Note changed on disk."
+        app.note_conflict = true
+        for width in [860.0f64, 1196.0, 1320.0] {
+            Probe.prepare(width, 560.0)
+            let ui = draw(mut app)
+            assert ui.actions.contains(.KeepBoth) && ui.actions.contains(.Discard)
+            assert ui.actions.contains(.Obsidian(task.id)) && ui.actions.contains(.RevealNote(task.id))
+            assert ui.actions.contains(.RefreshArchive)
+            assert Probe.inspect() > 0
+        }
+    }
+}
+
+test "selection actions stay reachable in narrow windows and alongside all lanes" {
+    provide { Mac, Probe } {
+        let app = App { store: .{ path: "", board: samples() } }
+        app.prefs.expanded = .{ today: true, week: true, backlog: true }
+        select_all(mut app)
+        let done = app.store.board.tasks[10].id
+        for width in [860.0f64, 1060.0, 1195.0, 1196.0, 1320.0, 1720.0] {
+            for height in [560.0f64, 757.0] {
+                Probe.prepare(width, height)
+                app.prefs.layout = .Board
+                let ui = draw(mut app)
+                assert ui.actions.contains(.Open(done))
+                assert ui.actions.contains(.ChooseGroupLane)
+                assert ui.actions.contains(.ApplyToSelection(.Status(true)))
+                assert ui.actions.contains(.DropDone(.Week))
+                assert app.docked == (width >= 1196.0)
+                assert Probe.inspect() > 0
+                app.prefs.layout = .List
+                let list = draw(mut app)
+                assert list.actions.contains(.ChooseGroupList)
+                assert Probe.inspect() > 0
+            }
+        }
+    }
+}
+
+test "detached Quick Add, menu bar and settings controls fit with long lists and an unavailable shortcut" {
+    provide { Mac, Probe } {
+        let app = App { store: .{ path: "", board: samples() } }
+        for i in 0..10u64 {
+            sample(mut app.store.board, .Today, 1, "A long task label with many words and lots of information, number $i", true, "")
+        }
+        app.store.board.lists[0].name = "An especially long list name for the test workspace"
+        app.capture.list = .Some(app.store.board.lists[0].id)
+        app.capture.title = "An example"
+        app.capture.error = "Couldn’t save. Check the workspace and try again."
+        for dark in [true, false] {
+            let ui = UI { w: 508.0, h: 383.0, theme: theme(dark) }
+            Probe.prepare(ui.w, ui.h)
+            let _ = Mac.begin(1, "settings")
+            capture_settings_fields(mut ui, app)
+            Mac.finish(0, 0, 0, 0, 0)
+            assert Probe.inspect() > 0
+            for kind in [CaptureKind.Quick, .Menu, .Preview] {
+                app.capture.kind = kind
+                let preview = today_preview(app.store.board)
+                let size = capture_size(kind, preview.rows.len(), true)
+                Probe.prepare(size.w, size.h)
+                let _ = Mac.begin(1, "capture")
+                capture_content(mut ui, app, preview, size.w, size.h)
+                Mac.finish(0, 0, 0, 0, 0)
+                assert ui.actions.contains(.Capture(.Create)) && ui.actions.contains(.Capture(.ChooseList))
+                assert Probe.inspect() > 0
+            }
+        }
+    }
+}
+
+test "the planner, upcoming week, crowded time blocks and filters fit the supported windows" {
+    provide { Mac, Probe } {
+        let app = App { store: .{ path: "", board: samples() }, date: "Wednesday, December 30" }
+        let base = 20817u64 * DAY
+        clock_update(mut app.planner, base + 610)
+        app.store.board.tasks[0].block = .Some(.{ start: base + 550, minutes: 45 })
+        app.store.board.tasks[1].block = .Some(.{ start: base + 600, minutes: 90 })
+        app.planner.feed.events = [example_appointment(base + 545, 120, "An overlapping event"),
+            example_appointment(base, DAY, "Holiday"), example_appointment(base + 1439, 15, "Overnight")]
+        app.planner.feed.events[1].all_day = true
+        for width in [860.0f64, 1060.0, 1196.0, 1320.0, 1600.0] {
+            for height in [560.0f64, 757.0, 1250.0] {
+                Probe.prepare(width, height)
+                app.prefs.layout = .Planner
+                app.editor = .None
+                app.planner.shelf = true
+                let screen = draw(mut app)
+                assert screen.actions.contains(.Plan(.Drop(0))) && screen.actions.contains(.Plan(.New(0)))
+                assert screen.actions.contains(.Plan(.Adjust(app.store.board.tasks[0].id)))
+                assert screen.actions.contains(.Plan(.ReadEvent(0))) && screen.actions.contains(.Plan(.ReadEvent(1)))
+                assert Probe.inspect() > 0
+                app.planner.shelf = false
+                let _ = draw(mut app)
+                assert Probe.inspect() > 0
+                app.prefs.layout = .Board
+                app.editor = .Week
+                let side = draw(mut app)
+                assert side.actions.contains(.Plan(.Drop(20817))) && side.actions.contains(.Plan(.Week))
+                assert Probe.inspect() > 0
+                app.editor = .Task(task_editor(app.store.board.tasks[0].clone(), .Details))
+                if width >= 1196.0 {
+                    let _ = draw(mut app)
+                    assert Probe.inspect() > 0
+                }
+            }
+        }
+    }
+}
+
+test "calendar settings, disconnection and time editor use detached AppKit controls" {
+    provide { Mac, Probe } {
+        let app = App { store: .{ path: "", board: samples() } }
+        clock_update(mut app.planner, 20817 * DAY + 420)
+        let ui = UI { w: 508.0, h: 484.0, theme: theme(false) }
+        for connect in [false, true] {
+            app.planner.options.connected = connect
+            app.planner.feed.status = "ready"
+            app.planner.feed.calendars = [.{
+                id: "cal", title: "Work and deadlines", account: "On My Mac", writable: true, color: 0x3461edff
+            }]
+            Probe.prepare(508.0, 484.0)
+            let _ = Mac.begin(1, "calendar-settings")
+            calendar_settings_fields(mut ui, app)
+            Mac.finish(0,0,0,0,0)
+            assert Probe.inspect() > 0
+            let draft = BlockDraft { title: "Write", date: "2026-12-30", time: "09:30", duration: "60", destination: "" }
+            Probe.prepare(508.0, 455.0)
+            let _ = Mac.begin(1, "calendar-block")
+            block_fields(mut ui, app, draft)
+            Mac.finish(0,0,0,0,0)
+            assert Probe.inspect() > 0
+        }
+    }
+}

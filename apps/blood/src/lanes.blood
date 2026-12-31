@@ -1,0 +1,258 @@
+namespace today
+
+priv struct Row {
+    index: u64
+    height: f64
+    wraps: bool
+    required_width: f64
+    done: u64
+    total: u64
+    next: Vec<Check>
+}
+
+priv fn row_for(task: Task, index: u64, width: f64) -> Row needs { Mac } {
+    let list = checklist(task.note)
+    let w = Mac.measure(task.title, .{ size: 15.0, weight: MEDIUM, color: 0 })
+    let required_width = w + (if task.starred { 88.0 } else { 61.0 })
+    let wraps = required_width > width
+    let next: Vec<Check> = []
+    if task.starred {
+        for step in list.items {
+            if !step.done && next.len() < 2 { next.push(step.clone()) }
+        }
+    }
+    let extra = (if wraps { 19.0 } else { 0.0 }) + next.len().to_f64() * 25.0 +
+        (if task.block.is_some() { 24.0 } else { 0.0 })
+    Row { index, height: 82.0 + extra, wraps, required_width, done: list.done, total: list.items.len(), next }
+}
+
+priv fn card_action(mut ui: UI, task: Task, width: f64, height: f64) needs { Mac } {
+    Mac.hit(rect(0.0, 0.0, width, height), "Edit ${task.title}", .{
+        token: bind(mut ui, .Open(task.id))
+        alternate: bind(mut ui, .Menu(task.id))
+        drag: task.id.raw
+        radius: 16.0
+    })
+    let label = if task.done { "Reopen" } else { "Complete" }
+    let glyph = if task.done { "checkmark.circle.fill" } else { "circle" }
+    let color = if task.done { tint(ui.theme, .Green) } else { ui.theme.faint }
+    icon_button(mut ui, 7.0, 7.0, 32.0, glyph, "$label ${task.title}", color, .Complete(task.id), 17.0)
+    if task.starred {
+        icon_button(mut ui, width - 37.0, 8.0, 30.0, "star.fill", "Remove star", ui.theme.star, .Star(task.id), 14.0)
+    }
+}
+
+priv fn card(mut ui: UI, app: App, row: Row, y: f64, width: f64) needs { Mac } {
+    let t = ui.theme
+    let b = app.store.board
+    let task = displayed_task(app, row.index)
+    let h = row.height
+    Mac.panel(rect(6.0, y, width, h), task_surface(ui, app, task.id, 16.0, 0.065))
+    Mac.drop(bind(mut ui, .Drop(task.lane, .Some(task.id))))
+    let title_w = width - (if task.starred { 86.0 } else { 59.0 })
+    text(44.0, 13.0, title_w, task.title, 15.0, t.text, MEDIUM, if row.wraps { WRAP } else { 0 })
+    let y_meta = h - 32.0
+    let color = if project(b, task.list) is .Some(p) { tint(t, p.color) } else { t.faint }
+    let name = list_name(b, task.list)
+    let indent = if width < 236.0 { 16.0 } else { 45.0 }
+    fill(rect(indent, y_meta + 5.0, 7.0, 7.0), 3.5, color)
+    let meta_w = if row.total > 0 { 100.0 } else { 36.0 }
+    text(indent + 14.0, y_meta, width - indent - 20.0 - meta_w, name, 12.5, t.sub, MEDIUM)
+    if !task.note.is_empty() {
+        icon(width - 33.0, y_meta - 2.0, 20.0, "note.text", 12.5, t.faint, MEDIUM)
+    }
+    if row.total > 0 {
+        icon(width - 90.0, y_meta - 2.0, 20.0, "checklist", 12.5, t.faint, MEDIUM)
+        text(width - 66.0, y_meta, 30.0, "${row.done}/${row.total}", 12.0, t.sub, MEDIUM)
+    }
+    card_action(mut ui, task, width, h)
+    if task.block is .Some(block) {
+        let line = if row.wraps { 57.0 } else { 38.0 }
+        let date = day_label(block.start / DAY, app.planner.now / DAY)
+        let label = "$date  ${clock_text(block.start)}"
+        icon(40.0, line, 21.0, "clock", 12.0, t.accent, SEMI)
+        text(66.0, line + 2.0, width - 77.0, label, 12.5, t.accent, MEDIUM)
+        hit(mut ui, rect(36.0, line - 2.0, width - 48.0, 24.0), "Edit block for ${task.title}", .Plan(.Edit(task.id)))
+    }
+    for i in 0..row.next.len() {
+        let c = row.next[i]
+        let top = y_meta - 8.0 - (row.next.len() - i).to_f64() * 25.0
+        icon(41.0, top, 20.0, "square", 12.0, t.faint, MEDIUM)
+        text(66.0, top + 1.0, width - 81.0, c.label, 13.0, t.sub)
+        hit(mut ui, rect(36.0, top - 2.0, width - 47.0, 24.0), "Check ${c.label}", .Toggle(task.id, c.offset))
+    }
+    Mac.end()
+}
+
+priv fn done_section(mut ui: UI, app: App, lane: Lane, done: Vec<u64>, w: f64, y: f64, height: f64) needs { Mac } {
+    let t = ui.theme
+    let label = lane_name(lane)
+    let open = height > 0.0
+    let toggle = if open { "Hide" } else { "Show" }
+    Mac.panel(rect(8.0, y, w - 16.0, 38.0 + height), .{ radius: 15.0, fill: t.control })
+    Mac.drop(bind(mut ui, .DropDone(lane)))
+    icon(9.0, 7.0, 24.0, "checkmark.circle", 14.0, t.sub, MEDIUM)
+    text(39.0, 10.0, w - 146.0, "Done", 13.5, t.sub, SEMI)
+    text(w - 117.0, 10.0, 60.0, "${done.len()}", 13.0, t.sub, MEDIUM, RIGHT)
+    icon(w - 49.0, 7.0, 24.0, if open { "chevron.up" } else { "chevron.down" }, 11.0, t.sub, SEMI)
+    hit(mut ui, rect(0.0, 0.0, w - 16.0, 38.0), "$toggle done in $label", .Fold(lane), 15.0)
+    if open {
+        let content = 52.0 * done.len().to_f64()
+        let inner = Mac.scroll(rect(5.0, 38.0, w - 26.0, height - 4.0), content)
+        let offset = Mac.scroll_height(content)
+        if done.is_empty() {
+            text(6.0, 7.0, inner - 12.0, "Drop a task here to finish it", 12.0, t.sub, MEDIUM, CENTER)
+        }
+        let first = std.num.max(0.0, (offset - 240.0) / 52.0).to_u64()
+        let last = std.num.min(done.len(), first + (height / 52.0).to_u64() + 11)
+        for i in first..last {
+            let task = displayed_task(app, done[i])
+            Mac.panel(rect(2.0, 1.0 + i.to_f64() * 52.0, inner - 4.0, 46.0), task_surface(ui, app, task.id, 12.0))
+            text(40.0, 13.0, inner - 58.0, task.title, 14.0, t.sub, MEDIUM, STRIKE)
+            Mac.hit(rect(0.0, 0.0, inner - 4.0, 46.0), "Edit ${task.title}", .{
+                token: bind(mut ui, .Open(task.id)), alternate: bind(mut ui, .Menu(task.id)), drag: task.id.raw, radius: 12.0
+            })
+            icon_button(mut ui, 4.0, 7.0, 32.0, "checkmark.circle.fill", "Reopen ${task.title}",
+                tint(t, .Green), .Complete(task.id), 16.0)
+            Mac.end()
+        }
+        Mac.end()
+    }
+    Mac.end()
+}
+
+priv fn folded_column(mut ui: UI, app: App, lane: Lane, x: f64, w: f64) needs { Mac } {
+    let title = lane_name(lane)
+    let rows = lane_rows(app.store.board, app.scope, lane)
+    let count = rows.open.len()
+    let t = ui.theme
+    let h = 246.0
+    Mac.glass(rect(x, 117.0, w, h), w / 2.0, 0, 1)
+    fill(rect(0.0, 0.0, w, h), w / 2.0, t.surface)
+    Mac.drop(bind(mut ui, .Drop(lane, .None)))
+    icon((w - 30.0) / 2.0, 12.0, 30.0, lane_icon(lane), 17.0, tint(t, lane_color(lane)), SEMI)
+    Mac.rail_title(rect(0.0, 52.0, w, 96.0), title, .{ size: 15.0, weight: SEMI, color: t.text })
+    fill(rect((w - 36.0) / 2.0, 159.0, 36.0, 25.0), 12.5, t.control)
+    text(3.0, 163.0, w - 6.0, "$count", 12.0, t.sub, SEMI, CENTER)
+    icon((w - 32.0) / 2.0, h - 43.0, 32.0, "chevron.left.2", 12.0, t.sub, MEDIUM)
+    hit(mut ui, rect(0.0, 0.0, w, h), "Expand $title", .Collapse(lane), w / 2.0)
+    Mac.end()
+}
+
+priv fn lane_entry(mut ui: UI, entry: LaneDraft, width: f64) needs { Mac } {
+    let t = ui.theme
+    let title = lane_name(entry.lane)
+    Mac.panel(rect(12.0, 53.0, width - 24.0, 45.0),
+        .{ radius: 14.0, fill: if t.dark { 0x20344bff } else { 0xf9fcffff }, stroke: t.accent, line: 1.5 })
+    let w = width - 24.0
+    icon_button(mut ui, 4.0, 7.0, 31.0, "xmark", "Cancel inline task", t.sub, .Dismiss, 11.0)
+    Mac.input(rect(36.0, 11.0, w - 110.0, 24.0), "inline", entry.title, "Task in $title",
+        .{ size: 14.5, weight: MEDIUM, color: t.text }, bind(mut ui, .EntryTitle), bind(mut ui, .Submit))
+    icon_button(mut ui, w - 68.0, 7.0, 31.0, "arrow.up.left.and.arrow.down.right",
+        "Open full editor", t.sub, .ExpandEntry, 13.0)
+    icon_button(mut ui, w - 36.0, 6.0, 33.0, "return", "Save inline task",
+        if entry.title.trim_view().is_empty() { t.faint } else { t.accent }, .Submit, 15.0)
+    Mac.end()
+}
+
+priv fn column_action(mut ui: UI, app: App, lane: Lane, w: f64) -> f64 needs { Mac } {
+    let t = ui.theme
+    let right = w - 47.0
+    if lane != .Today {
+        icon_button(mut ui, right - 29.0, 11.0, 30.0, "chevron.right.2",
+            "Collapse ${lane_name(lane)}", t.sub, .Collapse(lane), 11.5)
+        return right - 29.0
+    }
+    let active = focusing_today(app.prefs.columns)
+    let label = focus_label(app.prefs.columns)
+    let large = w >= 320.0
+    let size = if large { Mac.measure(label, .{ size: 12.5, color: t.sub, weight: MEDIUM }) + 48.0 } else { 31.0 }
+    let x = right - size - 2.0
+    let ink = if active { t.accent } else { t.sub }
+    if large { fill(rect(x, 11.0, size, 30.0), 15.0, if active { t.selected } else { t.control }) }
+    icon(x + (if large { 7.0 } else { 3.0 }), 14.0, 24.0,
+        if active { "rectangle.split.3x1" } else { "scope" }, 14.0, ink, MEDIUM)
+    if large { text(x + 33.0, 17.0, size - 39.0, label, 12.5, ink, MEDIUM) }
+    hit(mut ui, rect(x, 10.0, size, 32.0), label, .FocusToday, 16.0)
+    x
+}
+
+priv fn lane_view(mut ui: UI, app: App, lane: Lane, x: f64, w: f64) needs { Mac } {
+    if collapsed(app.prefs.columns, lane) { folded_column(mut ui, app, lane, x, w); return }
+    let t = ui.theme
+    let title = lane_name(lane)
+    let padding = 12.0
+    let cards: Vec<Row> = []
+    let content = 0.0
+    let rows = lane_rows(app.store.board, app.scope, lane)
+    for i in rows.open {
+        let task = displayed_task(app, i)
+        let row = row_for(task, i, w - padding * 2.0)
+        content += row.height + 10.0
+        cards.push(move row)
+    }
+    let n = cards.len()
+    let limit = ui.h - 137.0
+    let done_h = if expanded(app.prefs.expanded, lane) {
+        std.num.clamp(52.0 * rows.done.len().to_f64() + 4.0, 39.0, limit * 0.4)
+    } else { 0.0 }
+    let entering = app.editor is .Entry(e) && e.lane == lane
+    let extra = if entering { 57.0 } else { 0.0 }
+    let h = std.num.min(limit, (if entering { 116.0 } else { 151.0 }) + content + done_h + extra)
+    let viewport = h - 103.0 - done_h - extra
+    Mac.glass(rect(x, 117.0, w, h), 25.0, 0, 0)
+    fill(rect(0.0, 0.0, w, h), 25.0, t.surface)
+    Mac.drop(bind(mut ui, .Drop(lane, .None)))
+    icon(15.0, 13.0, 28.0, lane_icon(lane), 18.0, tint(t, lane_color(lane)), SEMI)
+    let right = column_action(mut ui, app, lane, w)
+    text(49.0, 15.0, right - 51.0, title, 17.0, if app.focused_lane == lane { t.accent } else { t.text }, BOLD)
+    let chip = 58.0 + Mac.measure(title, .{ size: 17.0, weight: BOLD, color: t.text })
+    if chip + 28.0 < right {
+        fill(rect(chip, 16.0, 24.0, 21.0), 10.5, t.control)
+        text(chip, 18.0, 24.0, "$n", 12.0, t.sub, SEMI, CENTER)
+    }
+    hit(mut ui, rect(11.0, 7.0, right - 12.0, 39.0), "Focus $title lane", .Focus(lane), 14.0)
+    icon_button(mut ui, w - 46.0, 11.0, 32.0, "plus", "Add to $title", t.sub, .StartEntry(lane), 15.0)
+    if app.editor is .Entry(e) && e.lane == lane { lane_entry(mut ui, e, w) }
+    // The header always has an add button. Only repeat it at the bottom
+    // when the entire row fits above the pinned Done section.
+    let add_h = if !entering && viewport >= content + 47.0 { 48.0 } else { 0.0 }
+    let inner = Mac.scroll(rect(6.0, 51.0 + extra, w - 12.0, viewport), content + add_h)
+    if app.reveal_lane == .Some(lane) { Mac.scroll_top() }
+    let card_width = inner - 12.0
+    for row in mut cards {
+        if !row.wraps && row.required_width > card_width {
+            row.wraps = true
+            row.height += 19.0
+            content += 19.0
+        }
+    }
+    let offset = Mac.scroll_height(content + add_h)
+    let y = 4.0
+    for row in cards {
+        if in_view(y, row.height, offset, viewport) {
+            card(mut ui, app, row, y, card_width)
+        }
+        y += row.height + 10.0
+    }
+    if add_h > 0.0 {
+        icon(13.0, y + 6.0, 24.0, "plus", 13.0, t.sub, SEMI)
+        text(42.0, y + 8.0, w - 68.0, "Add task", 13.5, t.sub, MEDIUM)
+        hit(mut ui, rect(6.0, y, card_width, 36.0), "Add to $title", .StartEntry(lane), 13.0)
+    }
+    Mac.end()
+    done_section(mut ui, app, lane, rows.done, w, h - done_h - 46.0, done_h)
+    Mac.end()
+}
+
+priv fn board_view(mut ui: UI, app: App, x: f64) needs { Mac } {
+    let gap = if ui.w < 1100.0 { 12.0 } else { 16.0 }
+    let columns = app.prefs.columns
+    let rail = 56.0
+    let hidden = (if columns.week_hidden { 1.0 } else { 0.0 }) + (if columns.backlog_hidden { 1.0 } else { 0.0 })
+    let w = (ui.w - x - 24.0 - 2.0 * gap - hidden * rail) / (3.0 - hidden)
+    let week = if columns.week_hidden { rail } else { w }
+    lane_view(mut ui, app, .Today, x, w)
+    lane_view(mut ui, app, .Week, x + w + gap, week)
+    lane_view(mut ui, app, .Backlog, x + w + week + 2.0 * gap, if columns.backlog_hidden { rail } else { w })
+}

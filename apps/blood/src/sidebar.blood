@@ -1,0 +1,143 @@
+namespace today
+
+priv fn navigation(mut ui: UI, app: App, y: f64, width: f64, scope: Scope, glyph: str, color: u32) needs { Mac } {
+    let t = ui.theme
+    let current = app.scope == scope && app.query.is_empty()
+    let label = scope_title(app.store.board, scope)
+    let count = count_in(app.store.board, scope)
+    let row = rect(0.0, y, width, 38.0)
+    if current { fill(row, 13.0, t.selected) }
+    icon(9.0, y + 6.0, 26.0, glyph, 16.0, color, MEDIUM)
+    text(44.0, y + 9.0, width - 86.0, label, 14.5, t.text, if current { SEMI } else { MEDIUM })
+    text(width - 43.0, y + 11.0, 29.0, "$count", 12.5, t.sub, MEDIUM, RIGHT)
+    if scope is .List(id) {
+        Mac.hit(row, label, .{ token: bind(mut ui, .Scope(scope)), alternate: bind(mut ui, .EditList(id)), radius: 13.0 })
+        Mac.drop(bind(mut ui, .Assign(.Some(id))))
+    } else {
+        hit(mut ui, row, label, .Scope(scope), 13.0)
+    }
+}
+
+priv fn progress(mut ui: UI, b: Board, y: f64, width: f64) needs { Mac } {
+    let t = ui.theme
+    let done: u64 = 0
+    let total: u64 = 0
+    for task in b.tasks {
+        if task.lane is .Today {
+            total += 1
+            if task.done { done += 1 }
+        }
+    }
+    let fraction = if total > 0 { done.to_f64() / total.to_f64() } else { 0.0 }
+    Mac.panel(rect(13.0, y, width - 26.0, 76.0), .{ radius: 17.0, fill: t.selected })
+    Mac.ring(rect(13.0, 16.0, 44.0, 44.0), fraction, 4.0, t.accent)
+    icon(21.0, 24.0, 28.0, "checkmark", 15.0, t.accent, BOLD)
+    text(69.0, 18.0, width - 104.0, "Daily progress", 13.5, t.text, SEMI)
+    text(69.0, 40.0, width - 104.0, "$done of $total completed", 12.0, t.sub, MEDIUM)
+    hit(mut ui, rect(0.0, 0.0, width - 26.0, 76.0), "Show today’s tasks", .Scope(.Today), 17.0)
+    Mac.end()
+}
+
+priv fn sidebar(mut ui: UI, app: App, width: f64) needs { Mac } {
+    let t = ui.theme
+    let b = app.store.board
+    let height = ui.h - 20.0
+    Mac.glass(rect(10.0, 10.0, width, height), 23.0, 0, 0)
+    fill(rect(0.0, 0.0, width, height), 23.0, t.surface)
+    icon_button(mut ui, width - 47.0, 2.0, 32.0, "sidebar.left", "Hide sidebar", t.sub, .Sidebar, 16.0)
+    icon(15.0, 53.0, 38.0, "checkmark.square.fill", 29.0, t.accent, SEMI)
+    text(59.0, 57.0, width - 68.0, "today.md", 21.0, t.text, BOLD)
+    let show_progress = height >= 665.0
+    let bottom = if show_progress { height - 160.0 } else { height - 65.0 }
+    let height_lists = 262.0 + 41.0 * b.lists.len().to_f64()
+    let inner = Mac.scroll(rect(11.0, 106.0, width - 22.0, bottom - 106.0), height_lists)
+    let offset = Mac.scroll_height(height_lists)
+    navigation(mut ui, app, 0.0, inner, .All, "square.grid.2x2.fill", t.accent)
+    navigation(mut ui, app, 41.0, inner, .Today, "sun.max.fill", tint(t, .Orange))
+    navigation(mut ui, app, 82.0, inner, .Starred, "star.fill", t.star)
+    Mac.panel(rect(0.0, 123.0, inner, 38.0), .{})
+    navigation(mut ui, app, 0.0, inner, .Inbox, "tray.fill", t.sub)
+    Mac.drop(bind(mut ui, .Assign(.None)))
+    Mac.end()
+    navigation(mut ui, app, 164.0, inner, .Completed, "checkmark.circle.fill", tint(t, .Green))
+    fill(rect(13.0, 216.0, inner - 26.0, 1.0), 0.0, t.rule)
+    text(14.0, 234.0, inner - 56.0, "Lists", 13.0, t.sub, SEMI)
+    icon_button(mut ui, inner - 36.0, 228.0, 28.0, "plus", "New list", t.sub, .AddList, 13.0)
+    for i in 0..b.lists.len() {
+        let p = b.lists[i]
+        let top = 263.0 + i.to_f64() * 41.0
+        if !in_view(top, 38.0, offset, bottom - 106.0) { continue }
+        Mac.panel(rect(0.0, top, inner, 38.0), .{})
+        navigation(mut ui, app, 0.0, inner, .List(p.id), symbol(p.icon), tint(t, p.color))
+        Mac.end()
+    }
+    Mac.end()
+    if show_progress { progress(mut ui, b, height - 143.0, width) }
+    icon(22.0, height - 46.0, 26.0, "gearshape", 16.0, t.sub, MEDIUM)
+    text(55.0, height - 43.0, width - 102.0, "Settings", 14.0, t.text, MEDIUM)
+    hit(mut ui, rect(11.0, height - 53.0, width - 66.0, 39.0), "Settings", .Settings, 13.0)
+    icon_button(mut ui, width - 49.0, height - 51.0, 34.0, "questionmark.circle", "Keyboard shortcuts", t.sub, .Shortcuts, 15.0)
+    Mac.end()
+}
+
+priv fn toolbar(mut ui: UI, app: App, x: f64, found: u64) needs { Mac } {
+    let t = ui.theme
+    let space = ui.w - x - 24.0
+    let search_w = std.num.clamp(space - 586.0, 154.0, 240.0)
+    let controls = ui.w - 360.0 - search_w
+    let planner = app.prefs.layout == .Planner
+    let searching = !app.query.trim_view().is_empty()
+    let title = if planner { "Planner" } else if searching { "Search" } else { scope_title(app.store.board, app.scope) }
+    let y = 44.0
+    let warning = app.store.archive_issue.is_some() || app.planner.failed || app.planner.separated
+    let title_w = controls - x - (if warning { 56.0 } else { 16.0 })
+    if warning {
+        icon_button(mut ui, controls - 45.0, y + 2.0, 36.0, "exclamationmark.triangle.fill",
+            if app.store.archive_issue.is_some() { "Markdown archive needs attention. Click to retry." } else { "Check Calendar" },
+            tint(t, .Orange), if app.store.archive_issue.is_some() { .RefreshArchive } else { .Plan(.Settings) }, 18.0)
+    }
+    let titled_list = app.scope is .List(_) && !searching && !planner
+    let label_w = if titled_list { title_w - 41.0 } else { title_w }
+    text(x + 3.0, 28.0, label_w, title, 32.0, t.text, BOLD)
+    text(x + 4.0, 74.0, title_w, app.date, 14.0, t.sub, MEDIUM)
+
+    Mac.glass(rect(controls, y, search_w, 40.0), 20.0, 0, 0)
+    icon(10.0, 8.0, 24.0, "magnifyingglass", 14.0, t.sub, SEMI)
+    Mac.input(rect(36.0, 10.0, search_w - 82.0, 22.0), "search", app.query, "Search",
+        .{ size: 14.0, color: t.text }, bind(mut ui, .Query), found)
+    if app.query.is_empty() {
+        text(search_w - 46.0, 12.0, 30.0, "⌘F", 12.0, t.sub, MEDIUM, RIGHT)
+        hit(mut ui, rect(search_w - 46.0, 0.0, 46.0, 40.0), "Search all tasks", .Search)
+    } else {
+        icon_button(mut ui, search_w - 35.0, 5.0, 30.0, "xmark.circle.fill", "Clear search", t.sub, .Clear, 14.0)
+    }
+    Mac.end()
+
+    Mac.glass(rect(ui.w - 348.0, y, 40.0, 40.0), 20.0, 0, 1)
+    let agenda = app.editor is .Week
+    if agenda { fill(rect(3.0, 3.0, 34.0, 34.0), 17.0, t.selected) }
+    icon_button(mut ui, 0.0, 0.0, 40.0, "calendar.day.timeline.left",
+        if agenda { "Hide week" } else { "Show week" }, if agenda { t.accent } else { t.sub }, .Plan(.Week), 17.0)
+    Mac.end()
+    Mac.glass(rect(ui.w - 296.0, y, 136.0, 40.0), 20.0, 0, 0)
+    let selected = if planner { 90.0 } else if list_mode(app) { 47.0 } else { 4.0 }
+    fill(rect(selected, 4.0, 41.0, 32.0), 16.0, t.selected)
+    icon(5.0, 0.0, 40.0, "rectangle.split.3x1", 16.0, if selected < 10.0 { t.accent } else { t.sub }, SEMI)
+    icon(47.0, 0.0, 40.0, "list.bullet", 16.0, if selected == 47.0 { t.accent } else { t.sub }, SEMI)
+    icon(90.0, 0.0, 40.0, "calendar", 16.0, if planner { t.accent } else { t.sub }, SEMI)
+    hit(mut ui, rect(4.0, 4.0, 41.0, 32.0), "Board view", .Layout(.Board), 16.0)
+    hit(mut ui, rect(47.0, 4.0, 41.0, 32.0), "List view", .Layout(.List), 16.0)
+    hit(mut ui, rect(90.0, 4.0, 41.0, 32.0), "Calendar planner", .Layout(.Planner), 16.0)
+    Mac.end()
+
+    Mac.glass(rect(ui.w - 148.0, y, 124.0, 40.0), 20.0, 0x076deaff, 1)
+    icon(12.0, 8.0, 24.0, "plus", 14.0, 0xffffffff, SEMI)
+    text(41.0, 10.0, 76.0, "New Task", 14.0, 0xffffffff, SEMI)
+    hit(mut ui, rect(0.0, 0.0, 124.0, 40.0), "New task (⌘N)", .Add(.Today), 20.0)
+    Mac.end()
+    if app.scope is .List(id) && titled_list {
+        let measured = Mac.measure(title, .{ size: 32.0, color: t.text, weight: BOLD })
+        let edit_x = x + std.num.min(measured + 4.0, label_w) + 8.0
+        icon_button(mut ui, edit_x, 34.0, 30.0, "pencil", "Edit list", t.sub, .EditList(id), 15.0)
+    }
+}

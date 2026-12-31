@@ -1,0 +1,71 @@
+namespace today
+
+// The surrounding panel already supplies the glass. Nesting another glass
+// effect here washes out the primary button against the light material.
+priv fn group_button(mut ui: UI, r: Rect, label: str, action: Intent, primary: bool = false) needs { Mac } {
+    let t = ui.theme
+    fill(r, 18.0, if primary { 0x0665d7ff } else { t.control })
+    text(r.x + 3.0, r.y + 9.0, r.w - 6.0, label, 13.5, if primary { 0xffffffff } else { t.text }, SEMI, CENTER)
+    hit(mut ui, r, label, action, 18.0)
+}
+
+priv fn group_actions(mut ui: UI, x: f64, y: f64, w: f64, reopen: bool) needs { Mac } {
+    let extra = (w - 280.0) / 3.0
+    let done = 102.0 + extra
+    let lane = 65.0 + extra
+    let list = 55.0 + extra
+    group_button(mut ui, rect(x, y, done, 36.0), if reopen { "Reopen" } else { "Mark done" },
+        .ApplyToSelection(.Status(!reopen)), true)
+    group_button(mut ui, rect(x + done + 8.0, y, lane, 36.0), "Move…", .ChooseGroupLane)
+    group_button(mut ui, rect(x + done + lane + 16.0, y, list, 36.0), "List…", .ChooseGroupList)
+    icon_button(mut ui, x + w - 34.0, y + 1.0, 34.0, "trash", "Delete selected tasks",
+        tint(ui.theme, .Coral), .ApplyToSelection(.Delete), 15.0)
+}
+
+priv fn selection_controls(mut ui: UI, app: App, group: Selection, w: f64) needs { Mac } {
+    let t = ui.theme
+    let b = app.store.board
+    let positions = task_positions(b)
+    let count = group.ids.len()
+    let done = 0u64
+    for id in group.ids {
+        if positions.get_cloned(id.raw) is .Some(i) && b.tasks[i].done { done += 1 }
+    }
+    // A sheet would prevent adding more cards to the selection in a narrow window.
+    if !app.docked {
+        Mac.glass(rect((ui.w - 620.0) / 2.0, ui.h - 80.0, 620.0, 62.0), 24.0, 0, 0)
+        fill(rect(0.0, 0.0, 620.0, 62.0), 24.0, t.surface)
+        text(21.0, 20.0, 148.0, "$count selected", 15.0, t.text, SEMI)
+        group_actions(mut ui, 172.0, 13.0, 380.0, done == count)
+        icon_button(mut ui, 572.0, 14.0, 34.0, "xmark", "Clear selection", t.sub, .Dismiss, 13.0)
+        Mac.end()
+        return
+    }
+    let h = begin_details(mut ui, w, 0)
+    text(22.0, 20.0, w - 78.0, "$count selected", 22.0, t.text, BOLD)
+    text(22.0, 52.0, w - 44.0, "${count - done} open  ·  $done done", 13.5, t.sub)
+    icon_button(mut ui, w - 48.0, 14.0, 34.0, "xmark", "Clear selection", t.sub, .Dismiss, 13.0)
+    group_actions(mut ui, 20.0, 88.0, w - 40.0, done == count)
+    fill(rect(20.0, 142.0, w - 40.0, 1.0), 0.0, t.rule)
+    let viewport = h - 206.0
+    let height = count.to_f64() * 62.0
+    let inner = Mac.scroll(rect(12.0, 151.0, w - 24.0, viewport), height)
+    let offset = Mac.scroll_height(height)
+    let first = std.num.max(0.0, (offset - 240.0) / 62.0).to_u64()
+    let end = std.num.min(count, first + (viewport / 62.0).to_u64() + 10)
+    for i in first..end {
+        let id = group.ids[i]
+        let .Some(index) = positions.get_cloned(id.raw) else { continue }
+        let task = b.tasks[index]
+        let y = i.to_f64() * 62.0
+        icon(3.0, y + 4.0, 27.0, if task.done { "checkmark.circle.fill" } else { lane_icon(task.lane) },
+            14.0, if task.done { tint(t, .Green) } else { tint(t, lane_color(task.lane)) }, MEDIUM)
+        text(37.0, y + 8.0, inner - 78.0, task.title, 14.0, t.text, MEDIUM, if task.done { STRIKE } else { 0 })
+        text(37.0, y + 30.0, inner - 78.0, "${lane_name(task.lane)}  ·  ${list_name(b, task.list)}", 12.5, t.sub)
+        hit(mut ui, rect(0.0, y, inner - 39.0, 55.0), "Open ${task.title}", .Open(id))
+        icon_button(mut ui, inner - 35.0, y + 12.0, 30.0, "minus.circle", "Deselect ${task.title}", t.faint, .Pick(id), 15.0)
+    }
+    Mac.end()
+    text(20.0, h - 38.0, w - 40.0, "⌘-click to toggle  ·  Shift-click for a range", 12.0, t.sub, MEDIUM, CENTER)
+    Mac.end()
+}

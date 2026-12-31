@@ -1,0 +1,165 @@
+namespace today
+
+priv fn block_control(mut ui: UI, r: Rect, label: str, action: Intent, active: bool) needs { Mac } {
+    let t = ui.theme
+    fill(r, 11.0, if active { t.accent } else { t.control })
+    text(r.x + 3.0, r.y + 8.0, r.w - 6.0, label, 13.0, if active && !t.dark { 0xffffffff }
+        else if active { 0x0c2442ff } else { t.text }, SEMI, CENTER)
+    hit(mut ui, r, label, action)
+}
+
+priv fn destination_button(mut ui: UI, y: f64, feed: CalendarFeed, id: str) needs { Mac } {
+    let t = ui.theme
+    fill(rect(28.0, y, 452.0, 39.0), 12.0, t.control)
+    icon(38.0, y + 7.0, 25.0, if id.is_empty() { "internaldrive" } else { "calendar" }, 15.0, t.accent)
+    text(71.0, y + 10.0, 356.0, calendar_name(feed, id), 14.0, t.text, MEDIUM)
+    icon(446.0, y + 8.0, 23.0, "chevron.up.chevron.down", 11.0, t.sub, MEDIUM)
+    hit(mut ui, rect(28.0, y, 452.0, 39.0), "Choose destination calendar", .Plan(.Destination))
+}
+
+priv fn block_fields(mut ui: UI, app: App, d: BlockDraft) needs { Mac } {
+    let t = ui.theme
+    let fresh = d.id.is_none()
+    let existing = d.id is .Some(id) && task_index(app.store.board, id) is .Some(i) && app.store.board.tasks[i].block.is_some()
+    let header = if fresh { "New time block" } else if existing { "Edit time block" } else { "Schedule task" }
+    sheet_header(mut ui, 508.0, header)
+    if d.id is .Some(id) {
+        text(29.0, 74.0, 403.0, d.title, 17.0, t.text, SEMI)
+        icon_button(mut ui, 445.0, 66.0, 33.0, "arrow.up.right", "Open task details", t.accent, .Plan(.ViewTask(id)), 14.0)
+    } else {
+        fill(rect(28.0, 64.0, 452.0, 43.0), 13.0, t.control)
+        Mac.input(rect(42.0, 73.0, 424.0, 27.0), "block-title", d.title, "Task title",
+            .{ size: 16.0, weight: SEMI, color: t.text }, bind(mut ui, .Plan(.Title)), bind(mut ui, .Plan(.Submit)))
+    }
+    text(29.0, 126.0, 128.0, "Date", 13.0, t.sub, SEMI)
+    text(235.0, 126.0, 93.0, "Start", 13.0, t.sub, SEMI)
+    text(368.0, 126.0, 112.0, "Minutes", 13.0, t.sub, SEMI)
+    fill(rect(28.0, 148.0, 192.0, 40.0), 12.0, t.control)
+    icon_button(mut ui, 30.0, 152.0, 32.0, "chevron.left", "Previous day", t.sub, .Plan(.ChangeDay(false)), 12.0)
+    Mac.input(rect(65.0, 157.0, 116.0, 24.0), "block-date", d.date, "Block date",
+        .{ size: 14.0, color: t.text, flags: MONO }, bind(mut ui, .Plan(.Date)), bind(mut ui, .Plan(.Submit)))
+    icon_button(mut ui, 185.0, 152.0, 32.0, "chevron.right", "Next day", t.sub, .Plan(.ChangeDay(true)), 12.0)
+    fill(rect(233.0, 148.0, 119.0, 40.0), 12.0, t.control)
+    icon(242.0, 156.0, 23.0, "clock", 14.0, t.sub)
+    Mac.input(rect(273.0, 157.0, 70.0, 24.0), "block-time", d.time, "Block start",
+        .{ size: 14.5, color: t.text, flags: MONO }, bind(mut ui, .Plan(.Time)), bind(mut ui, .Plan(.Submit)))
+    fill(rect(365.0, 148.0, 115.0, 40.0), 12.0, t.control)
+    Mac.input(rect(379.0, 157.0, 90.0, 24.0), "block-length", d.duration, "Block minutes",
+        .{ size: 14.5, color: t.text, flags: MONO }, bind(mut ui, .Plan(.Duration)), bind(mut ui, .Plan(.Submit)))
+    let minutes = std.num.parse_u64(d.duration) ?? 0u64
+    let presets = [15u64,30,60,90,120]
+    for i in 0..presets.len() {
+        let amount = presets[i]
+        block_control(mut ui, rect(28.0 + i.to_f64() * 69.0, 201.0, 62.0, 34.0),
+            duration_label(amount), .Plan(.Length(amount)), minutes == amount)
+    }
+    block_control(mut ui, rect(373.0, 201.0, 107.0, 34.0), "Next free", .Plan(.Suggest), false)
+    text(29.0, 255.0, 300.0, "Calendar", 13.0, t.sub, SEMI)
+    destination_button(mut ui, 277.0, app.planner.feed, d.destination)
+    if !app.error.is_empty() {
+        text(29.0, 333.0, 447.0, app.error, 13.0, tint(t, .Coral), MEDIUM, WRAP)
+    } else if draft_slot(d) is .Some(start) && minutes > 0 && minutes <= DAY && start % DAY + minutes <= DAY {
+        let day = start / DAY
+        let lane = lane_name(block_lane(start, app.planner.now / DAY))
+        let label = "${short_day(day)}, ${short_month(day)} ${date_for(day).day.to_u64()}   ·   ${clock_text(start)} – ${end_text(start, minutes)}   ·   $lane"
+        text(29.0, 334.0, 450.0, label, 13.0, t.sub, MEDIUM)
+        if planner_slots(app.store.board, app.planner, day, 1).any({ slot =>
+            slot.busy && slot.start < start + minutes && slot.end > start &&
+                !(slot.source is .Task(tid) && d.id == .Some(tid))
+        }) {
+            text(29.0, 356.0, 450.0, "Overlaps another event", 12.5, tint(t, .Orange), SEMI)
+        }
+    }
+    if existing {
+        icon(27.0, 401.0, 24.0, "calendar.badge.minus", 15.0, tint(t, .Coral))
+        text(56.0, 403.0, 139.0, "Remove block", 13.0, tint(t, .Coral), MEDIUM)
+        hit(mut ui, rect(19.0, 395.0, 162.0, 36.0), "Remove block", .Plan(.Remove))
+    }
+    button(mut ui, rect(249.0, 395.0, 94.0, 36.0), "Cancel", .Plan(.Close))
+    button(mut ui, rect(352.0, 395.0, 128.0, 36.0), if existing { "Save changes" } else { "Schedule" }, .Plan(.Submit), true)
+}
+
+priv fn schedule_sheet(mut ui: UI, app: App, draft: BlockDraft) needs { Mac } {
+    Mac.sheet(508.0, 455.0)
+    block_fields(mut ui, app, draft)
+    Mac.end()
+}
+
+priv fn calendar_settings_fields(mut ui: UI, app: App) needs { Mac } {
+    let t = ui.theme
+    let p = app.planner
+    sheet_header(mut ui, 508.0, "Calendar settings")
+    let connected = p.options.connected
+    let ready = connected && p.feed.status == "ready"
+    let locked = connected && (p.feed.status == "denied" || p.feed.status == "restricted")
+    let status = if !connected { "Plan locally or connect macOS Calendar to see events and publish time blocks." }
+        else if locked { "Allow full Calendar access in System Settings to see meetings and edit your time blocks." }
+        else if p.waiting { "Refreshing calendars…" }
+        else if p.feed.status == "error" { "Couldn’t read calendar events. Try refreshing." }
+        else if !ready { "Calendar access is unavailable. Try reconnecting." }
+        else if p.failed { p.notice.clone() }
+        else if p.separated { "The same block changed in both apps. The task time and Calendar event are now separate." }
+        else { "Choose which calendars to show and where to save new time blocks." }
+    text(29.0, 65.0, 445.0, status, 13.5, if p.failed || locked { tint(t, .Coral) } else { t.sub }, 0.0, WRAP)
+    if !connected {
+        button(mut ui, rect(28.0, 112.0, 239.0, 35.0), "Connect macOS Calendar", .Plan(.Connect), true)
+    } else {
+        button(mut ui, rect(28.0, 112.0, 144.0, 35.0), "Disconnect", .Plan(.Disconnect))
+        button(mut ui, rect(180.0, 112.0, 103.0, 35.0), "Refresh", .Plan(.Reload))
+        if locked { button(mut ui, rect(292.0, 112.0, 188.0, 35.0), "System Settings", .Plan(.SystemSettings)) }
+    }
+    text(29.0, 166.0, 410.0, "New time blocks", 13.0, t.sub, SEMI)
+    destination_button(mut ui, 188.0, p.feed, p.options.destination)
+    text(29.0, 244.0, 380.0, "Default duration", 13.0, t.sub, SEMI)
+    let lengths = [30u64, 60, 90, 120]
+    for i in 0..4u64 {
+        let value = lengths[i]
+        block_control(mut ui, rect(28.0 + 115.0 * i.to_f64(), 266.0, 107.0, 34.0),
+            duration_label(value), .Plan(.DefaultLength(value)), p.options.duration == value)
+    }
+    text(29.0, 321.0, 298.0, "Visible calendars", 13.0, t.sub, SEMI)
+    if ready && !p.feed.calendars.is_empty() {
+        text(376.0, 321.0, 101.0, "Show all", 13.0, t.accent, SEMI, RIGHT)
+        hit(mut ui, rect(375.0, 314.0, 105.0, 30.0), "Show all calendars", .Plan(.ShowAll))
+        let height = p.feed.calendars.len().to_f64() * 39.0
+        let inner = Mac.scroll(rect(25.0, 348.0, 458.0, 115.0), height)
+        let _ = Mac.scroll_height(height)
+        for i in 0..p.feed.calendars.len() {
+            let item = p.feed.calendars[i]
+            let y = i.to_f64() * 39.0
+            let visible = !p.options.hidden.contains(item.id)
+            icon(3.0, y + 5.0, 28.0, if visible { "checkmark.square.fill" } else { "square" }, 17.0, item.color)
+            text(37.0, y + 10.0, inner - 196.0, item.title, 13.0, t.text, MEDIUM)
+            text(inner - 151.0, y + 11.0, 139.0, item.account, 12.0, t.sub, MEDIUM, RIGHT)
+            hit(mut ui, rect(0.0, y, inner, 38.0), "Toggle calendar ${item.title}", .Plan(.ToggleCalendar(i)))
+        }
+        Mac.end()
+    } else {
+        fill(rect(28.0, 351.0, 452.0, 93.0), 16.0, t.control)
+        icon(43.0, 376.0, 38.0, "calendar", 22.0, t.accent)
+        text(94.0, 366.0, 367.0, "Today MD only", 14.0, t.text, SEMI)
+        let description = if ready { "No calendars available. Add one in the Calendar app and refresh." }
+            else { "Local time blocks stay in your workspace and Markdown files." }
+        text(94.0, 391.0, 360.0, description, 13.0, t.sub, 0.0, WRAP)
+    }
+}
+
+priv fn calendar_settings_sheet(mut ui: UI, app: App) needs { Mac } {
+    Mac.sheet(508.0, 484.0)
+    calendar_settings_fields(mut ui, app)
+    Mac.end()
+}
+
+priv fn appointment_sheet(mut ui: UI, app: App, item: Appointment) needs { Mac } {
+    let t = ui.theme
+    Mac.sheet(508.0, 331.0)
+    sheet_header(mut ui, 508.0, "Calendar event")
+    text(29.0, 69.0, 448.0, item.title, 18.0, t.text, SEMI, WRAP)
+    let when = if item.all_day { "All day" } else { "${clock_text(item.start)} – ${clock_text(item.end)}" }
+    text(29.0, 127.0, 444.0, "${iso_day(item.start / DAY)}   ·   $when", 14.0, t.sub, MEDIUM)
+    text(29.0, 159.0, 444.0, calendar_name(app.planner.feed, item.calendar), 14.0, t.accent, MEDIUM)
+    text(29.0, 191.0, 444.0, item.location, 13.0, t.sub, 0.0, WRAP)
+    if !item.url.is_empty() { button(mut ui, rect(28.0, 266.0, 155.0, 36.0), "Open event link", .Plan(.OpenLink)) }
+    button(mut ui, rect(365.0, 266.0, 112.0, 36.0), "Done", .Plan(.Close), true)
+    Mac.end()
+}

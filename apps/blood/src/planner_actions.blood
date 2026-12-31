@@ -1,0 +1,403 @@
+namespace today
+
+priv fn calendar_path(store: Store) -> str {
+    std.path.join(workspace_folder(store.path), "calendar-settings.json")
+}
+
+priv fn calendar_options(store: Store) -> CalendarOptions needs { std.sys.Fs } {
+    let .Ok(raw) = try read_file(calendar_path(store)) else { return CalendarOptions {} }
+    let .Ok(opts) = try std.json.decode<CalendarOptions>(raw) else { return CalendarOptions {} }
+    if opts.duration != 30 && opts.duration != 60 && opts.duration != 90 && opts.duration != 120 {
+        opts.duration = 60
+    }
+    move opts
+}
+
+priv fn set_calendar_options(mut app: App, move options: CalendarOptions) needs { std.sys.Fs } fails { StoreError } {
+    save(calendar_path(app.store), std.json.encode(options))?
+    app.planner.options = move options
+}
+
+priv fn clock_update(mut p: Planner, now: u64) {
+    let old = p.now / DAY
+    let current = now / DAY
+    if old != current {
+        if p.week == 0 || p.week == monday(old) { p.week = monday(current) }
+        if p.agenda == 0 || p.agenda == old { p.agenda = current }
+        p.needs_events = true
+        p.align_needed = true
+    }
+    p.now = now
+}
+
+priv fn calendar_back(app: App) -> CalendarReturn {
+    match app.editor {
+        .Task(e) => .Task(e.draft.id)
+        .Week => .Week
+        .Settings => .Settings
+        _ => .Board
+    }
+}
+
+priv fn exit_calendar_sheet(mut app: App) {
+    if app.editor is .CalendarSettings { app.planner.separated = false }
+    app.planner.inspect_day = 0
+    dismiss(mut app)
+    match app.planner.back {
+        .Week => app.editor = .Week
+        .Settings => app.editor = .Settings
+        .Task(id) => if task_index(app.store.board, id) is .Some(i) {
+            app.editor = .Task(task_editor(app.store.board.tasks[i].clone(), .Details))
+        }
+        .Board => {}
+    }
+    app.planner.back = .Board
+}
+
+priv fn inspect_date(mut p: Planner, day: u64) {
+    if !p.options.connected || day == p.inspect_day { return }
+    p.inspect_day = day
+    if day < p.now / DAY || day > p.now / DAY + 7 { p.needs_events = true }
+}
+
+priv fn show_time(mut p: Planner, start: u64) {
+    let day = start / DAY
+    if p.week != monday(day) {
+        p.week = monday(day)
+        p.needs_events = true
+    }
+    if day < p.agenda || day >= p.agenda + 7 {
+        p.agenda = day
+        p.needs_events = true
+    }
+    let minute = start % DAY
+    p.scroll = .Some(if minute > 82 { minute - 82 } else { 0u64 })
+}
+
+priv fn offer_time(mut app: App, id: Option<TaskId>, clicked: u64) fails { EditError } {
+    let p = app.planner
+    let duration = p.options.duration
+    let target = p.options.destination.clone()
+    let start = clicked
+    let title = ""
+    if id is .Some(task) {
+        let .Some(i) = task_index(app.store.board, task) else { fail .Missing }
+        let t = app.store.board.tasks[i]
+        title = t.title.clone()
+        if t.block is .Some(block) {
+            duration = block.minutes
+            start = block.start
+            target = block.calendar.clone()
+        }
+    }
+    if start == 0 {
+        let first = if app.prefs.layout == .Planner { p.week } else if app.editor is .Week { p.agenda } else { p.now / DAY }
+        let earliest = std.num.max(p.now + 1, first * DAY)
+        start = available_time(app.store.board, p, id, earliest, duration, 14) ?? ((earliest / DAY + 1) * DAY + 540)
+    }
+    let draft = BlockDraft { id, title, date: iso_day(start / DAY), time: clock_text(start),
+        duration: "$duration", destination: target }
+    app.planner.back = calendar_back(app)
+    inspect_date(mut app.planner, start / DAY)
+    app.error = ""
+    app.focus = if id.is_none() { "block-title" } else { "window" }
+    app.editor = .Schedule(move draft)
+}
+
+priv fn move_draft(mut app: App, action: PlanAction, move value: str) fails { EditError } {
+    let .Schedule(old) = app.editor else { fail .Missing }
+    let draft = old.clone()
+    app.error = ""
+    match action {
+        .Title => draft.title = move value
+        .Time => draft.time = move value
+        .Date => draft.date = move value
+        .Duration => draft.duration = move value
+        .Length(minutes) => draft.duration = "$minutes"
+        .ChangeDay(forward) => {
+            let today = app.planner.now / DAY
+            let day = parse_day(draft.date) ?? today
+            draft.date = iso_day(std.num.clamp(if forward { day + 1 } else { day - 1 }, FIRST_DAY, LAST_DAY))
+        }
+        .Suggest => {
+            if app.planner.waiting { app.error = "Waiting for Calendar. Try Next free again in a moment."; return }
+            let minutes = std.num.parse_u64(draft.duration) ?? 0u64
+            let earliest = std.num.max(app.planner.now + 1, draft_slot(draft) ?? app.planner.now)
+            let .Some(next) = available_time(app.store.board, app.planner, draft.id, earliest, minutes, 14) else {
+                app.error = "No free time between 08:00 and 20:00 in the next 14 days."
+                return
+            }
+            draft.date = iso_day(next / DAY)
+            draft.time = clock_text(next)
+        }
+        _ => fail .Invalid
+    }
+    if parse_day(draft.date) is .Some(day) { inspect_date(mut app.planner, day) }
+    app.editor = .Schedule(move draft)
+}
+
+priv fn calendar_destination(app: App, choice: u64) -> str fails { EditError } {
+    if choice == 0 { return "" }
+    if choice > app.planner.feed.calendars.len() { fail .Missing }
+    let calendar = app.planner.feed.calendars[choice - 1]
+    if !calendar.writable { fail .Invalid }
+    calendar.id.clone()
+}
+
+priv fn plan_block(app: App, id: Option<TaskId>, start: u64, minutes: u64, calendar: str) -> TimeBlock
+    needs { Mac } fails { EditError } {
+    let block = TimeBlock { start, minutes }
+    if !valid_block(block) { fail .Invalid }
+    if calendar.is_empty() { return move block }
+    block.calendar = calendar.clone()
+    if id is .Some(task) && task_index(app.store.board, task) is .Some(i) &&
+        app.store.board.tasks[i].block is .Some(previous) && previous.calendar == calendar {
+        block.key = previous.key.clone()
+        if !app.planner.options.connected { return move block }
+    }
+    let .Some(index) = source_index(app.planner.feed, calendar) else { fail .Missing }
+    if !app.planner.feed.calendars[index].writable { fail .Invalid }
+    if block.key.is_empty() { block.key = payload(Mac.uuid()) }
+    if block.key.is_empty() { fail .Invalid }
+    move block
+}
+
+priv fn save_block_draft(mut app: App) needs { Mac, std.sys.Fs } fails { EditError, StoreError } {
+    let .Schedule(d) = app.editor else { fail .Missing }
+    if d.title.trim_view().is_empty() { app.error = "Enter a task title."; return }
+    let .Some(start) = draft_slot(d) else { app.error = "Use YYYY-MM-DD and a 24-hour time such as 09:30."; return }
+    let minutes = std.num.parse_u64(d.duration) ?? 0u64
+    if minutes < STEP || minutes > DAY || start % DAY + minutes > DAY {
+        app.error = "Allow at least 15 minutes and finish by midnight."
+        return
+    }
+    if Mac.valid_time(start, minutes) == 0 {
+        app.error = "That time falls in a clock change. Choose another time."
+        return
+    }
+    let .Ok(block) = try plan_block(app, d.id, start, minutes, d.destination) else {
+        app.error = "Choose an available calendar or Today MD only."
+        return
+    }
+    let today = app.planner.now / DAY
+    if d.id is .Some(id) {
+        apply(mut app.store, .Schedule(id, .Some(move block), today))?
+    } else {
+        let task = new_task(app.store.board, app.scope, block_lane(start, today))
+        task.title = d.title.trim()
+        task.block = .Some(move block)
+        apply(mut app.store, .SaveTask(move task))?
+    }
+    show_time(mut app.planner, start)
+    exit_calendar_sheet(mut app)
+}
+
+priv fn place_task(mut app: App, id: TaskId, start: u64, length: u64) needs { Mac, std.sys.Fs } fails { StoreError, EditError } {
+    let .Some(i) = task_index(app.store.board, id) else { fail .Missing }
+    let task = app.store.board.tasks[i]
+    let duration = if length > 0 { length } else if task.block is .Some(prior) { prior.minutes }
+        else { app.planner.options.duration }
+    if duration > DAY || start / DAY < FIRST_DAY || start / DAY > LAST_DAY { fail .Invalid }
+    let at = std.num.min(start, (start / DAY + 1) * DAY - duration)
+    if Mac.valid_time(at, duration) == 0 {
+        offer_time(mut app, .Some(id), at)?
+        app.error = "That time falls in a clock change. Choose another time."
+        return
+    }
+    let target = if task.block is .Some(previous) { previous.calendar.clone() } else { app.planner.options.destination.clone() }
+    let .Ok(block) = try plan_block(app, .Some(id), at, duration, target) else {
+        app.planner.failed = true
+        app.planner.notice = "Calendar unavailable. Choose a destination in Calendar settings."
+        return
+    }
+    let today = app.planner.now / DAY
+    apply(mut app.store, .Schedule(id, .Some(move block), today))?
+    if app.editor is .Group(_) { dismiss(mut app) }
+    app.planner.failed = false
+    app.planner.notice = ""
+}
+
+priv fn drop_time(mut app: App, id: TaskId, day: u64, raw: str) needs { Mac, std.sys.Fs } fails { StoreError, EditError } {
+    if day == 0 {
+        let start = std.num.parse_u64(raw) ?? 0u64
+        place_task(mut app, id, start, 0)?
+        return
+    }
+    let .Some(i) = task_index(app.store.board, id) else { fail .Missing }
+    let minutes = if app.store.board.tasks[i].block is .Some(block) { block.minutes } else { app.planner.options.duration }
+    let earliest = if day == app.planner.now / DAY { app.planner.now + 1 } else { day * DAY }
+    if available_time(app.store.board, app.planner, .Some(id), earliest, minutes, 1) is .Some(start) {
+        place_task(mut app, id, start, minutes)?
+    } else {
+        offer_time(mut app, .Some(id), 0)?
+        if app.editor is .Schedule(entry) {
+            let d = entry.clone()
+            d.date = iso_day(day)
+            d.time = "09:00"
+            app.editor = .Schedule(move d)
+        }
+        app.error = "No free daytime slot. Pick a time to overlap another event."
+    }
+}
+
+priv fn change_calendar(mut app: App, action: PlanAction, source: u64, move value: str)
+    needs { Mac, std.sys.Fs } fails { StoreError, EditError } {
+    match action {
+        .Week => {
+            if app.editor is .Week { dismiss(mut app); return }
+            let today = app.planner.now / DAY
+            let anchor = if app.prefs.layout == .Planner && app.planner.week != monday(today) {
+                app.planner.week
+            } else { today }
+            dismiss(mut app)
+            if app.prefs.layout == .Planner { change_prefs(mut app, Preferences { layout: .Board, ..app.prefs })? }
+            app.planner.agenda = anchor
+            app.planner.needs_events = true
+            app.editor = .Week
+        }
+        .Shelf => {
+            if app.editor is .Group(_) { dismiss(mut app) }
+            app.planner.shelf = !app.planner.shelf
+        }
+        .Fold(lane) => {
+            if app.editor is .Group(_) { dismiss(mut app) }
+            app.planner.folded = set_expanded(app.planner.folded, lane, !expanded(app.planner.folded, lane))
+        }
+        .Shift(forward) => {
+            let side = app.editor is .Week
+            let current = if side { app.planner.agenda } else { app.planner.week }
+            let next = if forward { current + 7 } else { std.num.max(7u64, current) - 7 }
+            if next + 6 < FIRST_DAY || next > LAST_DAY { return }
+            if side { app.planner.agenda = next } else { app.planner.week = next }
+            app.planner.needs_events = true
+        }
+        .Reset => {
+            app.planner.week = monday(app.planner.now / DAY)
+            app.planner.agenda = app.planner.now / DAY
+            let minute = app.planner.now % DAY
+            app.planner.scroll = .Some(if minute > 128 { minute - 128 } else { 0u64 })
+            app.planner.needs_events = true
+        }
+        .Edit(id) => offer_time(mut app, .Some(id), 0)?
+        .New(start) => offer_time(mut app, .None, if source > 0 { source } else { start })?
+        .Submit => save_block_draft(mut app)?
+        .Close => exit_calendar_sheet(mut app)
+        .Title | .Date | .Time | .Duration | .Length(_) | .Suggest | .ChangeDay(_) =>
+            move_draft(mut app, action, move value)?
+        .Remove => {
+            let .Schedule(d) = app.editor else { fail .Missing }
+            let .Some(id) = d.id else { fail .Missing }
+            if Mac.alert("Remove this time block?", "The task and its notes will stay in Today MD.", "Remove Block") == 0 { return }
+            let today = app.planner.now / DAY
+            apply(mut app.store, .Schedule(id, .None, today))?
+            exit_calendar_sheet(mut app)
+        }
+        .Adjust(id) => {
+            let duration = std.num.parse_u64(value) ?? 0u64
+            if duration < STEP { fail .Invalid }
+            place_task(mut app, id, source, duration)?
+        }
+        .Drop(day) => drop_time(mut app, .{ raw: source }, day, value)?
+        .ReadEvent(index) => {
+            if index >= app.planner.feed.events.len() { fail .Missing }
+            app.planner.back = calendar_back(app)
+            app.editor = .Appointment(app.planner.feed.events[index].clone())
+        }
+        .OpenLink => {
+            let .Appointment(event) = app.editor else { fail .Missing }
+            Mac.meeting_link(event.url)
+        }
+        .ViewTask(id) => {
+            let .Some(i) = task_index(app.store.board, id) else { fail .Missing }
+            app.editor = .Task(task_editor(app.store.board.tasks[i].clone(), .Details))
+            app.focus = "window"
+            app.error = ""
+        }
+        .Jump(id) => {
+            let .Some(i) = task_index(app.store.board, id) else { fail .Missing }
+            let .Some(block) = app.store.board.tasks[i].block else { fail .Missing }
+            show_time(mut app.planner, block.start)
+        }
+        .ScheduleNext(id) => {
+            let duration = app.planner.options.duration
+            let next = available_time(app.store.board, app.planner, .Some(id), app.planner.now + 1, duration, 14)
+            if next is .Some(time) {
+                place_task(mut app, id, time, duration)?
+                show_time(mut app.planner, time)
+            } else { offer_time(mut app, .Some(id), 0)? }
+        }
+        .Settings => {
+            app.planner.back = calendar_back(app)
+            app.planner.needs_events = true
+            app.editor = .CalendarSettings
+            app.error = ""
+        }
+        .Choose(choice) => {
+            let destination = calendar_destination(app, choice)?
+            if app.editor is .Schedule(entry) {
+                app.editor = .Schedule(BlockDraft { destination, ..entry.clone() })
+                app.error = ""
+            } else {
+                let opts = app.planner.options.clone()
+                opts.destination = move destination
+                set_calendar_options(mut app, move opts)?
+            }
+        }
+        .DefaultLength(minutes) => {
+            if minutes != 30 && minutes != 60 && minutes != 90 && minutes != 120 { fail .Invalid }
+            let opts = app.planner.options.clone()
+            opts.duration = minutes
+            set_calendar_options(mut app, move opts)?
+        }
+        .ToggleCalendar(i) => {
+            if i >= app.planner.feed.calendars.len() { fail .Missing }
+            let id = app.planner.feed.calendars[i].id.clone()
+            let opts = app.planner.options.clone()
+            if opts.hidden.contains(id) { opts.hidden.retain { hidden => hidden != id } }
+            else { opts.hidden.push(id) }
+            set_calendar_options(mut app, move opts)?
+        }
+        .ShowAll => {
+            let opts = app.planner.options.clone()
+            opts.hidden.clear()
+            set_calendar_options(mut app, move opts)?
+        }
+        .Tick => {
+            clock_update(mut app.planner, Mac.local_minute())
+        }
+        .Connect => {
+            let opts = app.planner.options.clone()
+            opts.connected = true
+            if opts.owner.is_empty() { opts.owner = payload(Mac.uuid()) }
+            set_calendar_options(mut app, move opts)?
+            app.planner.permission = true
+            app.planner.needs_events = true
+        }
+        .Disconnect => {
+            if !app.planner.links.records.is_empty() && Mac.alert("Disconnect Calendar?",
+                "Existing events will stay in Calendar. Changes to linked blocks, including removals, will sync when you reconnect.",
+                "Disconnect") == 0 { return }
+            let opts = app.planner.options.clone()
+            opts.connected = false
+            opts.destination = ""
+            set_calendar_options(mut app, move opts)?
+            app.planner.feed = CalendarFeed {}
+            app.planner.request += 1
+            app.planner.needs_events = false
+            app.planner.waiting = false
+            app.planner.received = false
+            app.planner.notice = ""
+            app.planner.failed = false
+            Mac.stop_calendar()
+        }
+        .Reload | .Changed => app.planner.needs_events = true
+        .SystemSettings => Mac.calendar_privacy()
+        .Feed => {
+            if !app.planner.options.connected || source != app.planner.request { return }
+            app.planner.waiting = false
+            app.planner.feed = std.json.decode<CalendarFeed>(value) ?? CalendarFeed { status: "error" }
+            app.planner.received = true
+        }
+        .AllDay(_) | .Filter | .Destination => fail .Invalid
+    }
+}

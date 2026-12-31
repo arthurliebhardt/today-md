@@ -1,0 +1,41 @@
+namespace today
+
+priv fn samples() -> Board {
+    let b = empty_board()
+    for p in [
+        Project { id: .{ raw: 1 }, name: "Work", icon: .Case, color: .Blue, sample: true },
+        Project { id: .{ raw: 2 }, name: "Personal", icon: .Person, color: .Orange, sample: true },
+        Project { id: .{ raw: 3 }, name: "Design", icon: .Brush, color: .Purple, sample: true },
+        Project { id: .{ raw: 4 }, name: "Travel", icon: .Plane, color: .Teal, sample: true },
+    ] {
+        b.lists.push(p.clone())
+        b.next_id += 1
+    }
+    sample(mut b, .Today, 3, "Polish the onboarding flow", true, "- [x] Simplify the welcome screen\n- [x] Update illustrations\n- [ ] Check the empty states")
+    sample(mut b, .Today, 1, "Send notes to the team", false, "Include the timeline and a link to the prototype.")
+    sample(mut b, .Today, 2, "Pick up film rolls", false, "")
+    sample(mut b, .Today, 2, "Book a climbing session", false, "")
+    sample(mut b, .Week, 4, "Plan the Kyoto trip", true, "Start with a quiet morning in Arashiyama.\n\n- [x] Compare flights\n- [ ] Find a ryokan\n- [ ] Book train tickets\n- [ ] Save places to eat")
+    sample(mut b, .Week, 1, "Draft the project brief", false, "Share a rough draft with Maya before Thursday.")
+    sample(mut b, .Week, 3, "Organize the icon library", false, "- [ ] Check naming\n- [ ] Archive duplicates")
+    sample(mut b, .Backlog, 2, "Build a standing desk", false, "Measure the alcove by the window first.")
+    sample(mut b, .Backlog, 3, "Refresh my portfolio", false, "- [ ] Pick three projects\n- [ ] Write case studies\n- [ ] Update contact details")
+    sample(mut b, .Backlog, 4, "Explore the Dolomites", false, "")
+    sample(mut b, .Today, 1, "Review the weekly plan", false, "", true)
+    sample(mut b, .Today, 2, "Water the plants", false, "", true)
+    move b
+}
+
+priv fn sample(mut b: Board, lane: Lane, list: u64, title: str, starred: bool, note: str, done: bool = false) {
+    b.tasks.push(Task {
+        id: .{ raw: b.next_id }
+        list: .Some(ListId { raw: list })
+        title: title.clone()
+        lane
+        starred
+        done
+        note: note.clone()
+        sample: true
+    })
+    b.next_id += 1
+}

@@ -1,0 +1,15 @@
+Package {
+    name: "today"
+    src: "src"
+    version: "0.1.0"
+    toolchain: "0.0.25"
+    entry: "today.main"
+    ffi: Ffi {
+        symbols: ["td_*"]
+        macos: Link {
+            c_sources: ["native/appkit.m", "native/capture.m", "native/week.m", "native/calendar.m"]
+            c_flags: ["-fobjc-arc"]
+            frameworks: ["AppKit", "Carbon", "CoreServices", "EventKit", "QuartzCore", "UniformTypeIdentifiers"]
+        }
+    }
+}

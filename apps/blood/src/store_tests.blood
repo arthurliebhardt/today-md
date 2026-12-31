@@ -1,0 +1,169 @@
+namespace today
+
+test "edits and history survive reopening the saved file" {
+    provide { std.sys.MemFs } {
+        let s = open_store("/board.json")?
+        let before = s.board.clone()
+        apply(mut s, .ClearSamples)?
+        assert open_store(s.path)?.board == Board { next_id: before.next_id, ..empty_board() }
+        undo(mut s)?
+        assert open_store(s.path)?.board == before
+        redo(mut s)?
+        assert open_store(s.path)?.board.tasks.is_empty()
+        undo(mut s)?
+        let id = s.board.tasks[0].id
+        apply(mut s, .Complete(id))?
+        assert s.redo.is_empty()
+        assert open_store(s.path)?.board.tasks[0].done
+    }
+}
+
+test "failed writes preserve the board and both history stacks" {
+    provide { std.sys.MemFs } {
+        let s = open_store("/board.json")?
+        apply(mut s, .ClearSamples)?
+        let current = s.board.clone()
+        s.path = "/missing/board.json"
+        assert (try undo(mut s)) is .Err(.Save)
+        assert s.board == current
+        assert s.undo.len() == 1
+        assert s.redo.is_empty()
+        let p = new_list(current)
+        p.name = "New"
+        let result: Option<()> = try apply(mut s, .SaveList(move p))
+        assert result.is_none()
+        assert s.board == current
+        assert open_store("/board.json")?.board == current
+    }
+}
+
+test "a broken file is never reseeded or partially imported" {
+    provide { std.sys.MemFs } {
+        save("/board.json", "{")?
+        assert (try open_store("/board.json")) is .Err(.Format)
+        assert read_file("/board.json")? == "{"
+    }
+    assert (try import_board(r#"{"version":123}"#)) is .Err(.Version)
+    assert (try import_board(r#"{"version":1,"lists":[]}"#)) is .Err(.Format)
+    let b = samples()
+    b.tasks[1].id = b.tasks[0].id
+    assert (try import_board(std.json.encode(b))) is .Err(.Format)
+    let lost = samples()
+    lost.lists.clear()
+    assert (try import_board(std.json.encode(lost))) is .Err(.Format)
+}
+
+test "the Swift example archive imports, exports and reopens without losing Markdown" {
+    provide { std.sys.Host } {
+        let data = read_file("../macos/ExampleBackup/today-md-eport-2026-03-22-0839/today-md-backup-2026-03-22-0839.json")?
+        let b = import_board(data)?
+        assert b.lists.len() == 2
+        assert count_in(b, .All) == 8
+        assert count_in(b, .Today) == 4
+        assert b.lists[0].name == "Private"
+        assert b.tasks[1].title == "Review onboarding polish PR"
+        assert b.tasks[4].lane == .Week
+        assert b.tasks[7].lane == .Backlog
+        assert checklist(b.tasks[0].note).items.len() == 3
+        assert checklist(b.tasks[0].note).done == 1
+        assert import_board(std.json.encode(b))? == b
+    }
+}
+
+test "the importer merges native subtasks and Markdown by occurrence" {
+    let task = ArchivedTask {
+        title: "Test", done: false, lane: "today"
+        note: .Some(ArchivedNote { content: "- [x] One" })
+        subtasks: [
+            ArchivedCheck { title: "ONE", done: true }
+            ArchivedCheck { title: "One", done: false }
+            ArchivedCheck { title: "More", done: true }
+        ]
+    }
+    assert archived_note(task) == "- [x] One\n- [ ] One\n- [x] More"
+}
+
+test "a restore leaves a readable recovery file and can be undone" {
+    provide { std.sys.MemFs } {
+        let s = open_store("/board")?
+        let before = s.board.clone()
+        publish(mut s, empty_board(), .Import)?
+        assert open_store(s.path)?.board.tasks.is_empty()
+        assert import_board(read_file(recovery_path(s))?)? == before
+        undo(mut s)?
+        assert open_store(s.path)?.board == before
+        redo(mut s)?
+        assert s.board.tasks.is_empty()
+    }
+}
+
+test "a failed recovery copy prevents replacement" {
+    provide { std.sys.MemFs } {
+        let s = open_store("/board")?
+        let before = s.board.clone()
+        std.sys.Fs.make_dir_all(recovery_path(s))?
+        assert (try publish(mut s, empty_board(), .Import)) is .Err(.Save)
+        assert s.board == before
+        assert open_store(s.path)?.board == before
+        assert s.undo.is_empty()
+    }
+}
+
+test "external edits block ordinary writes, undo and restore" {
+    provide { std.sys.MemFs } {
+        let s = open_store("/board")?
+        let original = s.board.clone()
+        apply(mut s, .ClearSamples)?
+        let edited = s.board.clone()
+        let outside = std.json.encode(empty_board())
+        save(s.path, outside)?
+        assert (try publish(mut s, original.clone(), .Edit)) is .Err(.Changed)
+        assert (try undo(mut s)) is .Err(.Changed)
+        assert (try publish(mut s, original.clone(), .Import)) is .Err(.Changed)
+        assert s.board == edited
+        assert s.undo.len() == 1
+        assert s.redo.is_empty()
+        assert read_file(s.path)? == outside
+    }
+}
+
+test "history is limited and making a different edit clears redo" {
+    provide { std.sys.MemFs } {
+        let s = open_store("/board")?
+        let id = s.board.tasks[0].id
+        for _ in 0..55u64 {
+            apply(mut s, .Complete(id))?
+        }
+        assert s.undo.len() == 50
+        for _ in 0..55u64 { undo(mut s)? }
+        assert s.redo.len() == 50
+        assert s.undo.is_empty()
+        apply(mut s, .Star(id))?
+        assert s.redo.is_empty()
+    }
+}
+
+test "only one instance may write a workspace on disk" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("today-md-store")?
+        defer std.r#test.TempDir.close(move dir)?
+        let path = dir.join("workspace.json")?
+        let .Some(writer) = std.sys.Fs.try_lock_path(path)? else { fail StoreError.Save }
+        defer std.sys.Fs.Lock.release(move writer)
+        let s = open_store(path)?
+        if std.sys.Fs.try_lock_path(path)? is .Some(second) {
+            std.sys.Fs.Lock.release(move second)
+            assert false
+        }
+        let id = s.board.tasks[0].id
+        apply(mut s, .Complete(id))?
+        assert open_store(path)?.board.tasks[0].done
+    }
+}
+
+test "empty and partial documents cannot replace a workspace" {
+    assert (try decode_board("{}")).is_err()
+    assert (try import_board(r#"{"version":2}"#)).is_err()
+    assert (try decode_board(r#"{"version":2,"next_id":9,"lists":[]}"#)).is_err()
+    assert (try import_board(r#"{"version":2,"next_id":3,"lists":[],"tasks":[{"id":2}]}"#)).is_err()
+}

@@ -1,0 +1,40 @@
+namespace today
+
+priv fn shortcut_sheet(mut ui: UI) needs { Mac } {
+    let w = 544.0
+    let h = std.num.min(ui.h - 72.0, 670.0)
+    Mac.sheet(w, h)
+    sheet_header(mut ui, w, "Keyboard Shortcuts")
+    let t = ui.theme
+    let items: Vec<[str; 2]> = [
+        ["Board and list", ""], ["Focus a lane", "Click its title"], ["Select a range", "Shift-click"],
+        ["Add to or remove from selection", "⌘-click"],
+        ["Select this lane or all results", "⌘A"], ["Mark selected tasks done", "⇧⌘D"],
+        ["Delete selected tasks", "Delete"], ["Create a task in the focused lane", "⌘N"],
+        ["Focus Today or show all lanes", "⇧⌘F"], ["Save an inline task", "Return"],
+        ["Expand inline task", "⌘N"], ["Quick Add from any app", "⇧⌘-"],
+        ["Calendar planner", "⌘3"], ["Week side panel", "⇧⌘W"],
+        ["Previous or next week", "⌘[  /  ⌘]"], ["Go to this week", "⇧⌘T"], ["Schedule open task", "⇧⌘B"],
+        ["Search all tasks", "⌘F"], ["Board or list view", "⌘1  /  ⌘2"], ["Today or all tasks", "⌘T  /  ⌘0"],
+        ["Editing", ""], ["Save task", "⌘S"], ["Save and close", "⌘Return"],
+        ["Open this task in Obsidian", "⇧⌘M"], ["Refresh Markdown archive", "⇧⌘R"],
+        ["Undo or redo", "⌘Z  /  ⇧⌘Z"], ["Go back or close", "Esc"], ["Show keyboard shortcuts", "⌘/"],
+        ["Inside a note", ""], ["Continue a list", "Return"], ["Indent or outdent a list", "Tab  /  ⇧Tab"]
+    ]
+    for item in formatting_commands() { items.push([item.label.clone(), item.shortcut.clone()]) }
+    let content = 34.0 * items.len().to_f64()
+    let inner = Mac.scroll(rect(17.0, 63.0, w - 34.0, h - 82.0), content)
+    let _ = Mac.scroll_height(content)
+    for i in 0..items.len() {
+        let item = items[i]
+        let y = 34.0 * i.to_f64()
+        if item[1].is_empty() {
+            text(11.0, y + 6.0, inner - 22.0, item[0], 15.0, t.accent, SEMI)
+        } else {
+            text(11.0, y + 7.0, inner - 175.0, item[0], 14.0, t.text)
+            text(inner - 156.0, y + 7.0, 143.0, item[1], 13.5, t.sub, SEMI, RIGHT)
+        }
+    }
+    Mac.end()
+    Mac.end()
+}

@@ -60,6 +60,12 @@ enum TodayMdObsidianBridge {
                baseline == document.contentRevision {
                 continue
             }
+            // An atomic export can be newer than the note it mirrors. Do not
+            // turn that file time into a note edit when importing another task.
+            if !isCloudSync, document.baselineRevision == nil,
+               previousContent == document.contentRevision {
+                continue
+            }
             if !isCloudSync, document.baselineRevision == nil, let existingTask,
                let documentUpdatedAt = document.updatedAt,
                let existingUpdatedAt = existingReferenceDate(for: existingTask),
@@ -584,7 +590,7 @@ private struct ContentSnapshot: Codable {
 
 // Only exported task content participates; file times, note timestamps, and JSON
 // ordering are not edits. Dates use JSON's whole-second precision on every Mac.
-struct MarkdownTaskContent {
+struct MarkdownTaskContent: Equatable {
     let taskID: UUID
     let title: String?
     let listID: UUID?

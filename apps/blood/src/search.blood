@@ -1,0 +1,81 @@
+namespace today
+
+// Keep ranges in the original UTF-8. A lowercased copy can have a different
+// byte length, and a decomposed accent can occupy more than one code point.
+priv fn find_word(text: view str, word: view str) -> Option<TextRange> from {} needs { Mac } {
+    if text.is_empty() || word.is_empty() { return .None }
+    if std.text.is_ascii(text) && std.text.is_ascii(word) {
+        let .Ok(at) = try std.text.find_fold_from(text, word, 0) else { return .None }
+        return .Some(.{ start: at, end: at + word.len() })
+    }
+    let found = Mac.find_text(text, word)
+    if found.end > found.start { .Some(found) } else { .None }
+}
+
+// All terms must occur somewhere on the same task. Prefer a title match
+// over one in the body or project, keeping board order within each group.
+priv fn visible(b: Board, scope: Scope, query: str) -> Vec<u64> needs { Mac } {
+    let words = std.text.split_whitespace(query)
+    let rows: Vec<u64> = []
+    let titles: Vec<u64> = []
+    let partial: Vec<u64> = []
+    let body: Vec<u64> = []
+    for i in 0..b.tasks.len() {
+        let task = b.tasks[i]
+        if words.is_empty() {
+            if includes(scope, task) { rows.push(i) }
+            continue
+        }
+        let title_hits = 0u64
+        let matches = for word in words {
+            if find_word(task.title, word).is_some() {
+                title_hits += 1
+            } else if find_word(task.note, word).is_none() && find_word(list_name(b, task.list), word).is_none() {
+                break false
+            }
+        } else { true }
+        if !matches { continue }
+        if title_hits == words.len() {
+            if find_word(task.title, query.trim_view()) is .Some(m) && m.start == 0 { rows.push(i) }
+            else { titles.push(i) }
+        } else if title_hits > 0 { partial.push(i) }
+        else { body.push(i) }
+    }
+    rows.append_move(move titles)
+    rows.append_move(move partial)
+    rows.append_move(move body)
+    move rows
+}
+
+priv fn excerpt(line: view str, hit: TextRange) -> str {
+    let start = hit.start
+    let end = hit.end
+    for _ in 0..32u64 {
+        if start > 0 { start = std.text.prev_grapheme(line, start) }
+        if end < line.len() { end = std.text.next_grapheme(line, end) }
+        if start == 0 && end == line.len() { break }
+    }
+    let left = if start > 0 { "…" } else { "" }
+    let right = if end < line.len() { "…" } else { "" }
+    "$left${line[start..end].trim_view()}$right"
+}
+
+priv fn matching_lines(note: str, words: Vec<str>) -> Vec<str> needs { Mac } {
+    let lines: Vec<str> = []
+    if words.is_empty() || note.is_empty() { return move lines }
+    let start = 0u64
+    while start < note.len() {
+        let end = note.find_from("\n", start) ?? note.len()
+        let line = note[start..end].trim_view()
+        start = end + 1
+        let hit: Option<TextRange> = .None
+        for word in words {
+            if find_word(line, word) is .Some(m) {
+                if hit.is_none() || (hit is .Some(old) && m.start < old.start) { hit = .Some(m) }
+            }
+        }
+        if hit is .Some(found) { lines.push(excerpt(line, found)) }
+        if lines.len() == 3 { break }
+    }
+    move lines
+}

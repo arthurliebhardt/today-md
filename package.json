@@ -5,13 +5,16 @@
   "scripts": {
     "build": "turbo run build",
     "build:landingpage": "turbo run build --filter=@today-md/landingpage",
-    "build:macos": "turbo run build --filter=@today-md/macos",
-    "dev": "turbo run dev",
+    "build:macos": "bash apps/blood/scripts/build.sh",
+    "dev": "turbo run dev --filter=@today-md/blood --filter=@today-md/landingpage",
     "dev:landingpage": "turbo run dev --filter=@today-md/landingpage",
-    "dev:macos": "turbo run dev --filter=@today-md/macos",
+    "dev:macos": "./script/build_and_run.sh",
     "lint": "turbo run lint",
     "test": "turbo run test",
-    "type-check": "turbo run type-check"
+    "type-check": "turbo run type-check",
+    "dev:swift": "turbo run dev --filter=@today-md/macos",
+    "build:swift": "turbo run build --filter=@today-md/macos",
+    "test:macos": "bash apps/blood/scripts/test.sh"
   },
   "devDependencies": {
     "turbo": "^2.9.17"

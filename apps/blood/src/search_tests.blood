@@ -1,0 +1,25 @@
+namespace today
+
+test "search ranks title prefixes and combines title, note and list terms" {
+    provide { Mac } {
+        let b = samples()
+        sample(mut b, .Week, 1, "Meet the team", false, "Kyoto")
+        sample(mut b, .Backlog, 1, "Kyoto guide", false, "Meet in April")
+        assert visible(b, .Inbox, "  kyoto  ") == [13u64, 4, 12]
+        assert visible(b, .All, "kyoto\twork") == [13u64, 12]
+        assert visible(b, .All, "flights travel kyoto") == [4u64]
+        assert visible(b, .Today, "water plants") == [11u64]
+        assert visible(b, .All, "kyoto never-matches").is_empty()
+    }
+}
+
+test "matching lines preserve accents, combining marks, emoji and long words" {
+    provide { Mac } {
+        let lines = matching_lines("☀️ Café\nUnrelated\n- [ ] Call Zoë\nCafé at 7\nCafé overflow", ["cafe", "zoe"])
+        assert lines == ["☀️ Café", "- [ ] Call Zoë", "Café at 7"]
+        let text = "${"🍎".repeat(55)}Résumé${"旅".repeat(55)}"
+        let previews = matching_lines(text, ["resume"])
+        assert previews.len() == 1
+        assert previews[0] == "…${"🍎".repeat(32)}Résumé${"旅".repeat(32)}…"
+    }
+}

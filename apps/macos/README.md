@@ -80,6 +80,8 @@ Each export creates a dated `today-md-eport-{date}` folder containing the JSON b
 
 Every task is mirrored automatically as a Markdown file in `~/Library/Application Support/today-md/Markdown Archive/`. Editing those files updates the app on the next archive reconciliation pass, and new `.md` files created there or inside a sync folder can be imported as tasks.
 
+The local archive and sync folder write only new, missing, or changed Markdown files. Completing a task updates its file. Renaming a list updates the files for tasks in that list. Unchanged files keep their modification times, including when you reopen the app.
+
 New Markdown files without task IDs receive stable identities based on their filenames; the next archive export embeds those IDs in the files. Applying changes from folder sync or external Markdown clears earlier task undo/redo history so an undo cannot overwrite the imported changes. Subsequent local edits can still be undone.
 
 Folder sync records deleted task IDs in its JSON snapshot and embeds a content fingerprint in exported Markdown. This prevents delayed files from restoring deleted tasks and detects external edits independently of file timestamps. Changes to the same task in both JSON and Markdown require conflict resolution; ambiguous edits from older exports are also preserved for review. Conflict resolution backs up the current local data and any conflicting cloud snapshot before publishing the chosen version. Use an updated app on every syncing Mac to retain this metadata.

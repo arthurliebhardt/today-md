@@ -1,0 +1,213 @@
+namespace today
+
+@derive(std.Json, Eq)
+priv struct EventCalendar {
+    id: str
+    title: str
+    account: str
+    color: u32
+    writable: bool
+}
+
+@derive(std.Json, Eq)
+priv struct Appointment {
+    identifier: str
+    calendar: str
+    key: str
+    title: str
+    start: u64
+    end: u64
+    all_day: bool
+    busy: bool
+    location: str
+    url: str
+}
+
+@derive(std.Json)
+priv struct CalendarFeed {
+    status: str = "offline"
+    calendars: Vec<EventCalendar> = []
+    events: Vec<Appointment> = []
+    missing: Vec<str> = []
+}
+
+@derive(std.Json, Eq)
+priv struct CalendarOptions {
+    connected: bool = false
+    destination: str = ""
+    hidden: Vec<str> = []
+    duration: u64 = 60
+    owner: str = ""
+}
+
+@derive(std.Json, Eq)
+priv struct PublishedBlock {
+    title: str
+    block: TimeBlock
+    identifier: str = ""
+}
+
+@derive(std.Json, Eq)
+priv struct LinkBook { records: Vec<PublishedBlock> = [] }
+
+@derive(Copy, Eq)
+priv enum CalendarReturn { Board, Week, Task(TaskId), Settings }
+
+priv struct Planner {
+    now: u64 = 0
+    week: u64 = 0
+    agenda: u64 = 0
+    inspect_day: u64 = 0
+    options: CalendarOptions = .{}
+    feed: CalendarFeed = .{}
+    links: LinkBook = .{}
+    revision: u64 = 0
+    request: u64 = 0
+    needs_events: bool = false
+    waiting: bool = false
+    received: bool = false
+    sync_blocked: bool = false
+    separated: bool = false
+    align_needed: bool = false
+    scroll: Option<u64> = .None
+    notice: str = ""
+    failed: bool = false
+    shelf: bool = true
+    folded: CompletedLanes = .{}
+    back: CalendarReturn = .Board
+    permission: bool = false
+}
+
+priv struct BlockDraft {
+    id: Option<TaskId> = .None
+    title: str
+    date: str
+    time: str
+    duration: str
+    destination: str
+}
+
+@derive(Copy, Eq)
+priv enum PlanAction {
+    Week, Shift(bool), Reset, Settings, Close, Shelf, Fold(Lane), Filter
+    Edit(TaskId), New(u64), Submit, Title, Date, Time, Duration, Length(u64), Suggest, Remove
+    ChangeDay(bool), Destination, Choose(u64), ToggleCalendar(u64), ShowAll, DefaultLength(u64)
+    Connect, Disconnect, Reload, SystemSettings, ReadEvent(u64), OpenLink, ViewTask(TaskId), AllDay(u64)
+    Drop(u64), Adjust(TaskId), Tick, Feed, Changed, Jump(TaskId), ScheduleNext(TaskId)
+}
+
+@derive(Copy, Eq)
+priv enum SlotSource { Task(TaskId), External(u64) }
+
+@derive(Copy, Eq)
+priv struct Slot {
+    source: SlotSource
+    start: u64
+    end: u64
+    all_day: bool = false
+    busy: bool = true
+}
+
+priv fn source_index(feed: CalendarFeed, id: str) -> Option<u64> {
+    feed.calendars.find_index { item => item.id == id }
+}
+
+priv fn calendar_name(feed: CalendarFeed, id: str) -> str {
+    if id.is_empty() { return "Today MD only" }
+    if feed.status == "offline" { return "Linked calendar (paused)" }
+    if source_index(feed, id) is .Some(i) { return feed.calendars[i].title.clone() }
+    "Unavailable calendar"
+}
+
+priv fn planner_slots(b: Board, planner: Planner, first: u64, days: u64) -> Vec<Slot> {
+    let low = first * DAY
+    let high = (first + days) * DAY
+    let rows: Vec<Slot> = []
+    let local = Set.new<str>()
+    for t in b.tasks {
+        let .Some(block) = t.block else { continue }
+        if !block.key.is_empty() {
+            let _ = local.insert(block.key.clone())
+            if planner.options.connected && planner.options.hidden.contains(block.calendar) { continue }
+        }
+        if block.start >= high || block.start + block.minutes <= low { continue }
+        rows.push(Slot { source: .Task(t.id), start: block.start, end: block.start + block.minutes })
+    }
+    for i in 0..planner.feed.events.len() {
+        let event = planner.feed.events[i]
+        if event.end <= low || event.start >= high || event.start >= event.end { continue }
+        if !event.key.is_empty() && local.contains(event.key) { continue }
+        if planner.options.hidden.contains(event.calendar) { continue }
+        rows.push(Slot { source: .External(i), start: event.start, end: event.end,
+            all_day: event.all_day, busy: event.busy })
+    }
+    rows.sort_by_key { item => item.start }
+    move rows
+}
+
+priv fn available_time(b: Board, planner: Planner, id: Option<TaskId>, earliest: u64, length: u64, days: u64) -> Option<u64> {
+    let busy: Vec<Interval> = []
+    for item in planner_slots(b, planner, earliest / DAY, days) {
+        if !item.busy || (item.source is .Task(t) && id == .Some(t)) { continue }
+        busy.push(Interval { start: item.start, end: item.end })
+    }
+    next_open(move busy, earliest, length, days)
+}
+
+priv fn draft_slot(draft: BlockDraft) -> Option<u64> {
+    let .Some(day) = parse_day(draft.date) else { return .None }
+    let .Some(minute) = parse_clock(draft.time) else { return .None }
+    .Some(day * DAY + minute)
+}
+
+// Split overnight meetings at midnight. Each connected group shares column
+// widths, and a column becomes available when its previous event ends.
+@derive(Copy, Eq)
+priv struct Segment {
+    source: SlotSource
+    from: u64
+    until: u64
+    track: u64 = 0
+    tracks: u64 = 1
+}
+
+priv fn day_segments(slots: Vec<Slot>, day: u64) -> Vec<Segment> {
+    let midnight = day * DAY
+    let rows: Vec<Segment> = []
+    let stops: Vec<u64> = []
+    let group_first = 0u64
+    let group_end = 0u64
+    for item in slots {
+        if item.all_day || item.end <= midnight || item.start >= midnight + DAY { continue }
+        let start = std.num.max(item.start, midnight) - midnight
+        let end = std.num.min(item.end - midnight, DAY)
+        if start >= group_end {
+            for j in group_first..rows.len() { rows[j].tracks = stops.len() }
+            group_first = rows.len()
+            stops.clear()
+        }
+        let visible_end = std.num.max(start + STEP, end)
+        let track = stops.find_index({ until => until <= start }) ?? stops.len()
+        if track == stops.len() { stops.push(visible_end) }
+        else { stops[track] = visible_end }
+        group_end = std.num.max(visible_end, group_end)
+        rows.push(Segment { source: item.source, from: start, until: end, track })
+    }
+    for j in group_first..rows.len() { rows[j].tracks = stops.len() }
+    move rows
+}
+
+priv fn slot_action(source: SlotSource) -> Intent {
+    match source {
+        .Task(id) => .Plan(.Edit(id))
+        .External(index) => .Plan(.ReadEvent(index))
+    }
+}
+
+priv fn all_day_rows(slots: Vec<Slot>, day: u64) -> Vec<SlotSource> {
+    let rows: Vec<SlotSource> = []
+    for slot in slots {
+        if slot.all_day && covers_day(slot, day) { rows.push(slot.source) }
+    }
+    move rows
+}

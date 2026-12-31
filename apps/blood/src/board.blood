@@ -1,0 +1,241 @@
+namespace today
+
+@derive(Copy, Eq, std.Json)
+@std.Json(transparent)
+priv struct TaskId { raw: u64 }
+
+@derive(Copy, Eq, std.Json)
+@std.Json(transparent)
+priv struct ListId { raw: u64 }
+
+@derive(Copy, Eq, std.Json)
+priv enum Lane { Today, Week, Backlog }
+
+@derive(Copy, Eq, std.Json)
+priv enum Color { Blue, Purple, Coral, Teal, Orange, Pink, Green, Gold }
+
+@derive(Copy, Eq, std.Json)
+priv enum Symbol { Case, Person, House, Plane, Heart, Book, Brush, Leaf, Folder, Code }
+
+@derive(Eq, std.Json)
+priv struct Project {
+    id: ListId
+    name: str
+    color: Color
+    icon: Symbol
+    sample: bool = false
+    @std.Json(omit_empty)
+    swift_id: str = ""
+}
+
+@derive(Eq, std.Json)
+priv struct Task {
+    id: TaskId
+    title: str
+    list: Option<ListId>
+    lane: Lane
+    note: str
+    done: bool
+    starred: bool
+    @std.Json(omit_empty)
+    block: Option<TimeBlock> = .None
+    sample: bool = false
+    @std.Json(omit_empty)
+    swift_id: str = ""
+}
+
+// Vector order is the board order. Each lane, list, and search is a projection.
+@derive(Eq, std.Json)
+priv struct Board {
+    version: u64
+    next_id: u64
+    lists: Vec<Project>
+    tasks: Vec<Task>
+}
+
+// Field defaults also apply during JSON decoding. Keep all four keys required
+// on disk and create an empty workspace only through this constructor.
+priv fn empty_board() -> Board {
+    Board { version: 2, next_id: 1, lists: [], tasks: [] }
+}
+
+@derive(Copy, Eq)
+priv enum Scope { All, Today, Starred, Completed, Inbox, List(ListId) }
+
+priv fn lane_name(lane: Lane) -> str {
+    match lane {
+        .Today => "Today"
+        .Week => "This Week"
+        .Backlog => "Backlog"
+    }
+}
+
+priv fn project_index(b: Board, id: ListId) -> Option<u64> {
+    b.lists.find_index { item => item.id == id }
+}
+
+priv fn task_index(b: Board, id: TaskId) -> Option<u64> {
+    b.tasks.find_index { item => item.id == id }
+}
+
+priv fn project(b: Board, list: Option<ListId>) -> Option<view Project> {
+    let .Some(id) = list else { return .None }
+    let .Some(i) = project_index(b, id) else { return .None }
+    b.lists.get_view(i)
+}
+
+priv fn list_name(b: Board, id: Option<ListId>) -> str {
+    if project(b, id) is .Some(p) { p.name.clone() } else { "Inbox" }
+}
+
+priv fn scope_title(b: Board, scope: Scope) -> str {
+    match scope {
+        .All => "All Tasks"
+        .Today => "Today"
+        .Starred => "Starred"
+        .Completed => "Completed"
+        .Inbox => "Inbox"
+        .List(id) => list_name(b, .Some(id))
+    }
+}
+
+priv fn includes(scope: Scope, t: Task) -> bool {
+    if t.done { return scope is .Completed }
+    belongs(scope, t)
+}
+
+// A lane can show finished tasks from its current list without changing the
+// open count in navigation or treating them as active search results.
+priv fn belongs(scope: Scope, t: Task) -> bool {
+    match scope {
+        .All => true
+        .Today => t.lane is .Today
+        .Starred => t.starred
+        .Completed => false
+        .Inbox => t.list.is_none()
+        .List(id) => t.list == .Some(id)
+    }
+}
+
+priv fn count_in(b: Board, scope: Scope) -> u64 {
+    let count: u64 = 0
+    for t in b.tasks {
+        if includes(scope, t) { count += 1 }
+    }
+    count
+}
+
+priv fn new_task(b: Board, scope: Scope, lane: Lane) -> Task {
+    let list: Option<ListId> = if scope is .List(id) { .Some(id) } else { .None }
+    Task {
+        id: .{ raw: b.next_id }, title: "", lane, list
+        note: "", done: false, starred: scope is .Starred
+    }
+}
+
+priv fn new_list(b: Board) -> Project {
+    Project { id: .{ raw: b.next_id }, name: "", icon: .Folder, color: .Blue }
+}
+
+priv enum Change {
+    SaveTask(Task)
+    SaveList(Project)
+    Delete(TaskId)
+    DeleteList(ListId)
+    Complete(TaskId)
+    Star(TaskId)
+    Check(TaskId, u64)
+    Move(TaskId, Lane, Option<TaskId>)
+    Assign(TaskId, Option<ListId>)
+    Many(Vec<TaskId>, Batch)
+    Schedule(TaskId, Option<TimeBlock>, u64)
+    ClearSamples
+}
+
+@derive(Copy)
+priv enum EditError { Missing, Title, Duplicate, Invalid }
+
+priv fn edit(mut b: Board, move change: Change) fails { EditError } {
+    match move change {
+        .Many(ids, operation) => edit_many(mut b, ids, operation)?
+        .Schedule(id, block, today) => set_block(mut b, id, move block, today)?
+        .SaveList(p) => {
+            let name = p.name.trim()
+            if name.is_empty() { fail .Title }
+            for other in b.lists {
+                if other.id != p.id && std.text.eq_fold(other.name, name) { fail .Duplicate }
+            }
+            let updated = Project { name, sample: false, ..p }
+            if project_index(b, updated.id) is .Some(i) {
+                b.lists[i] = move updated
+            } else {
+                if updated.id.raw != b.next_id { fail .Missing }
+                b.lists.push(move updated)
+                b.next_id += 1
+            }
+        }
+        .DeleteList(id) => {
+            let .Some(i) = project_index(b, id) else { fail .Missing }
+            let _ = b.lists.try_remove(i)
+            for t in mut b.tasks {
+                if t.list == .Some(id) { t.list = .None }
+            }
+        }
+        .SaveTask(t) => {
+            let title = t.title.trim()
+            if title.is_empty() { fail .Title }
+            if t.list is .Some(id) && project_index(b, id).is_none() { fail .Missing }
+            let updated = Task { title, sample: false, ..t }
+            if task_index(b, updated.id) is .Some(i) {
+                if updated.lane != b.tasks[i].lane { updated.block = .None }
+                b.tasks[i] = move updated
+            } else {
+                if updated.id.raw != b.next_id { fail .Missing }
+                b.tasks.insert(0, move updated) catch { NotFound {} => fail .Invalid }
+                b.next_id += 1
+            }
+        }
+        .Delete(id) => {
+            let .Some(i) = task_index(b, id) else { fail .Missing }
+            let _ = b.tasks.try_remove(i)
+        }
+        .Move(id, lane, before) => {
+            if before == .Some(id) { return }
+            let .Some(i) = task_index(b, id) else { fail .Missing }
+            let .Some(t) = b.tasks.try_remove(i) else { fail .Missing }
+            if t.lane != lane { t.block = .None }
+            let pos = if before is .Some(other) { task_index(b, other) ?? b.tasks.len() } else { b.tasks.len() }
+            b.tasks.insert(pos, Task { lane, done: false, sample: false, ..t }) catch { NotFound {} => fail .Invalid }
+        }
+        .Assign(id, list) => {
+            if list is .Some(l) && project_index(b, l).is_none() { fail .Missing }
+            let .Some(i) = task_index(b, id) else { fail .Missing }
+            b.tasks[i].list = list
+            b.tasks[i].sample = false
+        }
+        .Complete(id) => {
+            let .Some(i) = task_index(b, id) else { fail .Missing }
+            b.tasks[i].done = !b.tasks[i].done
+            b.tasks[i].sample = false
+        }
+        .Star(id) => {
+            let .Some(i) = task_index(b, id) else { fail .Missing }
+            b.tasks[i].starred = !b.tasks[i].starred
+            b.tasks[i].sample = false
+        }
+        .Check(id, offset) => {
+            let .Some(i) = task_index(b, id) else { fail .Missing }
+            let note = toggle_check(b.tasks[i].note, offset)?
+            b.tasks[i].note = move note
+            b.tasks[i].sample = false
+        }
+        .ClearSamples => {
+            b.tasks.retain { t => !t.sample }
+            let keep: Vec<ListId> = []
+            for t in b.tasks {
+                if t.list is .Some(id) { keep.push(id) }
+            }
+            b.lists.retain { p => !p.sample || keep.contains(p.id) }
+        }
+    }
+}

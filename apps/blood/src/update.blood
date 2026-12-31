@@ -1,0 +1,385 @@
+namespace today
+
+priv fn prefs_path(store: Store) -> str {
+    std.path.join(std.path.parent(store.path) ?? ".", "preferences.json")
+}
+
+priv fn preferences(store: Store) -> Preferences needs { std.sys.Fs } {
+    let .Ok(data) = try read_file(prefs_path(store)) else { return Preferences {} }
+    std.json.decode<Preferences>(data) ?? Preferences {}
+}
+
+priv fn change_prefs(mut app: App, prefs: Preferences) needs { std.sys.Fs } fails { StoreError } {
+    save(prefs_path(app.store), std.json.encode(prefs))?
+    app.prefs = prefs
+}
+
+priv fn dismiss(mut app: App) {
+    app.editor = .None
+    app.note_conflict = false
+    app.error = ""
+    app.focus = "window"
+}
+
+priv fn select_scope(mut app: App, scope: Scope) {
+    app.scope = scope
+    app.focused_lane = .Today
+    app.query = ""
+    app.focus = "window"
+}
+
+priv fn update_project(mut app: App, action: Intent, move value: str) fails { EditError } {
+    let .List(current) = app.editor else { fail .Missing }
+    let p = current.clone()
+    match action {
+        .Name => p.name = move value
+        .PickColor(c) => p.color = c
+        .PickIcon(s) => p.icon = s
+        _ => fail .Invalid
+    }
+    app.editor = .List(move p)
+    app.error = ""
+}
+
+priv fn submit(mut app: App) needs { std.sys.Fs } fails { StoreError, EditError } {
+    if inspecting(app) {
+        save_edits(mut app, true)?
+        dismiss(mut app)
+        return
+    }
+    match move app.editor.clone() {
+        .Entry(e) => {
+            if e.title.trim_view().is_empty() { app.focus = "inline"; return }
+            finish_entry(mut app)?
+        }
+        .Task(e) => {
+            append_step(mut e)
+            // Quick Add can commit while a new-task sheet is still open.
+            e.draft.id = TaskId { raw: app.store.board.next_id }
+            let show_all = !includes(app.scope, e.draft) && !e.draft.done
+            let done = e.draft.done
+            apply(mut app.store, .SaveTask(move e.draft))?
+            app.query = ""
+            if done { app.scope = .Completed }
+            if show_all { app.scope = .All }
+        }
+        .List(p) => {
+            if project_index(app.store.board, p.id).is_none() {
+                p.id = ListId { raw: app.store.board.next_id }
+            }
+            let id = p.id
+            apply(mut app.store, .SaveList(move p))?
+            select_scope(mut app, .List(id))
+        }
+        .Settings | .CaptureSettings | .Shortcuts | .Group(_) | .None | .Week |
+        .Schedule(_) | .CalendarSettings | .Appointment(_) => {}
+    }
+    dismiss(mut app)
+}
+
+priv fn delete_task(mut app: App, id: TaskId) needs { Mac, std.sys.Fs } fails { StoreError, EditError } {
+    let .Some(i) = task_index(app.store.board, id) else { fail .Missing }
+    if Mac.alert("Delete this task?", app.store.board.tasks[i].title, "Delete") != 0 {
+        apply(mut app.store, .Delete(id))?
+        refresh_task(mut app)
+    }
+}
+
+priv fn export_file(app: App, md: bool) needs { Mac, std.sys.Fs } fails { StoreError } {
+    let size = if md { Mac.file("Today.md", "md") } else { Mac.file("Today MD Backup.json", "json") }
+    if size == 0 { return }
+    let path = payload(size)
+    if path == app.store.path || path == prefs_path(app.store) { fail .Save }
+    let data = if md { markdown(app.store.board) } else { std.json.encode(app.store.board) }
+    save(path, data)?
+}
+
+priv fn restore_file(mut app: App) needs { Mac, std.sys.Fs } fails { StoreError } {
+    let size = Mac.file("", "json")
+    if size == 0 { return }
+    let next = restore_board(read_file(payload(size))?, app.store.board)?
+    let message = "Replace this workspace with ${next.tasks.len()} tasks and ${next.lists.len()} lists? Today MD keeps the previous board in before-restore.json."
+    if app.store.board.tasks.any({ t => t.block is .Some(block) && !block.key.is_empty() }) {
+        message.push(" Restoring also updates or removes this workspace’s linked calendar blocks.")
+    }
+    if Mac.alert("Restore backup?", message, "Restore") != 0 {
+        publish(mut app.store, move next, .Import)?
+        select_scope(mut app, .All)
+        dismiss(mut app)
+    }
+}
+
+priv fn act(mut app: App, action: Intent, source: u64, move value: str)
+    needs { Mac, std.sys.Fs } fails { StoreError, EditError } {
+    // Board commands see the latest text. If saving fails, the command never
+    // runs and the same editor remains available for recovery.
+    match action {
+        .Dismiss if app.editor is .Entry(_) => {}
+        .EntryTitle | .ExpandEntry | .FoldChecklist => {}
+        .Capture(_) | .Plan(.Tick) | .Plan(.Feed) | .Plan(.Changed) => {}
+        .Title | .Prose | .Note | .Step | .AddStep | .Check(_) | .RemoveStep(_) | .SetLane(_) | .SetList(_) |
+        .Mark | .Favorite | .Source | .Format(_) | .Discard | .Autosave | .SaveEdits | .Submit |
+        .Resize | .EndResize | .ArchiveEvent | .KeepBoth | .ShowArchive | .RefreshArchive => {}
+        _ => save_edits(mut app, true)?
+    }
+    match action {
+        .Scope(scope) => {
+            if !(app.editor is .Week) { dismiss(mut app) }
+            select_scope(mut app, scope)
+        }
+        .Layout(layout) => {
+            change_prefs(mut app, Preferences { layout, ..app.prefs })?
+            if layout == .Planner && app.editor is .Week { app.planner.week = monday(app.planner.agenda) }
+            if app.editor is .Week || layout == .Planner { dismiss(mut app) }
+            if layout == .Planner {
+                if app.scope is .Completed { select_scope(mut app, .All) }
+                app.planner.needs_events = true
+                app.planner.scroll = .Some(409u64)
+            }
+            if app.editor is .Group(_) { dismiss(mut app) }
+            if layout is .Board && (app.scope is .Completed | .Today || !app.query.is_empty()) {
+                select_scope(mut app, .All)
+            }
+        }
+        .Sidebar => change_prefs(mut app, Preferences { sidebar: !app.prefs.sidebar, ..app.prefs })?
+        .Resize => app.prefs.details_width = source
+        .EndResize => {
+            let width = if source == 0 { 380u64 } else { source }
+            change_prefs(mut app, Preferences { details_width: width, ..app.prefs })?
+        }
+        .Settings => app.editor = .Settings
+        .CaptureSettings => app.editor = .CaptureSettings
+        .Integration(option) => change_integration(mut app, option)?
+        .Capture(request) => dispatch_capture(mut app, request, move value)
+        .Plan(request) => change_calendar(mut app, request, source, move value)?
+        .HideWorkspace => Mac.workspace(0)
+        .Shortcuts => app.editor = .Shortcuts
+        .Appearance(mode) => change_prefs(mut app, Preferences { appearance: mode, ..app.prefs })?
+        .Search => {
+            if app.prefs.layout == .Planner { app.planner.shelf = true }
+            app.focus = "search"
+        }
+        .Query => {
+            if app.prefs.layout == .Planner { app.planner.shelf = true }
+            if app.editor is .Group(_) { app.editor = .None }
+            app.query = move value
+        }
+        .Clear => {
+            if app.editor is .Group(_) { app.editor = .None }
+            app.query = ""
+            app.focus = "search"
+        }
+        .Focus(lane) => {
+            dismiss(mut app)
+            app.focused_lane = lane
+        }
+        .Collapse(lane) => toggle_column(mut app, lane)?
+        .FocusToday => toggle_column(mut app, .Today)?
+        .StartEntry(lane) => start_entry(mut app, lane)
+        .EntryTitle => {
+            let .Entry(e) = app.editor else { fail .Missing }
+            app.editor = .Entry(LaneDraft { lane: e.lane, title: move value })
+            app.error = ""
+        }
+        .ExpandEntry => {
+            let .Entry(e) = app.editor else { fail .Missing }
+            let task = entry_task(app, e)
+            app.focus = if task.title.is_empty() { "title" } else { "notes" }
+            app.editor = .Task(task_editor(move task, .New))
+            app.error = ""
+        }
+        .Fold(lane) => {
+            let show = !expanded(app.prefs.expanded, lane)
+            let lanes = set_expanded(app.prefs.expanded, lane, show)
+            change_prefs(mut app, Preferences { expanded: lanes, ..app.prefs })?
+            app.focused_lane = lane
+            if !show {
+                for id in selection_ids(app) {
+                    if task_index(app.store.board, id) is .Some(i) {
+                        let t = app.store.board.tasks[i]
+                        if t.lane == lane && t.done { dismiss(mut app); break }
+                    }
+                }
+            }
+        }
+        .SelectAll => select_all(mut app)
+        .Range(id) => extend_selection(mut app, id, true)?
+        .Pick(id) => extend_selection(mut app, id, false)?
+        .ApplyToSelection(operation) => {
+            if operation is .Delete {
+                let count = selection_ids(app).len()
+                if count == 0 { return }
+                let title = if count == 1 { "Delete the selected task?" } else { "Delete $count selected tasks?" }
+                if Mac.alert(title, "You can undo this change.", "Delete") == 0 { return }
+            }
+            commit_selection(mut app, operation)?
+        }
+        .Dismiss => {
+            if app.editor is .CalendarSettings | .Schedule(_) | .Appointment(_) {
+                exit_calendar_sheet(mut app)
+            } else if app.editor is .CaptureSettings {
+                app.editor = .Settings
+            } else if app.editor is .Task(e) && e.mode == .Expanded {
+                toggle_expansion(mut app)
+            } else {
+                if app.editor is .None { app.query = "" }
+                dismiss(mut app)
+            }
+        }
+        .CloseTask => dismiss(mut app)
+        .Discard => {
+            if Mac.alert("Discard unsaved edits?", "The last saved version will stay on disk.", "Discard") != 0 {
+                dismiss(mut app)
+            }
+        }
+        .Expand => toggle_expansion(mut app)
+        .Autosave => save_edits(mut app, false)?
+        .SaveEdits => save_edits(mut app, true)?
+        .Submit => if app.editor is .Schedule(_) { save_block_draft(mut app)? } else { submit(mut app)? }
+        .Undo => if app.editor is .None | .Group(_) | .Week || inspecting(app) { undo(mut app.store)? }
+        .Redo => if app.editor is .None | .Group(_) | .Week || inspecting(app) { redo(mut app.store)? }
+        .Add(lane) => {
+            app.focused_lane = lane
+            let task = new_task(app.store.board, app.scope, lane)
+            app.editor = .Task(task_editor(move task, .New))
+            app.focus = "title"
+        }
+        .Open(id) => {
+            let .Some(i) = task_index(app.store.board, id) else { fail .Missing }
+            app.focused_lane = app.store.board.tasks[i].lane
+            app.editor = .Task(task_editor(app.store.board.tasks[i].clone(), .Details))
+            app.focus = "window"
+        }
+        .Star(id) => apply(mut app.store, .Star(id))?
+        .Complete(id) => apply(mut app.store, .Complete(id))?
+        .Remove(id) => delete_task(mut app, id)?
+        .Toggle(id, offset) => apply(mut app.store, .Check(id, offset))?
+        .Move(id, lane) => apply(mut app.store, .Move(id, lane, .None))?
+        .Drop(lane, before) => drop_tasks(mut app, .{ raw: source }, .Move(lane, before, false))?
+        .DropDone(lane) => drop_tasks(mut app, .{ raw: source }, .Move(lane, .None, true))?
+        .Assign(list) => drop_tasks(mut app, .{ raw: source }, .Assign(list))?
+        .AddList => {
+            app.editor = .List(new_list(app.store.board))
+            app.focus = "name"
+        }
+        .EditList(id) => {
+            let .Some(i) = project_index(app.store.board, id) else { fail .Missing }
+            app.editor = .List(app.store.board.lists[i].clone())
+            app.focus = "name"
+        }
+        .RemoveList(id) => {
+            if Mac.alert("Delete this list?", "Its tasks will move to Inbox.", "Delete") != 0 {
+                apply(mut app.store, .DeleteList(id))?
+                dismiss(mut app)
+            }
+        }
+        .Name | .PickColor(_) | .PickIcon(_) => update_project(mut app, action, move value)?
+        .Title | .Note | .Prose | .SetLane(_) | .SetList(_) | .Mark | .Favorite | .Check(_) | .RemoveStep(_) |
+        .Source | .Step | .AddStep | .FoldChecklist => update_task(mut app, action, move value)?
+        .Format(style) => format_selection(mut app, style)?
+        .OpenNote => {
+            let size = Mac.file("", "md")
+            if size == 0 { return }
+            let path = payload(size)
+            let draft = from_markdown(app.store.board, app.scope, path, read_file(path)?)
+            app.editor = .Task(task_editor(move draft, .New))
+            app.focus = "title"
+        }
+        .ExportNote(id) => {
+            let .Some(i) = task_index(app.store.board, id) else { fail .Missing }
+            let task = app.store.board.tasks[i]
+            let size = Mac.file(note_filename(task), "md")
+            if size > 0 { save(payload(size), note_markdown(app.store.board, task))? }
+        }
+        .Export => export_file(app, false)?
+        .Markdown => export_file(app, true)?
+        .Import => restore_file(mut app)?
+        .Reveal => Mac.reveal(app.store.path)
+        .ShowArchive => Mac.open_folder(archive_dir(app.store.path))
+        .RevealNote(id) => {
+            refresh_archive(mut app, true)?
+            Mac.reveal(note_path(app.store, id)?)
+        }
+        .Obsidian(id) => {
+            refresh_archive(mut app, true)?
+            open_obsidian(app.store, id)?
+        }
+        .RefreshArchive => refresh_archive(mut app, true)?
+        .ArchiveEvent => app.refresh_pending = true
+        .KeepBoth => keep_both(mut app)?
+        .ClearSamples => {
+            if Mac.alert("Remove sample tasks?", "Tasks you created or changed will stay.", "Remove") != 0 {
+                apply(mut app.store, .ClearSamples)?
+                dismiss(mut app)
+            }
+        }
+        .ChooseLane | .ChooseList | .ChooseGroupLane | .ChooseGroupList | .FormatMenu | .Menu(_) => fail .Invalid
+    }
+    if action is .Undo | .Redo | .Star(_) | .Complete(_) | .Toggle(_, _) | .Remove(_) |
+        .Move(_, _) | .Drop(_, _) | .DropDone(_) | .Assign(_) {
+        if app.editor is .Group(_) { dismiss(mut app) }
+        refresh_task(mut app)
+    }
+    if app.scope is .List(id) && project_index(app.store.board, id).is_none() {
+        select_scope(mut app, .All)
+    }
+    if app.refresh_pending { refresh_archive(mut app, false)? }
+    if !list_mode(app) {
+        if collapsed(app.prefs.columns, app.focused_lane) { app.focused_lane = .Today }
+        if app.editor is .Task(e) && e.mode != .New && !pending_edits(app) && collapsed(app.prefs.columns, e.draft.lane) {
+            dismiss(mut app)
+        }
+    }
+}
+
+priv fn alert(title: str, message: str) needs { Mac } {
+    let _ = Mac.alert(title, message, "")
+}
+
+priv fn dispatch(mut app: App, mut ui: UI, event: Event) needs { Mac, std.sys.Fs } {
+    if event.token < 2 { return }
+    let .Some(action) = ui.actions.get_cloned(event.token - 2) else { return }
+    let .Some(resolved) = resolve_menu(mut ui, app, action) else { return }
+    if resolved is .Open(id) {
+        if event.source == 1 { resolved = .Range(id) }
+        if event.source == 2 { resolved = .Pick(id) }
+    }
+    act(mut app, resolved, event.source, payload(event.length)) catch {
+        EditError.Title => app.error = if app.editor is .List(_) { "Enter a list name." } else { "Enter a task title." }
+        EditError.Duplicate => app.error = "This list name is already in use."
+        EditError.Invalid | EditError.Missing => alert("This item changed", "Reopen the item to edit it.")
+        StoreError.Format => alert("Invalid backup", "Choose a Today MD JSON backup.")
+        StoreError.Encoding => alert("Can’t read this text", "Save the file as UTF-8 and try again.")
+        StoreError.Version => alert("Unsupported backup", "This app reads Today MD backup versions 1 and 2.")
+        StoreError.Read => alert("Couldn’t open the file", "Check that the file is readable and under 64 MB.")
+        StoreError.Changed => save_error(mut app, resolved, "Workspace changed on disk.", "Copy any unsaved text, then reopen the app to load the external changes.")
+        StoreError.Save => save_error(mut app, resolved, "Couldn’t save changes.", "Check disk space and folder permissions, then try again.")
+        StoreError.TooLarge => save_error(mut app, resolved, "File is too large.", "Today MD can save up to 64 MB.")
+        StoreError.InvalidNote => {
+            let name = app.store.issue_file
+            if name.is_empty() { alert("Check the Markdown archive", "The archive or its index could not be read.") }
+            else if Mac.alert("Check $name", "Check the note’s properties, UTF-8 encoding and task ID. Each ID must be unique.", "Show in Finder") != 0 {
+                Mac.reveal(std.path.join(archive_dir(app.store.path), name))
+            }
+        }
+        StoreError.ArchiveChanged => {
+            if inspecting(app) && pending_edits(app) {
+                app.note_conflict = true
+                app.refresh_pending = true
+                app.error = "Note changed on disk."
+            } else {
+                app.store.archive_issue = .Some(.ArchiveChanged)
+                alert("A Markdown note changed", "Choose File > Refresh Markdown Archive, then review the note before retrying.")
+            }
+        }
+        StoreError.ArchiveIO => alert("Couldn’t update the Markdown archive", "Check folder permissions and free space, then try again.")
+    }
+}
+
+priv fn save_error(mut app: App, action: Intent, message: str, hint: str) needs { Mac } {
+    if pending_edits(app) {
+        app.error = message.clone()
+        if action == .Autosave { return }
+    }
+    alert(message, hint)
+}
