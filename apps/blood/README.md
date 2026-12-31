@@ -188,7 +188,7 @@ keeps the task and its notes.
 The default destination, **Today MD only**, works offline. A local block
 is saved in the JSON workspace and that task’s Markdown file.
 
-1. Choose **View > Calendar Settings…** and click **Connect macOS Calendar**.
+1. Choose **View > Calendar Settings…** or **Settings > Calendar…** and click **Connect macOS Calendar**.
    Allow [Calendar access](https://developer.apple.com/documentation/eventkit/accessing-the-event-store)
    to show meetings and edit linked time blocks.
    A new event includes the task's list, lane and note.
@@ -327,7 +327,8 @@ cards within a lane leaves the files alone.
 - **File > Export Backup…** creates a dated folder with a JSON backup and one
   Markdown file per task. The Swift app can import the JSON file too, but
   ignores stars and time blocks.
-- **File > Import from Swift App…** reads the Swift app's database directly.
+- **File > Import from Swift App…**, also in Settings, reads the Swift app's
+  database directly.
   It never changes that database, so you can keep both apps installed.
 - **File > Import Backup…** accepts backups from both apps. Choose **Merge** to add the backup's tasks to
   this board or **Replace** to swap the whole board. The app shows the

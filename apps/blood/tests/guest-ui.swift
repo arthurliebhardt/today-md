@@ -1860,6 +1860,17 @@ func checkPages(_ folder: URL) throws {
         try s.replace("List name", with: "Garden"); try s.snapshot("list-sheet"); try s.key(36)
         try waitFor("new list") { s.work!.lists.contains { $0.name == "Garden" } }
         ok("a new list is saved")
+        for (height, name) in [(CGFloat(757), "settings"), (600, "settings-short")] {
+            try s.resize(1320, height); try s.press("Settings")
+            try waitFor("settings rows") { s.item("Calendar…") != nil && s.item("Updates…") != nil && s.item("Import from Swift App…") != nil }
+            pump(0.4); try s.captureSnapshot(name, full: true)
+            try s.press("Calendar…"); try waitFor("calendar settings") { s.item("Connect macOS Calendar") != nil }
+            try s.press("Close"); try waitFor("back in settings") { s.item("Updates…") != nil }
+            try s.press("Updates…"); try waitFor("updates") { s.item("Calendar…") == nil && s.item("Close") != nil }
+            try s.press("Close"); pump(0.4)
+        }
+        try s.resize(1320, 757)
+        ok("Settings lists Calendar, Updates and the Swift import, also in a short window")
         try s.press("Settings"); try s.press("Dark"); try s.press("Close"); pump(0.4)
         try s.press("Today"); try s.press("Open Send notes to the team"); try s.snapshot("workspace-dark")
         try s.resize(900, 600); try s.snapshot("workspace-narrow")
@@ -1996,7 +2007,7 @@ func checkImport(_ folder: URL) throws {
         try waitFor("merged") { s.work!.tasks.count == 14 && s.t("Messer schärfen")?.note == "Beim Laden fragen\n- [ ] Stein kaufen" && s.t("Alte Quittungen")?.done == true }
         guard try Data(contentsOf: db) == bytes else { throw Failure("The Swift database changed") }
         ok("Swift import merges tasks, list, note and steps, database unchanged")
-        try s.menu("File", "Import from Swift App…"); try waitFor("second import") { s.dialogText("skips 2 tasks") }
+        try s.press("Settings"); try s.press("Import from Swift App…"); try waitFor("second import") { s.dialogText("skips 2 tasks") }
         try s.answer("Merge"); pump(0.5)
         guard s.work!.tasks.count == 14 else { throw Failure("Second merge duplicated tasks") }
         ok("a second import adds nothing")

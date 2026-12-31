@@ -103,11 +103,15 @@ test "the task and list editors fit at minimum height without a window" {
         list_fields(mut ui, app, app.store.board.lists[0], ui.w, ui.h)
         Mac.finish(0, 0, 0, 0, 0)
         assert Probe.inspect() > 0
-        Probe.prepare(508.0, 527.0)
-        let _ = Mac.begin(1, "settings")
-        settings_fields(mut ui, app, 508.0, 527.0)
-        Mac.finish(0, 0, 0, 0, 0)
-        assert Probe.inspect() > 0
+        for height in [488.0f64, 215.0 + SETTINGS_ROW * settings_rows(app).len().to_f64()] {
+            let sheet = UI { w: 508.0, h: height, theme: theme(false) }
+            Probe.prepare(508.0, height)
+            let _ = Mac.begin(1, "settings")
+            settings_fields(mut sheet, app, 508.0, height)
+            Mac.finish(0, 0, 0, 0, 0)
+            assert Probe.inspect() > 0
+            for action in [Intent.Plan(.Settings), .Updates, .ImportSwift, .ClearSamples] { assert sheet.actions.contains(action) }
+        }
     }
 }
 

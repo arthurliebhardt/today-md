@@ -70,17 +70,47 @@ priv fn list_fields(mut ui: UI, app: App, p: Project, w: f64, h: f64) needs { Ma
     footer(mut ui, w, h, if fresh { "Create List" } else { "Save" }, remove, app.error)
 }
 
-priv fn settings_link(mut ui: UI, y: f64, icon_name: str, title: str, intent: Intent) needs { Mac } {
-    let t = ui.theme
-    icon(9.0, y + 9.0, 24.0, icon_name, 15.0, t.accent, MEDIUM)
-    text(43.0, y + 11.0, 336.0, title, 14.0, t.text, MEDIUM)
-    icon(417.0, y + 10.0, 22.0, "chevron.right", 11.0, t.faint, MEDIUM)
-    hit(mut ui, rect(0.0, y, 452.0, 39.0), title, intent)
+priv struct SettingsRow { symbol: str, title: str, action: Intent, status: str = "", alerting: bool = false, divided: bool = false }
+
+priv const SETTINGS_ROW: f64 = 39.0
+
+priv fn settings_rows(app: App) -> Vec<SettingsRow> {
+    let p = app.planner
+    let calendar = p.options.connected && (p.failed || p.separated)
+    let rows: Vec<SettingsRow> = [
+        SettingsRow { symbol: "calendar", title: "Calendar…", action: .Plan(.Settings), alerting: calendar,
+            status: if calendar { "Review" } else if p.options.connected { "On" } else { "Off" } }
+        .{ symbol: "menubar.rectangle", title: "Menu Bar & Quick Add…", action: .CaptureSettings }
+        .{ symbol: "arrow.triangle.2.circlepath", title: "Folder Sync…", action: .FolderSync,
+            status: sync_label(app), alerting: sync_attention(app) }
+        .{ symbol: "arrow.down.circle", title: "Updates…", action: .Updates }
+        .{ symbol: "folder", title: "Open Markdown Archive", action: .ShowArchive, divided: true }
+        .{ symbol: "doc.text", title: "Export Markdown…", action: .Markdown }
+        .{ symbol: "square.and.arrow.up", title: "Export Backup…", action: .Export }
+        .{ symbol: "square.and.arrow.down", title: "Import Backup…", action: .Import }
+        .{ symbol: "arrow.right.doc.on.clipboard", title: "Import from Swift App…", action: .ImportSwift }
+        .{ symbol: "internaldrive", title: "Show Data in Finder", action: .Reveal }
+    ]
+    if app.store.board.tasks.any({ task => task.sample }) {
+        rows.push(.{ symbol: "eraser", title: "Remove Sample Tasks…", action: .ClearSamples })
+    }
+    move rows
 }
 
+priv fn draw_settings_row(mut ui: UI, row: SettingsRow, y: f64, w: f64) needs { Mac } {
+    let t = ui.theme
+    if row.divided { fill(rect(43.0, y, w - 57.0, 1.0), 0.5, t.rule) }
+    icon(9.0, y + 9.0, 24.0, row.symbol, 15.0, t.accent, MEDIUM)
+    text(43.0, y + 11.0, w - 176.0, row.title, 14.0, t.text, MEDIUM)
+    text(w - 122.0, y + 12.0, 82.0, row.status, 13.0, if row.alerting { tint(t, .Coral) } else { t.sub }, MEDIUM, RIGHT)
+    icon(w - 35.0, y + 10.0, 22.0, "chevron.right", 11.0, t.faint, MEDIUM)
+    hit(mut ui, rect(0.0, y, w, SETTINGS_ROW), row.title, row.action)
+}
+
+// The list scrolls when the window is too short for all of it.
 priv fn settings_sheet(mut ui: UI, app: App) needs { Mac } {
     let w = 508.0
-    let h = 527.0
+    let h = std.num.min(ui.h - 72.0, 215.0 + SETTINGS_ROW * settings_rows(app).len().to_f64())
     Mac.sheet(w, h)
     settings_fields(mut ui, app, w, h)
     Mac.end()
@@ -90,8 +120,6 @@ priv fn settings_fields(mut ui: UI, app: App, w: f64, h: f64) needs { Mac } {
     let t = ui.theme
     sheet_header(mut ui, w, "Settings")
     text(28.0, 65.0, 200.0, "Appearance", 13.5, t.sub, SEMI)
-    text(293.0, 65.0, 185.0, "Updates…", 13.0, t.accent, MEDIUM, RIGHT)
-    hit(mut ui, rect(396.0, 56.0, 86.0, 30.0), "Updates", .Updates)
     fill(rect(28.0, 89.0, 452.0, 40.0), 20.0, t.control)
     let choices = [Appearance.System, .Light, .Dark]
     let names = ["System", "Light", "Dark"]
@@ -103,19 +131,14 @@ priv fn settings_fields(mut ui: UI, app: App, w: f64, h: f64) needs { Mac } {
         hit(mut ui, rect(x, 93.0, 148.0, 32.0), names[i], .Appearance(choices[i]), 16.0)
     }
     text(28.0, 143.0, w - 56.0, "Workspace", 13.5, t.sub, SEMI)
-    text(293.0, 143.0, 185.0, "Calendar settings…", 13.0, t.accent, MEDIUM, RIGHT)
-    hit(mut ui, rect(306.0, 134.0, 176.0, 32.0), "Calendar settings", .Plan(.Settings))
-    let has_samples = app.store.board.tasks.any { task => task.sample }
-    Mac.panel(rect(28.0, 168.0, 452.0, if has_samples { 312.0 } else { 273.0 }), .{ fill: t.control, radius: 16.0 })
-    settings_link(mut ui, 0.0, "menubar.rectangle", "Menu Bar & Quick Add…", .CaptureSettings)
-    settings_link(mut ui, 39.0, "folder", "Open Markdown Archive", .ShowArchive)
-    settings_link(mut ui, 78.0, "arrow.triangle.2.circlepath", "Folder Sync…", .FolderSync)
-    text(330.0, 90.0, 82.0, sync_label(app), 13.0, if sync_attention(app) { tint(t, .Coral) } else { t.sub }, MEDIUM, RIGHT)
-    settings_link(mut ui, 117.0, "doc.text", "Export Markdown…", .Markdown)
-    settings_link(mut ui, 156.0, "square.and.arrow.up", "Export Backup…", .Export)
-    settings_link(mut ui, 195.0, "square.and.arrow.down", "Import Backup…", .Import)
-    settings_link(mut ui, 234.0, "internaldrive", "Show Data in Finder", .Reveal)
-    if has_samples { settings_link(mut ui, 273.0, "eraser", "Remove Sample Tasks…", .ClearSamples) }
+    let rows = settings_rows(app)
+    let height = h - 215.0
+    let content = SETTINGS_ROW * rows.len().to_f64()
+    Mac.panel(rect(28.0, 168.0, 452.0, height), .{ fill: t.control, radius: 16.0 })
+    let inner = Mac.scroll(rect(0.0, 0.0, 452.0, height), content)
+    let _ = Mac.scroll_height(content)
+    for i in 0..rows.len() { draw_settings_row(mut ui, rows[i], SETTINGS_ROW * i.to_f64(), inner) }
+    Mac.end()
     Mac.end()
     let count = app.store.archive.records.len()
     let status = if app.store.archive_issue.is_some() { "Archive paused. Click to retry." }
