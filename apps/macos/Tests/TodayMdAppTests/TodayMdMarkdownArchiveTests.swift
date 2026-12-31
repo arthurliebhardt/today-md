@@ -99,7 +99,8 @@ final class TodayMdMarkdownArchiveTests: XCTestCase {
                 XCTFail("Could not mirror tasks: \(error)")
             }
         }
-        store.flushPendingPersistence()
+        // Establish the mirror after installing the handler. A clean store no longer flushes.
+        try Archive.syncNotes(for: store.allTasks, to: directory)
         let before = try snapshot(directory)
         let undo = UndoManager()
         undo.groupsByEvent = false
