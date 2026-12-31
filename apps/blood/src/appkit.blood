@@ -24,7 +24,7 @@ priv struct Ink { size: f64, weight: f64 = 0.0, color: u32, flags: u32 = 0 }
 priv struct TextRun { start: u64, end: u64, ink: Ink }
 
 @repr(C) @derive(Copy)
-priv struct Action { token: u64, alternate: u64 = 0, drag: u64 = 0, radius: f64 = 8.0 }
+priv struct Action { token: u64, alternate: u64 = 0, drag: u64 = 0, radius: f64 = 8.0, minutes: u64 = 0 }
 
 @repr(C) @derive(Copy)
 priv struct CaptureBindings { menu: u64, quick: u64, peek: u64, dismiss: u64, cancel: u64, hide: u64 }
@@ -110,6 +110,7 @@ priv extern service Mac {
     fn choose(title: [u8], message: [u8], first: [u8], second: [u8]) -> u64 = "td_choose"
     fn file(name: [u8], extension: [u8]) -> u64 = "td_file"
     fn reveal(path: [u8]) = "td_reveal"
+    fn clipboard(value: [u8]) = "td_clipboard"
 }
 
 priv fn payload(length: u64) -> str needs { Mac } {

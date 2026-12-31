@@ -153,7 +153,8 @@ task's checkmark to reopen it.
 
 Press **⌘3** or click the calendar beside the board and list buttons.
 The planner shows Monday through Sunday. Drag a task from the left onto a
-day and time. Drag the middle of a block to move it, or drag either edge
+day and time. A new block reserves the task's estimate, or the default length if it
+has none. Drag the middle of a block to move it, or drag either edge
 to change its length. The grid snaps to 15 minutes. Press **Escape** during
 a block drag to cancel it. **⌘Z** and **⇧⌘Z** undo and redo a saved change.
 
@@ -242,7 +243,8 @@ can edit the surrounding paragraphs without moving those checkboxes.
 
 Use the **Aa** menu in Notes or the toolbar in Markdown. Notes shows
 headings, emphasis, links, and code in place. Click a line to reveal its
-formatting marks. When the cursor is inside a note, formatting shortcuts
+formatting marks. **Insert Link** in the menu turns selected text into a link.
+When the cursor is inside a note, formatting shortcuts
 take priority over board commands.
 
 | Action | Keys |
@@ -320,7 +322,7 @@ cards within a lane leaves the files alone.
   untouched. A note from the Swift Markdown archive can reuse an existing
   list with the same name.
 - Right-click a task and choose **Export Note…** to save a single Markdown
-  document. **File > Export Markdown…** writes a checklist of the entire
+  document, or **Copy Markdown** to paste it elsewhere. **File > Export Markdown…** writes a checklist of the entire
   board grouped by lane.
 - **File > Export Backup…** creates a dated folder with a JSON backup and one
   Markdown file per task. The Swift app can import the JSON file too, but

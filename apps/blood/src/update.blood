@@ -342,6 +342,10 @@ priv fn act(mut app: App, action: Intent, source: u64, move value: str)
             let size = Mac.file(note_filename(task), "md")
             if size > 0 { save(payload(size), note_markdown(app.store.board, task))? }
         }
+        .CopyNote(id) => {
+            let .Some(i) = task_index(app.store.board, id) else { fail .Missing }
+            Mac.clipboard(note_markdown(app.store.board, app.store.board.tasks[i]))
+        }
         .Export => export_backup(mut app)?
         .Markdown => export_board(app)?
         .Import => import_file(mut app)?

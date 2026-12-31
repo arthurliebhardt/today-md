@@ -18,7 +18,7 @@ typedef struct { double width, height; uint64_t dark; } Window;
 typedef struct { double radius, shadow; uint32_t fill, stroke; double line; } Surface;
 typedef struct { double size, weight; uint32_t color, flags; } Ink;
 typedef struct { uint64_t start, end; Ink ink; } TextRun;
-typedef struct { uint64_t token, alternate, drag; double radius; } Action;
+typedef struct { uint64_t token, alternate, drag; double radius; uint64_t minutes; } Action;
 #define TEXT(key) const uint8_t *key, size_t key##Len
 #define STR(key) string(key, key##Len)
 static NSString *string(const uint8_t *bytes, size_t length) {
@@ -223,6 +223,7 @@ static void wake(void) {
         if (hypot(p.x - event.locationInWindow.x, p.y - event.locationInWindow.y) < 4) continue;
         NSPasteboardItem *item = [NSPasteboardItem new];
         [item setString:@(_binding.drag).stringValue forType:dragType];
+        if (_binding.minutes) [item setString:@(_binding.minutes).stringValue forType:TDDragMinutes];
         NSDraggingItem *drag = [[NSDraggingItem alloc] initWithPasteboardWriter:item];
         NSView *v = self.superview;
         NSBitmapImageRep *rep = [v bitmapImageRepForCachingDisplayInRect:v.bounds];
@@ -1698,6 +1699,13 @@ uint64_t td_file(TEXT(name), TEXT(extension)) {
 void td_reveal(TEXT(path)) {
     @autoreleasepool {
         [NSWorkspace.sharedWorkspace activateFileViewerSelectingURLs:@[[NSURL fileURLWithPath:STR(path)]]];
+    }
+}
+
+void td_clipboard(TEXT(value)) {
+    @autoreleasepool {
+        [NSPasteboard.generalPasteboard clearContents];
+        [NSPasteboard.generalPasteboard setString:STR(value) forType:NSPasteboardTypeString];
     }
 }
 

@@ -14,7 +14,7 @@ priv fn plan_shelf_row(mut ui: UI, app: App, task: Task, y: f64, w: f64) needs {
     text(36.0, 10.0, w - 76.0, task.title, 14.0, t.text, MEDIUM, if task.done { STRIKE } else { 0 })
     Mac.hit(rect(33.0, 0.0, w - 68.0, 62.0), "Plan ${task.title}", .{
         token: bind(mut ui, .Open(task.id)), alternate: bind(mut ui, .Menu(task.id)),
-        drag: task.id.raw, radius: 11.0
+        drag: task.id.raw, radius: 11.0, minutes: planned_minutes(task, app.planner.options.duration)
     })
     if task.block is .Some(block) {
         let when = day_label(block.start / DAY, app.planner.now / DAY)
@@ -23,7 +23,9 @@ priv fn plan_shelf_row(mut ui: UI, app: App, task: Task, y: f64, w: f64) needs {
         hit(mut ui, rect(33.0, 30.0, w - 71.0, 28.0), "Show block for ${task.title}", .Plan(.Jump(task.id)))
     } else {
         fill(rect(37.0, 39.0, 7.0, 7.0), 3.5, color)
-        text(51.0, 34.0, w - 84.0, list, 12.0, t.sub)
+        let estimate = if task.plan.minutes is .Some(n) { duration_label(n) } else { "" }
+        text(51.0, 34.0, w - (if estimate.is_empty() { 84.0 } else { 134.0 }), list, 12.0, t.sub)
+        text(w - 78.0, 34.0, 66.0, estimate, 12.0, t.sub, MEDIUM, RIGHT)
     }
     icon_button(mut ui, w - 35.0, 5.0, 30.0,
         if task.block.is_some() { "calendar.badge.clock" } else { "calendar.badge.plus" },
@@ -300,7 +302,6 @@ priv fn week_panel(mut ui: UI, app: App, width: f64) needs { Mac } {
         y += height + 6.0
     }
     Mac.end()
-    let foot = "Drop to find ${duration_label(p.options.duration)} free"
-    text(18.0, h - 32.0, width - 36.0, foot, 12.0, t.sub, MEDIUM, CENTER)
+    text(18.0, h - 32.0, width - 36.0, "Drop a task to find a free time", 12.0, t.sub, MEDIUM, CENTER)
     Mac.end()
 }

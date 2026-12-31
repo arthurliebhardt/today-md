@@ -27,6 +27,8 @@ test "inline markers preserve a Unicode selection and toggle back off" {
     assert on_all("tomorrow", .Strike) == "~~tomorrow~~"
     assert on_all("x + y", .Code) == "`x + y`"
     assert on_all("x + y", .Fence) == "```\nx + y\n```"
+    assert on_all("Kyōto", .Link) == "[Kyōto](https://)" && at_end("See ", .Link) == "See [Link](https://)"
+    assert format_edit("Kyōto", .{ start: 0, end: 6 }, .Link) is .Some(e) && e.replacement[e.selection.start..] == ")"
     assert format_edit(line, .{ start: 6, end: 8 }, .Bold).is_none()
     assert at_end("End", .Divider) == "End\n---\n"
 }

@@ -25,7 +25,7 @@ priv fn shortcut_sheet(mut ui: UI) needs { Mac } {
         ["Undo or redo", "⌘Z  /  ⇧⌘Z"], ["Go back or close", "Esc"], ["Show keyboard shortcuts", "⌘/"],
         ["Inside a note", ""], ["Continue a list", "Return"], ["Indent or outdent a list", "Tab  /  ⇧Tab"]
     ]
-    for item in formatting_commands() { items.push([item.label.clone(), item.shortcut.clone()]) }
+    for item in formatting_commands() { if !item.key.is_empty() { items.push([item.label.clone(), item.shortcut.clone()]) } }
     let content = 34.0 * items.len().to_f64()
     let inner = Mac.scroll(rect(17.0, 63.0, w - 34.0, h - 82.0), content)
     let _ = Mac.scroll_height(content)

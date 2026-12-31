@@ -92,7 +92,7 @@ test "a calendar drop, resize, exact-time edit and undo share the regular storag
         clock_update(mut app.planner, base + 603)
         let id = app.store.board.tasks[1].id
         act(mut app, .Plan(.Drop(0)), id.raw, "${base + DAY + 540}")?
-        assert app.store.board.tasks[1].block is .Some(slot) && slot.minutes == 60
+        assert app.store.board.tasks[1].block is .Some(slot) && slot.minutes == 20
         act(mut app, .Plan(.Adjust(id)), base + 660, "90")?
         let task = app.store.board.tasks[1].clone()
         assert task.lane == .Today && task.block is .Some(t) && t.start == base + 660 && t.minutes == 90
@@ -137,6 +137,7 @@ test "the Week panel searches for the first free slot on the chosen date and sav
         act(mut app, .Plan(.Week), 0, "")?
         app.planner.feed.events.push(example_appointment(base + 512,60,"Meeting"))
         act(mut app, .Plan(.DefaultLength(30)), 0, "")?
+        app.store.board.tasks[1].plan.minutes = .None
         let id = app.store.board.tasks[1].id
         act(mut app, .Plan(.Drop(20817)), id.raw, "")?
         let task = app.store.board.tasks[1].clone()
@@ -250,4 +251,30 @@ test "a new calendar event describes its task and later edits leave that text al
     b.tasks[0].title = "Rewrite"
     let second = changed_links(b, saved, "me")
     assert second.len() == 1 && second[0].notes.is_empty() && second[0].old.is_some()
+}
+
+priv fn block_length(app: App, id: TaskId) -> Option<u64> {
+    let .Some(i) = task_index(app.store.board, id) else { return .None }
+    if app.store.board.tasks[i].block is .Some(block) { .Some(block.minutes) } else { .None }
+}
+
+test "a new block reserves the estimate and a moved block keeps its own length" {
+    provide { Mac, std.sys.MemFs } {
+        let base = 20817u64 * DAY
+        let app = blank_app("/a/workspace.json")?
+        clock_update(mut app.planner, base + 480)
+        app.store.clock = 1798600000
+        apply(mut app.store, .Capture([CaptureDraft { title: "Long", group: .Later, minutes: .Some(100) }, CaptureDraft { title: "Tiny", group: .Later, minutes: .Some(5) },
+            CaptureDraft { title: "Open", group: .Later }]))?
+        let ids: Vec<TaskId> = [t.id for t in app.store.board.tasks]
+        act(mut app, .Plan(.Drop(0)), ids[0].raw, "${base + DAY + 540}")?
+        assert block_length(app, ids[0]) == .Some(100)
+        act(mut app, .Plan(.Adjust(ids[0])), base + DAY + 600, "45")?
+        act(mut app, .Plan(.Drop(20819)), ids[0].raw, "")?
+        assert block_length(app, ids[0]) == .Some(45)
+        act(mut app, .Plan(.ScheduleNext(ids[1])), 0, "")?
+        assert block_length(app, ids[1]) == .Some(15)
+        act(mut app, .Plan(.Edit(ids[2])), 0, "")?
+        assert app.editor is .Schedule(d) && d.duration == "60"
+    }
 }

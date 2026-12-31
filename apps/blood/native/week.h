@@ -10,6 +10,9 @@ typedef struct {
     uint32_t tint, flags;
 } BlockSpec;
 
+// The length a dragged task reserves, for the preview under the pointer.
+extern NSPasteboardType const TDDragMinutes;
+
 @interface TDWeekGrid : NSView
 @property(nonatomic,copy) void (^send)(uint64_t action, uint64_t source, NSString *value);
 - (void)prepare:(GridSpec)spec;

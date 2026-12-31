@@ -15,7 +15,7 @@ priv enum Editor {
 
 @derive(Copy, Eq)
 priv enum Format {
-    Heading(u64), Bold, Italic, Strike, Code, Fence, Divider, Bullet, Numbered, Check
+    Heading(u64), Bold, Italic, Strike, Code, Link, Fence, Divider, Bullet, Numbered, Check
     Continue, Indent, Outdent
 }
 
@@ -34,7 +34,7 @@ priv enum Intent {
     Title, Note, Name, ChooseLane, SetLane(Lane), ChooseList, SetList(Option<ListId>)
     Mark, Favorite, Format(Format), FormatMenu, Check(u64), RemoveStep(u64), Source, Step, AddStep
     Prose, Expand, CloseTask, Autosave, SaveEdits, Discard, Resize, EndResize, FoldChecklist
-    Export, Import, ImportSwift, Markdown, OpenNote, ExportNote(TaskId), Reveal, ClearSamples
+    Export, Import, ImportSwift, Markdown, OpenNote, ExportNote(TaskId), CopyNote(TaskId), Reveal, ClearSamples
     ShowArchive, RevealNote(TaskId), Obsidian(TaskId), RefreshArchive, ArchiveEvent, KeepBoth
 }
 

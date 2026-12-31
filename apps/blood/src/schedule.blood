@@ -26,6 +26,13 @@ priv fn valid_block(block: TimeBlock) -> bool {
         block.calendar.is_empty() == block.key.is_empty()
 }
 
+// A block keeps its length when it moves. A new one reserves the estimate.
+priv fn planned_minutes(task: Task, standard: u64) -> u64 {
+    if task.block is .Some(block) { return block.minutes }
+    if task.plan.minutes is .Some(n) { return std.num.clamp(n, STEP, DAY) }
+    standard
+}
+
 priv fn monday(day: u64) -> u64 {
     // Zero is the uninitialized clock before the first local date sample.
     if day < 4 { return 0 }

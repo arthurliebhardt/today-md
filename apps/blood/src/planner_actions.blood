@@ -84,8 +84,8 @@ priv fn offer_time(mut app: App, id: Option<TaskId>, clicked: u64) fails { EditE
         let .Some(i) = task_index(app.store.board, task) else { fail .Missing }
         let t = app.store.board.tasks[i]
         title = t.title.clone()
+        duration = planned_minutes(t, duration)
         if t.block is .Some(block) {
-            duration = block.minutes
             start = block.start
             target = block.calendar.clone()
         }
@@ -195,8 +195,7 @@ priv fn save_block_draft(mut app: App) needs { Mac, std.sys.Fs } fails { EditErr
 priv fn place_task(mut app: App, id: TaskId, start: u64, length: u64) needs { Mac, std.sys.Fs } fails { StoreError, EditError } {
     let .Some(i) = task_index(app.store.board, id) else { fail .Missing }
     let task = app.store.board.tasks[i]
-    let duration = if length > 0 { length } else if task.block is .Some(prior) { prior.minutes }
-        else { app.planner.options.duration }
+    let duration = if length > 0 { length } else { planned_minutes(task, app.planner.options.duration) }
     if duration > DAY || start / DAY < FIRST_DAY || start / DAY > LAST_DAY { fail .Invalid }
     let at = std.num.min(start, (start / DAY + 1) * DAY - duration)
     if Mac.valid_time(at, duration) == 0 {
@@ -224,7 +223,7 @@ priv fn drop_time(mut app: App, id: TaskId, day: u64, raw: str) needs { Mac, std
         return
     }
     let .Some(i) = task_index(app.store.board, id) else { fail .Missing }
-    let minutes = if app.store.board.tasks[i].block is .Some(block) { block.minutes } else { app.planner.options.duration }
+    let minutes = planned_minutes(app.store.board.tasks[i], app.planner.options.duration)
     let earliest = if day == app.planner.now / DAY { app.planner.now + 1 } else { day * DAY }
     if available_time(app.store.board, app.planner, .Some(id), earliest, minutes, 1) is .Some(start) {
         place_task(mut app, id, start, minutes)?
@@ -319,7 +318,8 @@ priv fn change_calendar(mut app: App, action: PlanAction, source: u64, move valu
             show_time(mut app.planner, block.start)
         }
         .ScheduleNext(id) => {
-            let duration = app.planner.options.duration
+            let .Some(i) = task_index(app.store.board, id) else { fail .Missing }
+            let duration = planned_minutes(app.store.board.tasks[i], app.planner.options.duration)
             let next = available_time(app.store.board, app.planner, .Some(id), app.planner.now + 1, duration, 14)
             if next is .Some(time) {
                 place_task(mut app, id, time, duration)?

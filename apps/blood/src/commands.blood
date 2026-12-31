@@ -4,7 +4,7 @@ priv fn menus(mut ui: UI, app: App) needs { Mac } {
     command(mut ui, "File", "Quick Add…", if app.capture.shortcut_ready { "_" } else { "" }, .Capture(.Quick))
     if app.editor is .Task(_) {
         for item in formatting_commands() {
-            Mac.shortcut(item.key, bind(mut ui, .Format(item.style)), 1)
+            if !item.key.is_empty() { Mac.shortcut(item.key, bind(mut ui, .Format(item.style)), 1) }
         }
         Mac.shortcut("return", bind(mut ui, .Format(.Continue)), 1)
         Mac.shortcut("tab", bind(mut ui, .Format(.Indent)), 1)
@@ -80,6 +80,7 @@ priv fn task_menu(mut ui: UI, app: App, id: TaskId) needs { Mac } {
     if task.block.is_none() { option(mut ui, "Schedule Next Free Time", .Plan(.ScheduleNext(id))) }
     option(mut ui, "Open in Obsidian", .Obsidian(id))
     option(mut ui, "Show Markdown File in Finder", .RevealNote(id))
+    option(mut ui, "Copy Markdown", .CopyNote(id))
     option(mut ui, "Export Note…", .ExportNote(id))
     option(mut ui, if task.done { "Reopen" } else { "Complete" }, .Complete(id))
     option(mut ui, if task.starred { "Remove Star" } else { "Star" }, .Star(id))
@@ -191,6 +192,10 @@ priv fn resolve_menu(mut ui: UI, app: App, action: Intent) -> Option<Intent> nee
             for item in formatting_commands() {
                 if item.style is .Bold | .Bullet | .Divider { Mac.menu("", "", "", 0, 0) }
                 option(mut ui, item.label, .Format(item.style))
+            }
+            if working(app) {
+                Mac.menu("", "", "", 0, 0)
+                option(mut ui, "Create Follow-up from Selection", .Work(.FollowUp))
             }
         }
         .ChooseGroupLane => group_lanes(mut ui)

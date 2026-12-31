@@ -14,6 +14,8 @@ static void label(NSString *text, NSRect r, CGFloat size, NSFontWeight weight, N
         NSForegroundColorAttributeName:color, NSParagraphStyleAttributeName:style}];
 }
 
+NSPasteboardType const TDDragMinutes = @"com.today-md.blood.minutes";
+
 @interface TDWeekGrid ()
 @property GridSpec spec;
 @property NSInteger cursor;
@@ -164,7 +166,12 @@ static void label(NSString *text, NSRect r, CGFloat size, NSFontWeight weight, N
 - (BOOL)mouseDownCanMoveWindow { return NO; }
 - (CGFloat)dayWidth { return (NSWidth(self.bounds) - _spec.gutter) / 7; }
 - (NSInteger)column:(CGFloat)x { return MAX(0, MIN(6, (NSInteger)floor((x-_spec.gutter)/self.dayWidth))); }
-- (NSInteger)minute:(CGFloat)y { return MAX(0, MIN(1440-(NSInteger)_spec.duration, lround(y / _spec.scale / 15) * 15)); }
+- (NSInteger)minute:(CGFloat)y { return [self minute:y length:_spec.duration]; }
+- (NSInteger)minute:(CGFloat)y length:(NSInteger)length { return MAX(0, MIN(1440-length, lround(y / _spec.scale / 15) * 15)); }
+- (NSInteger)lengthOf:(id<NSDraggingInfo>)drag {
+    NSInteger minutes = [drag.draggingPasteboard stringForType:TDDragMinutes].integerValue;
+    return minutes > 0 ? MIN(1440, minutes) : (NSInteger)_spec.duration;
+}
 - (void)prepare:(GridSpec)spec {
     _spec = spec;
     _cursor = 0;
@@ -263,7 +270,8 @@ static void label(NSString *text, NSRect r, CGFloat size, NSFontWeight weight, N
 - (NSDragOperation)draggingUpdated:(id<NSDraggingInfo>)sender {
     NSPoint p = [self convertPoint:sender.draggingLocation fromView:nil];
     if (!sender.draggingSource || ![self insideDay:p]) { [self clearPreview]; return NSDragOperationNone; }
-    [self previewDay:[self column:p.x] minute:[self minute:p.y] length:_spec.duration];
+    NSInteger length = [self lengthOf:sender];
+    [self previewDay:[self column:p.x] minute:[self minute:p.y length:length] length:length];
     return NSDragOperationMove;
 }
 - (void)draggingExited:(id<NSDraggingInfo>)sender { [self clearPreview]; }
@@ -274,7 +282,7 @@ static void label(NSString *text, NSRect r, CGFloat size, NSFontWeight weight, N
     if (!sender.draggingSource || ![self insideDay:p]) return NO;
     uint64_t task = [[sender.draggingPasteboard stringForType:@"com.today-md.blood.local"] longLongValue];
     if (!task) return NO;
-    NSInteger minute = [self minute:p.y];
+    NSInteger minute = [self minute:p.y length:[self lengthOf:sender]];
     _send(_spec.drop, task, @((_spec.day+[self column:p.x])*1440+minute).stringValue);
     return YES;
 }

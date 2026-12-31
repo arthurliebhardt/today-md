@@ -175,6 +175,12 @@ priv fn format_edit(text: view str, span: TextRange, style: Format) -> Option<Te
         .Italic => .Some(wrap_selection(text, span, "_", "italic"))
         .Strike => .Some(wrap_selection(text, span, "~~", "text"))
         .Code => .Some(wrap_selection(text, span, "`", "code"))
+        .Link => {
+            let label = if span.start == span.end { "Link" } else { text[span.start..span.end].clone() }
+            // Leave the caret where the address goes.
+            let caret = label.len() + 11
+            .Some(TextEdit { span, replacement: "[$label](https://)", selection: .{ start: caret, end: caret } })
+        }
         .Fence => {
             let body = text[span.start..span.end]
             let left = if span.start > 0 && text.byte(span.start - 1) != '\n' { nl.clone() } else { "" }
@@ -214,6 +220,7 @@ priv fn formatting_commands() -> Vec<FormatCommand> {
         .{ style: .Italic, label: "Italic", key: "i", shortcut: "⌘I" }
         .{ style: .Strike, label: "Strikethrough", key: "S", shortcut: "⇧⌘S" }
         .{ style: .Code, label: "Inline Code", key: "k", shortcut: "⌘K" }
+        .{ style: .Link, label: "Insert Link", key: "", shortcut: "" }
         .{ style: .Fence, label: "Code Block", key: "`", shortcut: "⌘`" }
         .{ style: .Bullet, label: "Bullet List", key: "L", shortcut: "⇧⌘L" }
         .{ style: .Numbered, label: "Numbered List", key: "O", shortcut: "⇧⌘O" }
