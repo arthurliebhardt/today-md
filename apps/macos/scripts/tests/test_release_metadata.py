@@ -22,6 +22,25 @@ class ReleaseMetadataTests(unittest.TestCase):
             with self.subTest(tag=tag), self.assertRaises(ValueError):
                 metadata.version_for_tag(tag)
 
+    def test_editions_never_share_tags_feeds_or_bundles(self):
+        # A Blood release must not reach Swift users through "latest".
+        code = ("import importlib.util, json, sys; s = importlib.util.spec_from_file_location('m', sys.argv[1]);"
+                "m = importlib.util.module_from_spec(s); s.loader.exec_module(m);"
+                "print(json.dumps([m.EDITION, m.version_for_tag(sys.argv[2]), m.project_version()]))")
+        def load(edition, tag):
+            environment = {**os.environ, "TODAY_MD_EDITION": edition}
+            return subprocess.run([sys.executable, "-c", code, str(SCRIPTS / "release-metadata.py"), tag],
+                                  env=environment, capture_output=True, text=True)
+        swift, blood = (json.loads(load(*pair).stdout) for pair in (("swift", "v1.9.0"), ("blood", "blood-v1.9.0")))
+        for field in ("bundle", "tag", "feed"):
+            self.assertNotEqual(swift[0][field], blood[0][field])
+        self.assertIn("/latest/", swift[0]["feed"])
+        self.assertNotIn("/latest/", blood[0]["feed"])
+        self.assertEqual(swift[1], blood[1])
+        self.assertNotEqual(swift[2], blood[2])
+        for pair in (("swift", "blood-v1.9.0"), ("blood", "v1.9.0"), ("other", "v1.9.0")):
+            self.assertNotEqual(load(*pair).returncode, 0)
+
     def test_input_failures_do_not_expose_secret_values(self):
         version, _ = metadata.project_version()
         secret = "invalid-private-value-that-must-not-be-printed"

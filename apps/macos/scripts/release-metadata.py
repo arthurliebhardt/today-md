@@ -14,7 +14,26 @@ import xml.etree.ElementTree as ET
 
 ROOT = Path(__file__).resolve().parents[3]
 REPOSITORY = "arthurliebhardt/today-md"
-FEED_URL = f"https://github.com/{REPOSITORY}/releases/latest/download/appcast.xml"
+# GitHub serves one "latest" release and installed Swift apps update from it.
+# The Blood edition keeps its tags and its feed apart, so publishing either
+# app can never offer its build to users of the other one.
+EDITIONS = {
+    "swift": {
+        "bundle": "com.today-md.app",
+        "tag": "v",
+        "feed": f"https://github.com/{REPOSITORY}/releases/latest/download/appcast.xml",
+    },
+    "blood": {
+        "bundle": "com.today-md.blood",
+        "tag": "blood-v",
+        "feed": f"https://github.com/{REPOSITORY}/releases/download/blood-feed/appcast.xml",
+    },
+}
+EDITION_NAME = os.environ.get("TODAY_MD_EDITION") or "swift"
+if EDITION_NAME not in EDITIONS:
+    sys.exit(f"Unknown TODAY_MD_EDITION: {EDITION_NAME}")
+EDITION = EDITIONS[EDITION_NAME]
+FEED_URL = EDITION["feed"]
 SPARKLE = "{http://www.andymatuschak.org/xml-namespaces/sparkle}"
 
 
@@ -33,12 +52,21 @@ def decode(value, name, lengths=None):
 
 
 def version_for_tag(tag):
-    require(re.fullmatch(r"v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)", tag),
-            "Release tag must be a stable version in the form vX.Y.Z")
-    return tag[1:]
+    prefix = EDITION["tag"]
+    require(re.fullmatch(re.escape(prefix) + r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)", tag),
+            f"Release tag must be a stable version in the form {prefix}X.Y.Z")
+    return tag[len(prefix):]
 
 
 def project_version():
+    if EDITION_NAME == "blood":
+        with (ROOT / "apps/blood/assets/Info.plist").open("rb") as stream:
+            info = plistlib.load(stream)
+        package = (ROOT / "apps/blood/package.blood").read_text()
+        version, build = info["CFBundleShortVersionString"], info["CFBundleVersion"]
+        require(f'version: "{version}"' in package, "Info.plist and package.blood must agree on the version")
+        require(build.isdigit(), "CFBundleVersion must be a numeric, increasing build")
+        return [version, build]
     project = (ROOT / "apps/macos/Config/Version.xcconfig").read_text()
     values = []
     for setting in ("MARKETING_VERSION", "CURRENT_PROJECT_VERSION"):
@@ -55,7 +83,7 @@ def check_inputs():
                  "SPARKLE_PRIVATE_KEY"):
         require(bool(os.environ.get(name)), f"Required release configuration is missing: {name}")
     require(version_for_tag(os.environ["RELEASE_TAG"]) == project_version()[0],
-            "The release tag does not match MARKETING_VERSION; bump both app targets first")
+            "The release tag does not match the version in the source; bump it first")
     require(re.fullmatch(r"[A-Z0-9]{10}", os.environ["MACOS_TEAM_ID"]), "MACOS_TEAM_ID must be an Apple Team ID")
     decode(os.environ["SPARKLE_PUBLIC_ED_KEY"], "SPARKLE_PUBLIC_ED_KEY", (32,))
     decode(os.environ["SPARKLE_PRIVATE_KEY"], "SPARKLE_PRIVATE_KEY", (32, 64, 96))
@@ -67,7 +95,7 @@ def check_inputs():
 def check_app(app, tag, public_key):
     with (app / "Contents/Info.plist").open("rb") as stream:
         info = plistlib.load(stream)
-    require(info["CFBundleIdentifier"] == "com.today-md.app", "Unexpected application bundle ID")
+    require(info["CFBundleIdentifier"] == EDITION["bundle"], "Unexpected application bundle ID")
     require(info["CFBundleShortVersionString"] == version_for_tag(tag), "Archived version does not match the release tag")
     require(str(info["CFBundleVersion"]).isdigit(), "CFBundleVersion must be numeric")
     require(info.get("SUFeedURL") == FEED_URL, "The archive does not use the stable GitHub update feed")
@@ -148,7 +176,7 @@ def main():
         content, _ = signed_feed(args.feed)
         builds = [item.findtext(f"{SPARKLE}version", "") for item in ET.fromstring(content).findall("./channel/item")]
         require(all(build.isdigit() and int(build) < int(args.build) for build in builds),
-                "CURRENT_PROJECT_VERSION must exceed every build in the existing stable feed")
+                "The build number must exceed every build in the existing stable feed")
 
 
 if __name__ == "__main__":
