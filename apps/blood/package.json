@@ -1,0 +1,11 @@
+{
+  "name": "@today-md/blood",
+  "private": true,
+  "scripts": {
+    "build": "bash scripts/build.sh",
+    "dev": "bash scripts/dev-run.sh",
+    "test": "bash scripts/test.sh",
+    "type-check": "bash scripts/blood.sh check",
+    "lint": "bash scripts/blood.sh lint"
+  }
+}

@@ -1,0 +1,92 @@
+namespace today
+
+priv fn list_row(mut ui: UI, app: App, task: Task, y: f64, w: f64, lines: Vec<str>) needs { Mac } {
+    let b = app.store.board
+    let t = ui.theme
+    let color = if project(b, task.list) is .Some(p) { tint(t, p.color) } else { t.faint }
+    let height = 52.0 + lines.len().to_f64() * 21.0
+    Mac.panel(rect(8.0, y, w, height), task_surface(ui, app, task.id, 14.0))
+    let label_color = if task.done { t.faint } else { t.text }
+    let mark = if app.query.is_empty() { 0u32 } else { HIGHLIGHT }
+    text(46.0, 15.0, w - 455.0, task.title, 15.0, label_color, MEDIUM, mark | if task.done { STRIKE } else { 0 })
+    for i in 0..lines.len() {
+        text(46.0, 41.0 + 21.0 * i.to_f64(), w - 77.0, lines[i], 13.5, t.sub, 0.0, HIGHLIGHT)
+    }
+    let checks = checklist(task.note)
+    if !checks.items.is_empty() {
+        icon(w - 402.0, 15.0, 22.0, "checklist", 13.0, t.sub)
+        text(w - 376.0, 17.0, 44.0, "${checks.done}/${checks.items.len()}", 12.5, t.sub, MEDIUM)
+    } else if !task.note.is_empty() {
+        icon(w - 368.0, 15.0, 22.0, "note.text", 13.0, t.sub)
+    }
+    fill(rect(w - 318.0, 22.0, 8.0, 8.0), 4.0, color)
+    text(w - 302.0, 17.0, 104.0, list_label(b, task.list), 13.0, t.sub, MEDIUM, mark)
+    icon(w - 191.0, 15.0, 22.0, lane_icon(task.lane), 13.0, tint(t, lane_color(task.lane)), MEDIUM)
+    text(w - 162.0, if task.block.is_some() { 8.0 } else { 17.0 }, 76.0, lane_name(task.lane), 13.0, t.sub, MEDIUM)
+    if task.block is .Some(block) {
+        text(w - 162.0, 25.0, 83.0, "${short_day(block.start / DAY)} ${clock_text(block.start)}", 12.0, t.accent, MEDIUM)
+    }
+    Mac.hit(rect(0.0, 0.0, w, height), "Edit ${task.title}", .{
+        token: bind(mut ui, .Open(task.id)), alternate: bind(mut ui, .Menu(task.id)), drag: task.id.raw, radius: 14.0
+    })
+    let label = if task.done { "Reopen" } else { "Complete" }
+    let glyph = if task.done { "checkmark.circle.fill" } else { "circle" }
+    let color_check = if task.done { tint(t, .Green) } else { t.faint }
+    icon_button(mut ui, 7.0, 10.0, 32.0, glyph, "$label ${task.title}", color_check, .Complete(task.id), 17.0)
+    icon_button(mut ui, w - 74.0, 10.0, 32.0, if task.starred { "star.fill" } else { "star" },
+        if task.starred { "Remove star" } else { "Star task" }, if task.starred { t.star } else { t.faint }, .Star(task.id), 14.0)
+    icon_button(mut ui, w - 39.0, 10.0, 32.0, "ellipsis", "Task actions", t.sub, .Menu(task.id), 14.0)
+    Mac.end()
+}
+
+priv fn list_view(mut ui: UI, app: App, rows: Vec<u64>, x: f64) needs { Mac } {
+    let t = ui.theme
+    let searching = !app.query.trim_view().is_empty()
+    let w = ui.w - x - 24.0
+    let content = rows.len().to_f64() * 60.0
+    let previews: Vec<Vec<str>> = []
+    if searching {
+        let words = std.text.split_whitespace(app.query)
+        for i in rows {
+            let lines = matching_lines(displayed_task(app, i).note, words)
+            content += 21.0 * lines.len().to_f64()
+            previews.push(move lines)
+        }
+    }
+    let h = std.num.clamp(content + 64.0, 190.0, ui.h - 137.0)
+    Mac.glass(rect(x, 117.0, w, h), 25.0, 0, 0)
+    fill(rect(0.0, 0.0, w, h), 25.0, t.surface)
+    if rows.is_empty() {
+        let title = if searching { "No matching tasks" } else { "No tasks here" }
+        let hint = if searching { "Try another title, list or note." } else { "New tasks will appear here." }
+        icon(w / 2.0 - 20.0, 34.0, 40.0, if searching { "magnifyingglass" } else { "tray" }, 26.0, t.accent)
+        text(16.0, 82.0, w - 32.0, title, 18.0, t.text, SEMI, CENTER)
+        text(16.0, 112.0, w - 32.0, hint, 14.0, t.sub, MEDIUM, CENTER)
+    } else {
+        let what = if searching { "result" } else { "task" }
+        let label = if rows.len() == 1 { "1 $what" } else { "${rows.len()} ${what}s" }
+        text(29.0, 16.0, w - 440.0, label, 13.0, t.sub, SEMI)
+        text(w - 333.0, 16.0, 108.0, "List", 13.0, t.sub, SEMI)
+        text(w - 207.0, 16.0, 108.0, "Lane", 13.0, t.sub, SEMI)
+        let inner = Mac.scroll(rect(6.0, 45.0, w - 12.0, h - 54.0), content + 4.0)
+        let offset = Mac.scroll_height(content + 4.0)
+        if searching {
+            let top = 2.0
+            for i in 0..rows.len() {
+                let height = 60.0 + 21.0 * previews[i].len().to_f64()
+                if in_view(top, height, offset, h - 54.0) {
+                    list_row(mut ui, app, displayed_task(app, rows[i]), top, inner - 16.0, previews[i])
+                }
+                top += height
+            }
+        } else {
+            let first = std.num.max(0.0, (offset - 240.0) / 60.0).to_u64()
+            let end = std.num.min(rows.len(), first + (h / 60.0).to_u64() + 10)
+            for i in first..end {
+                list_row(mut ui, app, displayed_task(app, rows[i]), 2.0 + i.to_f64() * 60.0, inner - 16.0, [])
+            }
+        }
+        Mac.end()
+    }
+    Mac.end()
+}

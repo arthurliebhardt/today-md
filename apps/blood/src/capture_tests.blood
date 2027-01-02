@@ -1,0 +1,162 @@
+namespace today
+
+test "Quick Add is independent of the current list, preserves the board and saves exactly once" {
+    provide { Mac, std.sys.MemFs } {
+        let app = App { store: open_store("/workspace.json")? }
+        let start = app.store.board.clone()
+        let list = start.lists[1].id
+        act(mut app, .Scope(.List(list)), 0, "")?
+        act(mut app, .Open(start.tasks[2].id), 0, "")?
+        act(mut app, .Capture(.Quick), 0, "")?
+        act(mut app, .Capture(.Title), 0, "  Meet Zoë at the station  ")?
+        act(mut app, .Capture(.Create), 0, "")?
+        act(mut app, .Capture(.Create), 0, "")?
+        assert app.capture.kind == .Hidden && app.capture.title.is_empty()
+        assert app.scope == .List(list) && selected(app, start.tasks[2].id)
+        assert app.store.undo.len() == 1 && app.store.archive.records.len() == 13
+        let saved = open_store(app.store.path)?
+        let task = saved.board.tasks[0]
+        assert task.title == "Meet Zoë at the station" && task.lane == .Today && task.list.is_none()
+        assert read_file(note_path(saved, task.id)?)?.contains("Meet Zoë at the station")
+        act(mut app, .Undo, 0, "")?
+        assert app.store.board == start
+    }
+}
+
+test "Quick Add pauses on empty or failed saves, keeps dismissed text and cancels explicitly" {
+    provide { Mac, std.sys.MemFs } {
+        let app = App { store: open_store("/board")? }
+        act(mut app, .Capture(.Quick), 0, "")?
+        act(mut app, .Capture(.Title), 0, "    ")?
+        act(mut app, .Capture(.Create), 0, "")?
+        assert !app.capture.error.is_empty() && app.capture.kind == .Quick
+        act(mut app, .Capture(.Title), 0, "Do not lose this")?
+        save("/board", "outside change")?
+        act(mut app, .Capture(.Create), 0, "")?
+        assert app.capture.kind == .Quick && !app.capture.error.is_empty()
+        assert app.capture.title == "Do not lose this" && app.store.undo.is_empty()
+        act(mut app, .Capture(.Dismiss), 0, "")?
+        act(mut app, .Capture(.Menu), 0, "")?
+        assert app.capture.title == "Do not lose this"
+        act(mut app, .Capture(.Cancel), 0, "")?
+        assert app.capture.title.is_empty() && app.capture.kind == .Hidden
+        assert read_file("/board")? == "outside change"
+    }
+}
+
+test "capturing from the menu bar while composing a task or list never reuses a reserved ID" {
+    provide { Mac, std.sys.MemFs } {
+        let app = App { store: open_store("/board")? }
+        let list = app.store.board.lists[2].id
+        act(mut app, .Add(.Week), 0, "")?
+        act(mut app, .Title, 0, "Original draft")?
+        act(mut app, .Prose, 0, "Keep this note")?
+        act(mut app, .Capture(.Menu), 0, "")?
+        act(mut app, .Capture(.Pick(.Some(list))), 0, "")?
+        act(mut app, .Capture(.Title), 0, "From menu")?
+        act(mut app, .Capture(.Create), 0, "")?
+        let captured = app.store.board.tasks[0].clone()
+        assert captured.list == .Some(list) && captured.lane == .Today && captured.title == "From menu"
+        assert displayed_task(app, 0) == captured
+        assert app.capture.kind == .Menu && app.capture.title.is_empty()
+        act(mut app, .Capture(.Open(captured.id)), 0, "")?
+        assert app.editor is .Task(e) && e.draft.title == "Original draft"
+        act(mut app, .Capture(.Dismiss), 0, "")?
+        act(mut app, .Submit, 0, "")?
+        assert app.store.board.tasks[1] == captured
+        assert app.store.board.tasks[0].id != captured.id && app.store.board.tasks[0].note == "Keep this note"
+        act(mut app, .AddList, 0, "")?
+        act(mut app, .Name, 0, "List draft")?
+        act(mut app, .Capture(.Quick), 0, "")?
+        act(mut app, .Capture(.Title), 0, "First from another app")?
+        act(mut app, .Capture(.Create), 0, "")?
+        act(mut app, .Submit, 0, "")?
+        let reopened = open_store("/board")?
+        assert reopened.archive_issue.is_none() && reopened.board.lists.len() == 5 && reopened.board.tasks.len() == 15
+        assert reopened.board.lists[4].name == "List draft" && reopened.board.tasks[0].title == "First from another app"
+        assert reopened.board.lists[4].id.raw != reopened.board.tasks[0].id.raw
+    }
+}
+
+test "the menu shows open Today tasks in order, limits rows and never undoes a repeated completion" {
+    provide { Mac, std.sys.MemFs } {
+        let app = App { store: open_store("/board")? }
+        let initial = today_preview(app.store.board)
+        assert initial.count == 4 && initial.rows == [0u64, 1, 2, 3]
+        act(mut app, .Capture(.Menu), 0, "")?
+        for i in 0..5u64 {
+            act(mut app, .Capture(.Title), 0, "Item $i")?
+            act(mut app, .Capture(.Create), 0, "")?
+        }
+        let shown = today_preview(app.store.board)
+        assert shown.count == 9 && shown.rows.len() == 6 && app.store.board.tasks[shown.rows[0]].title == "Item 4"
+        let task = app.store.board.tasks[0].clone()
+        act(mut app, .Capture(.Complete(task.id)), 0, "")?
+        act(mut app, .Capture(.Complete(task.id)), 0, "")?
+        assert app.capture.kind == .Menu && app.store.undo.len() == 6 && today_preview(app.store.board).count == 8
+        assert open_store("/board")?.board.tasks[0].done && read_file(note_path(app.store, task.id)?)?.contains("done: true")
+        act(mut app, .Capture(.Workspace), 0, "")?
+        assert app.capture.kind == .Hidden
+        act(mut app, .Undo, 0, "")?
+        assert app.store.board.tasks[0] == task
+    }
+}
+
+test "menu actions leave unrelated note drafts alone and open the requested task even after a search" {
+    provide { Mac, std.sys.MemFs } {
+        let app = App { store: open_store("/board")? }
+        let active = app.store.board.tasks[1].id
+        let other = app.store.board.tasks[0].id
+        act(mut app, .Query, 0, "Send notes")?
+        act(mut app, .Open(active), 0, "")?
+        act(mut app, .Prose, 0, "Unfinished notes")?
+        act(mut app, .Capture(.Menu), 0, "")?
+        act(mut app, .Capture(.Complete(other)), 0, "")?
+        assert app.editor is .Task(e) && e.draft.note == "Unfinished notes" && e.dirty
+        let next = app.store.board.tasks[2].id
+        act(mut app, .Capture(.Open(next)), 0, "")?
+        assert selected(app, next) && app.query.is_empty() && app.scope == .All
+        assert app.store.board.tasks[1].note == "Unfinished notes" && app.store.board.tasks[0].done
+    }
+}
+
+test "a capture cannot overwrite an inline entry or a simultaneous Markdown addition" {
+    provide { Mac, std.sys.MemFs } {
+        let app = App { store: open_store("/board")? }
+        act(mut app, .StartEntry(.Week), 0, "")?
+        act(mut app, .EntryTitle, 0, "Inside")?
+        let note = std.path.join(archive_dir(app.store.path), "Outside.md")
+        save(note, "# Outside\nNotes")?
+        act(mut app, .ArchiveEvent, 0, "")?
+        act(mut app, .Capture(.Quick), 0, "")?
+        act(mut app, .Capture(.Title), 0, "Quick")?
+        act(mut app, .Capture(.Create), 0, "")?
+        assert app.editor is .Entry(e) && e.title == "Inside"
+        act(mut app, .Submit, 0, "")?
+        let reopened = open_store("/board")?
+        assert reopened.archive_issue.is_none() && reopened.archive.records.len() == 15
+        assert reopened.board.tasks[0].title == "Inside" && reopened.board.tasks[1].title == "Quick"
+        assert reopened.board.tasks[14].title == "Outside"
+    }
+}
+
+test "capture options load from earlier preferences, persist separately and do not write Markdown" {
+    provide { Mac, std.sys.MemFs } {
+        let app = App { store: open_store("/board")? }
+        let index = read_file(index_path(app.store.path))?
+        save(prefs_path(app.store), r#"{"layout":"List","sidebar":false,"details_width":433}"#)?
+        app.prefs = preferences(app.store)
+        assert app.prefs.layout == .List && !app.prefs.sidebar && app.prefs.details_width == 433
+        assert app.prefs.menu_bar && app.prefs.global_shortcut && app.prefs.edge_preview
+        act(mut app, .Capture(.Preview), 0, "")?
+        assert !app.capture.focus && app.capture.kind == .Preview
+        act(mut app, .Integration(.Edge), 0, "")?
+        act(mut app, .Capture(.Preview), 0, "")?
+        assert app.capture.kind == .Hidden
+        act(mut app, .Integration(.MenuBar), 0, "")?
+        act(mut app, .Integration(.Shortcut), 0, "")?
+        let prefs = preferences(app.store)
+        assert !prefs.menu_bar && !prefs.global_shortcut && !prefs.edge_preview && prefs.details_width == 433
+        assert app.store.undo.is_empty() && read_file(index_path(app.store.path))? == index
+    }
+}

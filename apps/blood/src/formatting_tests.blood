@@ -1,0 +1,137 @@
+namespace today
+
+priv fn converted(text: str, span: TextRange, style: Format) -> str {
+    let .Some(edit) = format_edit(text, span, style) else { return text.clone() }
+    assert edit.span.start <= edit.span.end && edit.span.end <= text.len()
+    assert edit.selection.start <= edit.selection.end && edit.selection.end <= edit.replacement.len()
+    assert edit.replacement.is_char_boundary(edit.selection.start)
+    assert edit.replacement.is_char_boundary(edit.selection.end)
+    "${text[..edit.span.start]}${edit.replacement}${text[edit.span.end..]}"
+}
+
+priv fn at_end(text: str, style: Format) -> str {
+    converted(text, .{ start: text.len(), end: text.len() }, style)
+}
+
+priv fn on_all(text: str, style: Format) -> str {
+    converted(text, .{ start: 0, end: text.len() }, style)
+}
+
+test "inline markers preserve a Unicode selection and toggle back off" {
+    let line = "Trip 🗾 notes"
+    let span = TextRange { start: 5, end: 9 }
+    let bold = converted(line, span, .Bold)
+    assert bold == "Trip **🗾** notes"
+    assert converted(bold, .{ start: 7, end: 11 }, .Bold) == line
+    assert on_all("Résumé", .Italic) == "_Résumé_"
+    assert on_all("tomorrow", .Strike) == "~~tomorrow~~"
+    assert on_all("x + y", .Code) == "`x + y`"
+    assert on_all("x + y", .Fence) == "```\nx + y\n```"
+    assert on_all("Kyōto", .Link) == "[Kyōto](https://)" && at_end("See ", .Link) == "See [Link](https://)"
+    assert format_edit("Kyōto", .{ start: 0, end: 6 }, .Link) is .Some(e) && e.replacement[e.selection.start..] == ")"
+    assert format_edit(line, .{ start: 6, end: 8 }, .Bold).is_none()
+    assert at_end("End", .Divider) == "End\n---\n"
+}
+
+test "line formatting respects heading levels, existing marks and trailing selection boundaries" {
+    assert on_all("# Today\nWork", .Heading(3)) == "### Today\n### Work"
+    assert on_all("First\nSecond\nThird", .Numbered) == "1. First\n2. Second\n3. Third"
+    assert on_all("- [x] Already\nBuy milk", .Check) == "- [x] Already\n- [ ] Buy milk"
+    assert on_all("1. One\n2. Two", .Bullet) == "- One\n- Two"
+    assert converted("One\nTwo\nThree", .{ start: 0, end: 8 }, .Bullet) == "- One\n- Two\nThree"
+    assert at_end("1. Step\n", .Numbered) == "1. Step\n2. "
+    assert at_end("4🎉", .Bullet) == "- 4🎉"
+    assert at_end("", .Heading(2)) == "## "
+}
+
+test "return continues only actual lists and exits a second empty item" {
+    assert at_end("Note", .Continue) == "Note\n"
+    assert at_end("1. First", .Continue) == "1. First\n2. "
+    assert at_end("  11) Next", .Continue) == "  11) Next\n  12) "
+    assert at_end("- [x] Checked", .Continue) == "- [x] Checked\n- [ ] "
+    assert at_end("- [ ]", .Continue) == "- [ ]\n- [ ] "
+    assert at_end("- [ ]\n- [ ] ", .Continue) == "- [ ]\n\n"
+    assert at_end("- First\n- ", .Continue) == "- First\n\n"
+    assert at_end("1. Item\r\n2. ", .Continue) == "1. Item\r\n\r\n"
+    assert at_end("3.14 is pi", .Continue) == "3.14 is pi\n"
+    assert at_end("```text\n- [ ] code", .Continue) == "```text\n- [ ] code\n"
+    assert at_end("~~~\n~~~\n* Step", .Continue) == "~~~\n~~~\n* Step\n* "
+}
+
+test "indentation edits only list lines and stops at three levels" {
+    let first = "- Item\nParagraph\n1. Numbered\n- [ ] Check"
+    let next = "    - Item\nParagraph\n    1. Numbered\n    - [ ] Check"
+    assert on_all(first, .Indent) == next
+    assert on_all(next, .Outdent) == first
+    assert at_end("            - Deep", .Indent) == "            - Deep"
+    assert at_end("• Ship", .Indent) == "    • Ship"
+    assert at_end("\t- Item", .Outdent) == "- Item"
+}
+
+test "removing one step preserves duplicate steps, Unicode, code examples and adjacent text" {
+    let text = "🍎\r\n- [x] First\r\n* [ ] First\r\n~~~\n- [ ] Keep\n~~~"
+    let checks = checklist(text).items
+    assert remove_check(text, checks[1].offset)? == "🍎\r\n- [x] First\r\n~~~\n- [ ] Keep\n~~~"
+    assert remove_check("- [ ] One", 3)? == ""
+    let last = "Note\n- [x] Two"
+    assert remove_check(last, 8)? == "Note"
+    assert (try remove_check(text, 0)).is_err()
+    provide { Mac, std.sys.MemFs } {
+        let app = App { store: open_store("/board")? }
+        let t = app.store.board.tasks[4].clone()
+        act(mut app, .Open(t.id), 0, "")?
+        act(mut app, .RemoveStep(checklist(t.note).items[1].offset), 0, "")?
+        assert !open_store("/board")?.board.tasks[4].note.contains("Find a ryokan")
+        act(mut app, .Undo, 0, "")?
+        assert app.store.board.tasks[4].note == t.note
+    }
+}
+
+test "note styles preserve the original UTF-8 positions and skip inline marks inside code" {
+    let source = "# Project 🛶\nReview **船** with _Zoë_.\n~~Removed~~ and `inline`.\n[Read me](notes.md)\n~~~\n**example**\n~~~"
+    for dark in [true, false] {
+        let runs = note_styles(source, 15.0, theme(dark))
+        let previous = 0u64
+        let bold = false
+        let italic = false
+        let strike = false
+        let link = false
+        let code = false
+        let heading = false
+        for run in runs {
+            assert run.start >= previous && run.end > run.start && run.end <= source.len()
+            let text = source[run.start..run.end]
+            if text == "船" { bold = run.ink.weight == BOLD }
+            if text == "Zoë" { italic = run.ink.flags == ITALIC }
+            if text == "Removed" { strike = run.ink.flags == STRIKE }
+            if text == "Read me" { link = run.ink.flags == LINK }
+            if text == "**example**" { code = run.ink.flags == MONO }
+            if text == "Project 🛶" { heading = run.ink.size > 15.0 }
+            previous = run.end
+        }
+        assert bold && italic && strike && code && link && heading
+    }
+}
+
+test "styling does not hide filename underscores or consume checkbox text as a link" {
+    let t = theme(false)
+    assert note_styles("release_build_notes.md", 14.0, t).is_empty()
+    let line = "- [ ] Read [notes](file.md)"
+    let runs = note_styles(line, 14.0, t)
+    assert runs.len() == 4 && runs[0].ink.flags == CHECK_MARK
+    assert line[runs[2].start..runs[2].end] == "notes" && runs[2].ink.flags == LINK
+}
+
+test "formatting edits stay on character boundaries for every caret position" {
+    let line = "🚆 12日目\n- [x] 包む\nAño ☀️\n"
+    for i in 0..(line.len() + 1) {
+        if !line.is_char_boundary(i) { continue }
+        let caret = TextRange { start: i, end: i }
+        for item in formatting_commands() {
+            let _ = converted(line, caret, item.style)
+        }
+        let _ = converted(line, caret, .Continue)
+        let _ = converted(line, caret, .Indent)
+        let _ = converted(line, caret, .Outdent)
+    }
+}

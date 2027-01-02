@@ -4,13 +4,16 @@
   "packageManager": "pnpm@10.30.3",
   "scripts": {
     "build": "turbo run build",
+    "build:blood": "bash apps/blood/scripts/build.sh",
     "build:landingpage": "turbo run build --filter=@today-md/landingpage",
     "build:macos": "turbo run build --filter=@today-md/macos",
-    "dev": "turbo run dev",
+    "dev": "turbo run dev --filter=@today-md/macos --filter=@today-md/landingpage",
+    "dev:blood": "bash apps/blood/scripts/dev-run.sh",
     "dev:landingpage": "turbo run dev --filter=@today-md/landingpage",
     "dev:macos": "turbo run dev --filter=@today-md/macos",
     "lint": "turbo run lint",
     "test": "turbo run test",
+    "test:blood": "bash apps/blood/scripts/test.sh",
     "type-check": "turbo run type-check"
   },
   "devDependencies": {

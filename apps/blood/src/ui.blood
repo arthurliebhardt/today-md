@@ -1,0 +1,244 @@
+namespace today
+
+@derive(Copy, Eq, std.Json)
+priv enum Layout { Board, List, Planner, Workspace }
+
+@derive(Copy, Eq, std.Json)
+priv enum Appearance { System, Light, Dark }
+
+priv struct LaneDraft { lane: Lane, title: str = "" }
+
+priv enum Editor {
+    None, Entry(LaneDraft), Task(TaskEditor), Group(Selection), List(Project), Settings, CaptureSettings, Shortcuts, FolderSync, Updates
+    Week, Schedule(BlockDraft), CalendarSettings, Appointment(Appointment)
+}
+
+@derive(Copy, Eq)
+priv enum Format {
+    Heading(u64), Bold, Italic, Strike, Code, Link, Fence, Divider, Bullet, Numbered, Check
+    Continue, Indent, Outdent
+}
+
+@derive(Copy, Eq)
+priv enum Intent {
+    Scope(Scope), Layout(Layout), Sidebar, Settings, Appearance(Appearance)
+    Search, Query, Clear, Dismiss, Submit, Undo, Redo
+    Add(Lane), Open(TaskId), Menu(TaskId), Star(TaskId), Complete(TaskId), Remove(TaskId)
+    StartEntry(Lane), EntryTitle, ExpandEntry, FocusToday, Collapse(Lane)
+    Capture(CaptureAction), CaptureSettings, Integration(CaptureOption), HideWorkspace
+    Plan(PlanAction), FolderSync, Sync(SyncAction), Work(WorkAction), Updates, Update(UpdateAction)
+    Focus(Lane), Fold(Lane), DropDone(Lane), Pick(TaskId), Range(TaskId), SelectAll
+    ApplyToSelection(Batch), ChooseGroupLane, ChooseGroupList, Shortcuts
+    Toggle(TaskId, u64), Move(TaskId, Lane), Drop(Lane, Option<TaskId>), Assign(Option<ListId>)
+    AddList, EditList(ListId), RemoveList(ListId), PickColor(Color), PickIcon(Symbol)
+    Title, Note, Name, ChooseLane, SetLane(Lane), ChooseList, SetList(Option<ListId>)
+    Mark, Favorite, Format(Format), FormatMenu, Check(u64), RemoveStep(u64), Source, Step, AddStep
+    Prose, Expand, CloseTask, Autosave, SaveEdits, Discard, Resize, EndResize, FoldChecklist
+    Export, Import, ImportSwift, Markdown, OpenNote, ExportNote(TaskId), CopyNote(TaskId), Reveal, ClearSamples
+    ShowArchive, RevealNote(TaskId), Obsidian(TaskId), RefreshArchive, ArchiveEvent, KeepBoth
+}
+
+@derive(Copy, Eq, std.Json)
+priv struct Preferences {
+    layout: Layout = .Board
+    appearance: Appearance = .System
+    sidebar: bool = true
+    details_width: u64 = 380
+    // Zero sizes the Workspace list to the window.
+    list_width: u64 = 0
+    expanded: CompletedLanes = .{}
+    columns: Columns = .{}
+    menu_bar: bool = true
+    global_shortcut: bool = true
+    edge_preview: bool = true
+}
+
+priv struct App {
+    store: Store
+    prefs: Preferences = .{}
+    scope: Scope = .All
+    focused_lane: Lane = .Today
+    reveal_lane: Option<Lane> = .None
+    query: str = ""
+    date: str = ""
+    editor: Editor = .None
+    capture: Capture = .{}
+    planner: Planner = .{}
+    sync: FolderSync = .{}
+    workspace: WorkspaceState = .{}
+    focus: str = ""
+    compact: bool = false
+    docked: bool = false
+    error: str = ""
+    refresh_pending: bool = false
+    note_conflict: bool = false
+}
+
+priv fn list_mode(app: App) -> bool {
+    app.prefs.layout is .List | .Planner | .Workspace || app.scope is .Completed | .Today || !app.query.trim_view().is_empty()
+}
+
+@derive(Copy)
+priv struct Theme {
+    dark: bool
+    text: u32
+    sub: u32
+    faint: u32
+    accent: u32
+    edge: u32
+    card: u32
+    selected: u32
+    rule: u32
+    surface: u32
+    control: u32
+    star: u32
+}
+
+priv fn theme(dark: bool) -> Theme {
+    if dark {
+        Theme {
+            dark, text: 0xf6f8ffff, sub: 0xd1daebff, faint: 0xa2b4ceff
+            accent: 0x7bbaffff, edge: 0xffffff24, card: 0x30374ed9
+            selected: 0x80b6ff33, rule: 0xe9f2ff24, surface: 0x10182c4a
+            control: 0xe2edff23, star: 0xffc653ff
+        }
+    } else {
+        Theme {
+            dark, text: 0x14233bff, sub: 0x43536bff, faint: 0x667891ff
+            accent: 0x0865ddff, edge: 0xffffff9e, card: 0xffffff9e
+            selected: 0xffffff8c, rule: 0x2d548026, surface: 0xffffff32
+            control: 0x183e7012, star: 0xf39b00ff
+        }
+    }
+}
+
+priv fn tint(t: Theme, c: Color) -> u32 {
+    match c {
+        .Blue => if t.dark { 0x69b5ffff } else { 0x237df7ff }
+        .Purple => if t.dark { 0xc499ffff } else { 0x9251eaff }
+        .Coral => if t.dark { 0xff8b86ff } else { 0xea554eff }
+        .Teal => if t.dark { 0x54dbcfff } else { 0x00a699ff }
+        .Orange => if t.dark { 0xffb16aff } else { 0xf38023ff }
+        .Pink => if t.dark { 0xff83c1ff } else { 0xe53a81ff }
+        .Green => if t.dark { 0x6edd90ff } else { 0x24ad5eff }
+        .Gold => if t.dark { 0xffdc69ff } else { 0xe2a200ff }
+    }
+}
+
+priv fn symbol(icon: Symbol) -> str {
+    match icon {
+        .Case => "briefcase.fill"
+        .Person => "person.fill"
+        .House => "house.fill"
+        .Plane => "airplane"
+        .Heart => "heart.fill"
+        .Book => "book.fill"
+        .Brush => "paintbrush.fill"
+        .Leaf => "leaf.fill"
+        .Folder => "folder.fill"
+        .Code => "chevron.left.forwardslash.chevron.right"
+        .Checklist => "checklist"
+        .Calendar => "calendar"
+        .Study => "graduationcap.fill"
+        .Star => "star.fill"
+        .Bolt => "bolt.fill"
+        .Cart => "cart.fill"
+        .Food => "fork.knife"
+        .Music => "music.note"
+        .Game => "gamecontroller.fill"
+        .Gym => "dumbbell.fill"
+        .Tag => "tag.fill"
+        .Palette => "paintpalette.fill"
+    }
+}
+
+priv fn lane_icon(lane: Lane) -> str {
+    match lane {
+        .Today => "sun.max.fill"
+        .Week => "calendar"
+        .Backlog => "tray.full.fill"
+    }
+}
+
+priv fn lane_color(lane: Lane) -> Color {
+    match lane {
+        .Today => .Orange
+        .Week => .Blue
+        .Backlog => .Purple
+    }
+}
+
+priv struct UI {
+    w: f64
+    h: f64
+    theme: Theme
+    actions: Vec<Intent> = []
+}
+
+// Tokens 0 and 1 belong to the window. All other events refer to the current
+// frame's typed commands. They never contain pointers into the board.
+priv fn bind(mut ui: UI, intent: Intent) -> u64 {
+    ui.actions.push(intent)
+    ui.actions.len() + 1
+}
+
+priv const MEDIUM: f64 = 0.23
+priv const SEMI: f64 = 0.30
+priv const BOLD: f64 = 0.4
+priv const CENTER: u32 = 1
+priv const RIGHT: u32 = 2
+priv const STRIKE: u32 = 4
+priv const MONO: u32 = 8
+priv const WRAP: u32 = 16
+priv const HIGHLIGHT: u32 = 32
+
+priv fn text(x: f64, y: f64, width: f64, value: str, size: f64, color: u32, weight: f64 = 0.0, flags: u32 = 0)
+    needs { Mac } {
+    let h = if flags & WRAP != 0 { size * 2.7 } else { size * 1.4 }
+    Mac.text(rect(x - 2.0, y, width + 4.0, h), value, .{ size, color, weight, flags })
+}
+
+priv fn icon(x: f64, y: f64, box: f64, name: str, size: f64, color: u32, weight: f64 = 0.0) needs { Mac } {
+    Mac.icon(rect(x, y, box, box), name, .{ size, color, weight })
+}
+
+priv fn fill(r: Rect, radius: f64, color: u32, edge: u32 = 0) needs { Mac } {
+    Mac.panel(r, .{ radius, fill: color, stroke: edge })
+    Mac.end()
+}
+
+priv fn task_surface(ui: UI, app: App, id: TaskId, radius: f64, shadow: f64 = 0.0) -> Surface {
+    let t = ui.theme
+    if selected(app, id) {
+        return Surface { radius, fill: if t.dark { 0x273b58ff } else { 0xf9fcffff },
+            stroke: t.accent, line: 2.0, shadow: 0.09 }
+    }
+    Surface { radius, fill: t.card, stroke: t.edge, shadow }
+}
+
+// Show the current draft on its card. Quick toggles must reference the
+// current Markdown offsets, including edits made before the idle save.
+priv fn displayed_task(app: App, index: u64) -> view Task {
+    let task = app.store.board.tasks[index]
+    if app.editor is .Task(e) && e.mode != .New && e.draft.id == task.id { return e.draft }
+    task
+}
+
+priv fn hit(mut ui: UI, r: Rect, label: str, intent: Intent, radius: f64 = 10.0) needs { Mac } {
+    Mac.hit(r, label, .{ token: bind(mut ui, intent), radius })
+}
+
+priv fn icon_button(mut ui: UI, x: f64, y: f64, box: f64, name: str, title: str, color: u32, intent: Intent, size: f64 = 15.0)
+    needs { Mac } {
+    icon(x, y, box, name, size, color, MEDIUM)
+    hit(mut ui, rect(x, y, box, box), title, intent, box * 0.5)
+}
+
+priv fn command(mut ui: UI, group: str, name: str, key: str, action: Intent, checked: bool = false) needs { Mac } {
+    Mac.menu(group, name, key, bind(mut ui, action), if checked { 1 } else { 0 })
+}
+
+// Keep nearby rows mounted while AppKit scrolls between frame requests.
+priv fn in_view(y: f64, height: f64, offset: f64, viewport: f64) -> bool {
+    y + height >= offset - 240.0 && y <= offset + viewport + 240.0
+}

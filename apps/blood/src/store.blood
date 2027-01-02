@@ -1,0 +1,174 @@
+namespace today
+
+priv const MAX_BYTES: u64 = 64 * 1024 * 1024
+
+@derive(Copy)
+priv enum StoreError { Read, Encoding, Format, Version, Save, TooLarge, Changed, InvalidNote, ArchiveChanged, ArchiveIO }
+
+priv struct HistoryEntry {
+    data: str
+    retired: ArchiveIndex
+}
+
+priv struct Store {
+    path: str
+    board: Board
+    saved: str = ""
+    undo: Vec<HistoryEntry> = []
+    redo: Vec<HistoryEntry> = []
+    archive: ArchiveIndex = .{}
+    archive_issue: Option<StoreError> = .None
+    issue_file: str = ""
+    revision: u64 = 0
+    // Updated with each event. Zero means the current time is unknown.
+    clock: u64 = 0
+}
+
+priv fn validate(b: Board) fails { StoreError } {
+    if b.version != 2 { fail .Version }
+    if b.next_id == 0 || b.next_id >= std.u64.MAX / 2 { fail .Format }
+    let ids = Set.new<u64>()
+    for p in b.lists {
+        if p.name.trim_view().is_empty() || p.id.raw == 0 || p.id.raw >= b.next_id || !ids.insert(p.id.raw) {
+            fail .Format
+        }
+    }
+    let list_ids = ids.clone()
+    let links = Set.new<str>()
+    for t in b.tasks {
+        if t.title.trim_view().is_empty() || t.id.raw == 0 || t.id.raw >= b.next_id || !ids.insert(t.id.raw) {
+            fail .Format
+        }
+        if t.list is .Some(id) && !list_ids.contains(id.raw) { fail .Format }
+        if t.plan.minutes is .Some(n) && !valid_estimate(n) { fail .Format }
+        if t.block is .Some(block) {
+            if !valid_block(block) || (!block.key.is_empty() && !links.insert(block.key.clone())) { fail .Format }
+        }
+    }
+}
+
+priv fn read_file(path: str) -> str needs { std.sys.Fs } fails { StoreError } {
+    let .Ok(bytes) = try std.sys.Fs.read_regular_bounded(path, MAX_BYTES) else { fail .Read }
+    let .Ok(data) = try bytes.to_str() else { fail .Encoding }
+    move data
+}
+
+priv fn decode_board(data: str) -> Board fails { StoreError } {
+    let .Ok(board) = try std.json.decode<Board>(data) else { fail .Format }
+    validate(board)?
+    move board
+}
+
+priv fn save(path: str, data: str) needs { std.sys.Fs } fails { StoreError } {
+    if data.len() > MAX_BYTES { fail .TooLarge }
+    if (try std.sys.Fs.write_atomic(path, data)).is_err() { fail .Save }
+}
+
+priv fn load_workspace(path: str) -> Store needs { std.sys.Fs } fails { StoreError } {
+    let .Ok(exists) = try std.sys.Fs.exists(path) else { fail .Read }
+    if exists {
+        let saved = read_file(path)?
+        let board = decode_board(saved)?
+        return Store { path: path.clone(), board, saved }
+    }
+    // A missing workspace next to an existing index is not a first launch.
+    // Never let sample IDs replace a previous vault.
+    if archive_exists(index_path(path))? { fail .Read }
+    let board = if archive_exists(archive_dir(path))? { empty_board() } else { samples() }
+    let saved = std.json.encode(board)
+    save(path, saved)?
+    Store { path: path.clone(), board, saved }
+}
+
+priv fn open_store(path: str) -> Store needs { std.sys.Fs } fails { StoreError } {
+    let store = load_workspace(path)?
+    if (try reconcile(mut store)) is .Err(problem) { store.archive_issue = .Some(problem) }
+    move store
+}
+
+// Use the bytes we already wrote for history. Bound both the number of edits
+// and their combined size so a large import cannot multiply memory use by 100.
+priv fn remember(mut stack: Vec<HistoryEntry>, move snapshot: HistoryEntry) {
+    let bytes = snapshot.data.len()
+    for entry in stack { bytes += entry.data.len() }
+    while !stack.is_empty() && (stack.len() >= 100 || bytes > MAX_BYTES) {
+        bytes -= stack[0].data.len()
+        let _ = stack.try_remove(0)
+    }
+    stack.push(move snapshot)
+}
+
+@derive(Copy)
+priv enum Write { Edit, Import, Undo, Redo, CalendarRefresh, Remote }
+
+priv fn recovery_path(store: Store) -> str {
+    std.path.join(std.path.parent(store.path) ?? ".", "before-restore.json")
+}
+
+// The workspace lock excludes other instances. Check the actual file as well
+// because editors outside the app do not participate in that lock.
+priv fn publish(mut store: Store, move next: Board, change: Write)
+    needs { std.sys.Fs } fails { StoreError } {
+    if store.board == next { return }
+    if change is .Edit | .CalendarRefresh { stamp_plans(store.board, mut next, store.clock) }
+    validate(next)?
+    let encoded = std.json.encode(next)
+    if encoded.len() > MAX_BYTES { fail .TooLarge }
+    let .Ok(current) = try read_file(store.path) else { fail .Save }
+    if current != store.saved { fail .Changed }
+    // An unrelated malformed note should not lock the entire board. Only a
+    // complete baseline can authorize a local write while a scan is paused.
+    if store.archive_issue is .Some(problem) && store.archive.records.len() != store.board.tasks.len() {
+        fail problem
+    }
+    let plan = local_plan(store, next, change)?
+    if change is .Import { save(recovery_path(store), store.saved)? }
+    save(store.path, encoded)?
+    let data = std.mem.replace(mut store.saved, move encoded)
+    let previous = HistoryEntry { data, retired: std.mem.replace(mut plan.retired, ArchiveIndex {}) }
+    store.board = move next
+    store.revision += 1
+    // The primary file is durable at this point. If a later mirror operation
+    // fails, keep history consistent with the save and retry from the index.
+    if (try write_plan(store.path, store.archive, mut plan)) is .Err(problem) {
+        store.archive_issue = .Some(problem)
+    } else {
+        store.archive = move plan.index
+    }
+    match change {
+        .Edit | .Import => {
+            remember(mut store.undo, move previous)
+            store.redo.clear()
+        }
+        .Undo => {
+            let _ = store.undo.try_pop()
+            remember(mut store.redo, move previous)
+        }
+        .Redo => {
+            let _ = store.redo.try_pop()
+            remember(mut store.undo, move previous)
+        }
+        .CalendarRefresh | .Remote => {
+            store.undo.clear()
+            store.redo.clear()
+        }
+    }
+}
+
+priv fn apply(mut store: Store, move change: Change) needs { std.sys.Fs } fails { StoreError, EditError } {
+    let next = store.board.clone()
+    edit(mut next, move change)?
+    publish(mut store, move next, .Edit)?
+}
+
+priv fn undo(mut store: Store) needs { std.sys.Fs } fails { StoreError } {
+    if store.undo.is_empty() { return }
+    let next = decode_board(store.undo[store.undo.len() - 1].data)?
+    publish(mut store, move next, .Undo)?
+}
+
+priv fn redo(mut store: Store) needs { std.sys.Fs } fails { StoreError } {
+    if store.redo.is_empty() { return }
+    let next = decode_board(store.redo[store.redo.len() - 1].data)?
+    publish(mut store, move next, .Redo)?
+}

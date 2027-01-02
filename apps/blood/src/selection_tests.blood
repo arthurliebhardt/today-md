@@ -1,0 +1,174 @@
+namespace today
+
+test "ranges use visual order, including only expanded done sections" {
+    provide { Mac, std.sys.MemFs } {
+        let app = App { store: open_store("/board")? }
+        let b = app.store.board.clone()
+        let first = b.tasks[0].id
+        let last = b.tasks[3].id
+        let one = b.tasks[1].id
+        let week = b.tasks[4].id
+        let done = b.tasks[10].id
+        act(mut app, .Open(last), 0, "")?
+        act(mut app, .Range(one), 0, "")?
+        assert selection_ids(app) == [one, b.tasks[2].id, last]
+        act(mut app, .Range(week), 0, "")?
+        assert selection_ids(app) == [last, week]
+        act(mut app, .Pick(first), 0, "")?
+        assert selection_ids(app) == [first, last, week]
+        act(mut app, .Pick(last), 0, "")?
+        assert selection_ids(app) == [first, week]
+        act(mut app, .Focus(.Today), 0, "")?
+        act(mut app, .SelectAll, 0, "")?
+        assert selection_ids(app).len() == 4 && !selected(app, done)
+        act(mut app, .Fold(.Today), 0, "")?
+        assert preferences(app.store).expanded.today
+        act(mut app, .SelectAll, 0, "")?
+        assert selection_ids(app).len() == 6 && selected(app, done)
+        act(mut app, .Fold(.Today), 0, "")?
+        assert app.editor is .None
+        assert !preferences(app.store).expanded.today
+        assert app.store.undo.is_empty()
+    }
+}
+
+test "batch completion and reopening publish once and undo as a unit" {
+    provide { Mac, std.sys.MemFs } {
+        let app = App { store: open_store("/board")? }
+        let original = app.store.board.clone()
+        act(mut app, .Focus(.Week), 0, "")?
+        act(mut app, .SelectAll, 0, "")?
+        assert selection_ids(app).len() == 3
+        act(mut app, .ApplyToSelection(.Status(true)), 0, "")?
+        assert app.store.undo.len() == 1
+        let done = open_store("/board")?.board
+        assert count_in(done, .Completed) == 5
+        assert lane_rows(done, .All, .Week).open.is_empty()
+        assert lane_rows(done, .All, .Week).done.len() == 3
+        assert lane_rows(done, .List(done.lists[3].id), .Week).done.len() == 1
+        act(mut app, .Undo, 0, "")?
+        assert open_store("/board")?.board == original
+        act(mut app, .Redo, 0, "")?
+        assert app.store.board == done
+        act(mut app, .Fold(.Week), 0, "")?
+        act(mut app, .SelectAll, 0, "")?
+        act(mut app, .ApplyToSelection(.Status(false)), 0, "")?
+        assert lane_rows(app.store.board, .All, .Week).open.len() == 3
+        assert count_in(app.store.board, .Completed) == 2
+    }
+}
+
+test "dragging a group preserves order and a different card moves alone" {
+    provide { Mac, std.sys.MemFs } {
+        let app = App { store: open_store("/board")? }
+        let b = app.store.board.clone()
+        let a = b.tasks[0].id
+        let d = b.tasks[3].id
+        let anchor = b.tasks[5].id
+        act(mut app, .Pick(d), 0, "")?
+        act(mut app, .Pick(a), 0, "")?
+        act(mut app, .Drop(.Week, .Some(anchor)), d.raw, "")?
+        let saved = open_store("/board")?.board
+        assert saved.tasks[3].id == a && saved.tasks[4].id == d && saved.tasks[5].id == anchor
+        assert saved.tasks[3].lane == .Week && saved.tasks[4].lane == .Week
+        assert app.store.undo.len() == 1
+        act(mut app, .Undo, 0, "")?
+        act(mut app, .Pick(d), 0, "")?
+        act(mut app, .Pick(a), 0, "")?
+        act(mut app, .DropDone(.Backlog), a.raw, "")?
+        let moved = app.store.board.clone()
+        assert moved.tasks[10].id == a && moved.tasks[11].id == d
+        assert moved.tasks[10].done && moved.tasks[11].done
+        assert moved.tasks[10].lane == .Backlog && moved.tasks[11].lane == .Backlog
+        act(mut app, .Undo, 0, "")?
+        act(mut app, .Pick(d), 0, "")?
+        act(mut app, .Pick(a), 0, "")?
+        act(mut app, .DropDone(.Today), anchor.raw, "")?
+        assert count_in(app.store.board, .Completed) == 3
+        assert app.store.board.tasks[11].id == anchor
+        assert !app.store.board.tasks[0].done && !app.store.board.tasks[3].done
+    }
+}
+
+test "list assignment and deleting only the search results keep hidden tasks" {
+    provide { Mac, std.sys.MemFs } {
+        let app = App { store: open_store("/board")? }
+        let b = app.store.board.clone()
+        act(mut app, .Query, 0, "travel")?
+        act(mut app, .SelectAll, 0, "")?
+        assert selection_ids(app).len() == 2
+        act(mut app, .Assign(.Some(b.lists[0].id)), b.tasks[4].id.raw, "")?
+        assert app.store.board.tasks[4].list == .Some(b.lists[0].id)
+        assert app.store.board.tasks[9].list == .Some(b.lists[0].id)
+        act(mut app, .Undo, 0, "")?
+        act(mut app, .SelectAll, 0, "")?
+        commit_selection(mut app, .Delete)?
+        let saved = open_store("/board")?.board
+        assert saved.tasks.len() == 10 && saved.lists == b.lists
+        assert saved.tasks[0] == b.tasks[0]
+        act(mut app, .Undo, 0, "")?
+        assert app.store.board == b
+    }
+}
+
+test "a rejected group edit cannot change any task or its undo history" {
+    provide { std.sys.MemFs } {
+        let store = open_store("/board")?
+        let b = store.board.clone()
+        let a = b.tasks[0].id
+        let invalid = TaskId { raw: 10000 }
+        let missing: Option<()> = try apply(mut store, .Many([a,invalid], .Status(true)))
+        let duplicate: Option<()> = try apply(mut store, .Many([a,a], .Delete))
+        assert missing.is_none() && duplicate.is_none()
+        assert store.board == b && open_store("/board")?.board == b && store.undo.is_empty()
+        apply(mut store, .Many([a], .Move(.Today, .Some(a), false)))?
+        assert store.board == b && store.undo.is_empty()
+    }
+}
+
+test "large group reordering keeps notes, target position and the order of every untouched row" {
+    let board = samples()
+    let picked: Vec<TaskId> = []
+    let untouched: Vec<TaskId> = []
+    for _ in 0..1000u64 {
+        sample(mut board, .Backlog, 1, "Task ${board.next_id}", false, "Body ${board.next_id}")
+    }
+    let before = board.tasks[5].id
+    for i in 0..board.tasks.len() {
+        let id = board.tasks[i].id
+        if i >= 12 && i % 3 == 0 { picked.push(id) }
+        else { untouched.push(id) }
+    }
+    picked.reverse()
+    edit_many(mut board, picked, .Move(.Week, .Some(before), false))?
+    assert board.tasks.len() == 1012
+    for i in 0..picked.len() {
+        let t = board.tasks[i + 5]
+        assert t.id == picked[i] && t.lane == .Week
+        assert t.note == "Body ${t.id.raw}"
+    }
+    for i in 0..untouched.len() {
+        let index = if i < 5 { i } else { i + picked.len() }
+        assert board.tasks[index].id == untouched[i]
+    }
+}
+
+test "a pending note is saved before selecting more cards, and an invalid draft stays open" {
+    provide { Mac, std.sys.MemFs } {
+        let app = App { store: open_store("/board")? }
+        let first = app.store.board.tasks[1].id
+        let last = app.store.board.tasks[3].id
+        act(mut app, .Open(first), 0, "")?
+        act(mut app, .Prose, 0, "Keep this note")?
+        act(mut app, .Title, 0, "")?
+        let rejected: Option<()> = try act(mut app, .Range(last), 0, "")
+        assert rejected.is_none() && pending_edits(app)
+        act(mut app, .Title, 0, "Revised")?
+        act(mut app, .Range(last), 0, "")?
+        assert selection_ids(app).len() == 3
+        assert open_store("/board")?.board.tasks[1].note == "Keep this note"
+        act(mut app, .ApplyToSelection(.Status(true)), 0, "")?
+        act(mut app, .Undo, 0, "")?
+        assert app.store.board.tasks[1].title == "Revised" && !app.store.board.tasks[1].done
+    }
+}

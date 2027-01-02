@@ -1,0 +1,342 @@
+namespace today
+
+@derive(std.Json)
+priv struct EventRef { key: str, identifier: str, calendar: str }
+
+@derive(std.Json)
+priv struct CalendarQuery {
+    request: u64
+    permission: bool
+    owner: str
+    today: u64
+    week: u64
+    agenda: u64
+    inspect_day: u64
+    links: Vec<EventRef> = []
+}
+
+@derive(std.Json)
+priv struct CalendarMutation {
+    owner: str
+    @std.Json(omit_empty)
+    old: Option<PublishedBlock> = .None
+    @std.Json(omit_empty)
+    next: Option<PublishedBlock> = .None
+    // Written once, when the event is created. Later text in the event is
+    // yours to edit in Calendar.
+    @std.Json(omit_empty)
+    notes: str = ""
+    // The Swift event to take over, identified by the task it was made for.
+    @std.Json(omit_empty)
+    adopt: str = ""
+}
+
+@derive(std.Json)
+priv struct CalendarResult {
+    ok: bool
+    identifier: str = ""
+    message: str = ""
+}
+
+priv fn links_path(store: Store) -> str {
+    std.path.join(workspace_folder(store.path), "calendar-links.json")
+}
+
+priv fn valid_links(book: LinkBook) -> bool {
+    let tokens = Set.new<str>()
+    let ids = Set.new<str>()
+    for row in book.records {
+        if row.identifier.is_empty() || row.block.key.is_empty() || !valid_block(row.block) ||
+            !tokens.insert(row.block.key.clone()) || !ids.insert(row.identifier.clone()) { return false }
+    }
+    true
+}
+
+priv fn calendar_start(mut app: App) needs { Mac, std.sys.Fs } {
+    let now = Mac.local_minute()
+    clock_update(mut app.planner, now)
+    app.planner.options = calendar_options(app.store)
+    app.planner.scroll = .Some(409u64)
+    let path = links_path(app.store)
+    if (try std.sys.Fs.exists(path)) is .Ok(true) {
+        let data = read_file(path) ?? ""
+        if (try std.json.decode<LinkBook>(data)) is .Ok(book) && valid_links(book) {
+            app.planner.links = move book
+        } else {
+            app.planner.sync_blocked = true
+            app.planner.failed = true
+            app.planner.notice = "Couldn’t read calendar-links.json. Calendar writes are paused."
+        }
+    }
+}
+
+// These tokens are allocated in the same order before any dynamic lists.
+// An asynchronous result must never dispatch into a different task row.
+priv fn bind_calendar(mut ui: UI, mut app: App) needs { Mac } {
+    let changed = bind(mut ui, .Plan(.Changed))
+    let feed = bind(mut ui, .Plan(.Feed))
+    let tick = bind(mut ui, .Plan(.Tick))
+    Mac.plan_clock(tick, flag(app.prefs.layout == .Planner || app.editor is .Week | .CalendarSettings | .Schedule(_)))
+    if !app.planner.options.connected || !app.planner.needs_events { return }
+    app.planner.needs_events = false
+    app.planner.request += 1
+    app.planner.waiting = true
+    let query = CalendarQuery { request: app.planner.request, permission: app.planner.permission,
+        owner: app.planner.options.owner.clone(), week: app.planner.week,
+        agenda: app.planner.agenda, today: app.planner.now / DAY, inspect_day: app.planner.inspect_day }
+    app.planner.permission = false
+    for link in app.planner.links.records {
+        query.links.push(EventRef { key: link.block.key.clone(), calendar: link.block.calendar.clone(),
+            identifier: link.identifier.clone() })
+    }
+    Mac.query_calendar(std.json.encode(query), changed, feed)
+}
+
+priv fn block_notes(b: Board, key: str) -> str {
+    let .Some(task) = b.tasks.find({ t => t.block is .Some(block) && block.key == key }) else { return "" }
+    let out = if project(b, task.list) is .Some(p) { "List: ${p.name}\n" } else { "" }
+    out.push("Lane: ${lane_name(task.lane)}")
+    let note = task.note.trim()
+    if !note.is_empty() {
+        out.push("\n\n")
+        out.push(note[..note.floor_char_boundary(std.num.min(note.len(), 8000u64))])
+    }
+    move out
+}
+
+priv fn linked_blocks(b: Board) -> LinkBook {
+    let result = LinkBook {}
+    for task in b.tasks {
+        if task.block is .Some(block) && !block.key.is_empty() {
+            result.records.push(PublishedBlock { block: block.clone(), title: task.title.clone() })
+        }
+    }
+    move result
+}
+
+priv fn link_positions(book: LinkBook) -> Map<str,u64> {
+    let positions = Map.new<str,u64>()
+    for i in 0..book.records.len() { positions.insert(book.records[i].block.key.clone(), i) }
+    move positions
+}
+
+priv fn changed_links(b: Board, previous: LinkBook, owner: str) -> Vec<CalendarMutation> {
+    let desired = linked_blocks(b)
+    let changes: Vec<CalendarMutation> = []
+    let positions = link_positions(previous)
+    let remaining = link_positions(desired)
+    for item in desired.records {
+        let .Some(i) = positions.get_cloned(item.block.key) else {
+            changes.push(CalendarMutation { owner: owner.clone(), next: .Some(item.clone()), notes: block_notes(b, item.block.key) })
+            continue
+        }
+        let prior = previous.records[i]
+        if prior.block == item.block && prior.title == item.title { continue }
+        changes.push(CalendarMutation { owner: owner.clone(), old: .Some(prior.clone()), next: .Some(item.clone()) })
+    }
+    // A changed destination is saved successfully before retiring its predecessor.
+    for prior in previous.records {
+        if remaining.contains(prior.block.key) { continue }
+        changes.push(CalendarMutation { owner: owner.clone(), old: .Some(prior.clone()) })
+    }
+    move changes
+}
+
+// Import a move only while the board still matches the last successful
+// publication. Losing an external calendar entry never loses a local task.
+priv fn accept_moves(mut b: Board, mut book: LinkBook, feed: CalendarFeed, today: u64) -> bool {
+    if feed.status != "ready" { return false }
+    let events = Map.new<str,u64>()
+    for i in 0..feed.events.len() {
+        let item = feed.events[i]
+        if !item.key.is_empty() { events.insert(item.identifier.clone(), i) }
+    }
+    let detached = Set.new<str>()
+    let originals = link_positions(book)
+    let live = Set.new<str>()
+    for task in mut b.tasks {
+        let .Some(block) = task.block.clone() else { continue }
+        if block.key.is_empty() { continue }
+        let _ = live.insert(block.key.clone())
+        let .Some(i) = originals.get_cloned(block.key) else { continue }
+        let prior = book.records[i].clone()
+        if feed.missing.contains(block.key) {
+            task.block = .Some(TimeBlock { start: block.start, minutes: block.minutes })
+            continue
+        }
+        let .Some(j) = events.get_cloned(prior.identifier) else { continue }
+        let remote = feed.events[j]
+        if remote.key != block.key || remote.end <= remote.start { continue }
+        let incoming = TimeBlock { start: remote.start, minutes: remote.end - remote.start,
+            calendar: remote.calendar.clone(), key: block.key.clone() }
+        let time_conflict = incoming != prior.block && block != prior.block && incoming != block
+        let title_conflict = remote.title != prior.title && task.title != prior.title && remote.title != task.title
+        if time_conflict || title_conflict || remote.all_day || !valid_block(incoming) {
+            // If both sides moved the same event, neither version wins by
+            // accident. Keep the local slot and let Calendar own its copy.
+            let _ = detached.insert(block.key.clone())
+            task.block = .Some(TimeBlock { start: block.start, minutes: block.minutes })
+            continue
+        }
+        if incoming != prior.block {
+            if !task.done { task.lane = block_lane(incoming.start, today) }
+            task.block = .Some(incoming.clone())
+            book.records[i].block = move incoming
+        }
+        if remote.title != prior.title && !remote.title.trim_view().is_empty() {
+            task.title = remote.title.clone()
+            book.records[i].title = remote.title.clone()
+        }
+    }
+    for previous in book.records {
+        if live.contains(previous.block.key) { continue }
+        let .Some(j) = events.get_cloned(previous.identifier) else { continue }
+        let event = feed.events[j]
+        if event.title != previous.title || event.start != previous.block.start ||
+            event.end != previous.block.start + previous.block.minutes || event.calendar != previous.block.calendar {
+            let _ = detached.insert(previous.block.key.clone())
+        }
+    }
+    book.records.retain { link => !feed.missing.contains(link.block.key) && !detached.contains(link.block.key) }
+    !detached.is_empty()
+}
+
+priv fn save_links(mut app: App, move book: LinkBook) needs { std.sys.Fs } fails { StoreError } {
+    if app.planner.links == book { return }
+    save(links_path(app.store), std.json.encode(book))?
+    app.planner.links = move book
+}
+
+priv fn push_blocks(mut app: App) needs { Mac, std.sys.Fs } fails { StoreError } {
+    let changes = changed_links(app.store.board, app.planner.links, app.planner.options.owner)
+    for change in changes {
+        let size = Mac.write_calendar(std.json.encode(change))
+        let response = std.json.decode<CalendarResult>(payload(size)) ?? CalendarResult {
+            ok: false, message: "Calendar is unavailable. Try refreshing."
+        }
+        if !response.ok {
+            app.planner.failed = true
+            app.planner.notice = response.message.clone()
+            return
+        }
+        let book = app.planner.links.clone()
+        if change.old is .Some(old) {
+            book.records.retain { item => item.block.key != old.block.key }
+        }
+        if change.next is .Some(next) {
+            book.records.push(PublishedBlock { identifier: response.identifier.clone(), ..next.clone() })
+        }
+        save_links(mut app, move book)?
+        app.planner.needs_events = true
+    }
+    app.planner.failed = false
+    app.planner.notice = ""
+}
+
+priv fn reconcile_calendar(mut app: App) needs { Mac, std.sys.Fs } fails { StoreError } {
+    let today = app.planner.now / DAY
+    let ready = app.planner.options.connected && app.planner.feed.status == "ready" && !app.planner.sync_blocked
+    let pull = app.planner.received && ready
+    let can_import = !pending_edits(app) && !(app.editor is .Schedule(_) | .List(_)) &&
+        !(app.editor is .Task(t) && t.mode == .New)
+    if can_import && (pull || app.planner.align_needed) {
+        if pull && !app.planner.links.records.is_empty() {
+            let b = app.store.board.clone()
+            let book = app.planner.links.clone()
+            if accept_moves(mut b, mut book, app.planner.feed, today) { app.planner.separated = true }
+            align_lanes(mut b, today)
+            publish(mut app.store, move b, .CalendarRefresh)?
+            save_links(mut app, move book)?
+        } else { refresh_lanes(mut app.store, today)? }
+        refresh_task(mut app)
+        app.planner.align_needed = false
+        app.planner.received = false
+    }
+    if app.planner.revision != app.store.revision || (pull && can_import) {
+        app.planner.revision = app.store.revision
+        if ready { push_blocks(mut app)? }
+    }
+}
+
+priv fn process_calendar(mut app: App) needs { Mac, std.sys.Fs } {
+    if (try reconcile_calendar(mut app)).is_err() {
+        app.planner.failed = true
+        app.planner.notice = "Couldn’t save calendar changes. Check the workspace and refresh."
+        app.planner.align_needed = false
+        app.planner.received = false
+    }
+}
+
+// The Swift app names a task in the notes of each event it creates. Tasks
+// brought over by a backup, a synced folder or an import keep that ID.
+@derive(std.Json)
+priv struct SwiftBlock {
+    identifier: str
+    calendar: str
+    task: str
+    title: str
+    start: u64
+    end: u64
+}
+
+@derive(std.Json)
+priv struct SwiftBlocks { events: Vec<SwiftBlock> = [] }
+
+priv struct Adoption { task: TaskId, uuid: str, record: PublishedBlock }
+
+// Take the next event for each open task that has no other time here.
+priv fn plan_adoptions(b: Board, rows: Vec<SwiftBlock>, now: u64) -> Vec<Adoption> {
+    let tasks = Map.new<str,u64>()
+    for i in 0..b.tasks.len() { if !b.tasks[i].swift_id.is_empty() { tasks.insert(b.tasks[i].swift_id.clone(), i) } }
+    let ordered = rows.clone()
+    ordered.sort_by_key { row => row.start }
+    let taken = Set.new<u64>()
+    let result: Vec<Adoption> = []
+    for row in ordered {
+        if row.end <= now || row.end <= row.start { continue }
+        let key = std.text.lower(row.task)
+        let .Some(i) = tasks.get_cloned(key) else { continue }
+        let task = b.tasks[i]
+        if task.done || taken.contains(task.id.raw) { continue }
+        let block = TimeBlock { start: row.start, minutes: row.end - row.start }
+        if !valid_block(block) { continue }
+        if task.block is .Some(old) && (!old.key.is_empty() || !same_schedule(.Some(old.clone()), .Some(block.clone()))) { continue }
+        let _ = taken.insert(task.id.raw)
+        block.calendar = row.calendar.clone()
+        result.push(Adoption { task: task.id, uuid: move key
+            record: PublishedBlock { title: row.title.clone(), block: move block, identifier: row.identifier.clone() } })
+    }
+    move result
+}
+
+priv fn adopt_swift_blocks(mut app: App) needs { Mac, std.sys.Fs } fails { StoreError } {
+    let data = payload(Mac.swift_blocks(app.planner.now / DAY))
+    let found = std.json.decode<SwiftBlocks>(data) ?? SwiftBlocks {}
+    let ids = identify(app.store.board, mut app.sync.state.ids)
+    let rows = plan_adoptions(stamped(app.store.board, ids), found.events, app.planner.now)
+    let b = app.store.board.clone()
+    let book = app.planner.links.clone()
+    let linked = 0u64
+    for row in rows {
+        let record = row.record.clone()
+        record.block.key = new_uuid()
+        let change = CalendarMutation { owner: app.planner.options.owner.clone(), next: .Some(record.clone()), adopt: row.uuid.clone() }
+        let answer = std.json.decode<CalendarResult>(payload(Mac.write_calendar(std.json.encode(change))))
+            ?? CalendarResult { ok: false }
+        if !answer.ok { continue }
+        let set: Option<()> = try set_block(mut b, row.task, .Some(record.block.clone()), app.planner.now / DAY)
+        if set.is_none() { continue }
+        book.records.push(PublishedBlock { identifier: answer.identifier.clone(), ..record.clone() })
+        linked += 1
+    }
+    if linked > 0 {
+        // Save the tasks first. A link without its task reads as a removal
+        // and would delete the event. The reverse is repaired on refresh.
+        publish(mut app.store, move b, .CalendarRefresh)?
+        save_links(mut app, move book)?
+        app.planner.needs_events = true
+        alert("Linked ${counted(linked, "time block")}", "Moving a block in Today MD or in Calendar now updates both. The Swift app still recognizes these events.")
+    } else {
+        alert("No time blocks to link", "Only upcoming events that the Swift app created for tasks on this board can be linked.")
+    }
+}

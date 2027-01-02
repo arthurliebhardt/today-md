@@ -1,0 +1,108 @@
+namespace today
+
+test "per-task Markdown opens as a new draft and round-trips the note" {
+    let b = samples()
+    let task = b.tasks[4].clone()
+    task.title = "Kyoto: \"Day 1\" / 旅"
+    task.note.push("\n\n### Lunch\nSome _ideas_ 🍣\n")
+    task.done = true
+    let body = note_markdown(b, task)
+    assert !body.contains("task_id:")
+    let draft = from_markdown(b, .All, "trip.md", body)
+    assert draft.id != task.id
+    assert draft.title == task.title
+    assert draft.note == task.note
+    assert draft.done && draft.starred
+    assert draft.lane == .Week
+    assert draft.list == task.list
+    assert !draft.sample
+    assert note_filename(task) == "Kyoto- \"Day 1\" - 旅.md"
+}
+
+test "plain notes keep user front matter and derive a title from a heading or filename" {
+    let b = empty_board()
+    let plain = "# Errands 🌱\r\n\r\n- [ ] Pick up groceries"
+    let task = from_markdown(b, .All, "/tmp/untitled.md", plain)
+    assert task.title == "Errands 🌱"
+    assert task.note == plain
+    let body = "---\ntitle: Essay\ncategory: nature\n---\n\nText"
+    let meta = from_markdown(b, .All, "snippet.md", body)
+    assert meta.title == "Essay"
+    assert meta.note == body
+    assert from_markdown(b, .All, "/Blog/Part 1.final.md", "Intro").title == "Part 1.final"
+    assert from_markdown(b, .All, "Draft.md", "---\ntitle: Open").note == "---\ntitle: Open"
+}
+
+test "a Markdown file from the original app retains its lane, list, and checklist" {
+    provide { std.sys.Host } {
+        let path = "../macos/ExampleBackup/today-md-eport-2026-03-22-0839/today-md-backup-2026-03-22-0839-markdown/prepare-q2-roadmap-outline--a3a1ab3c-c0f8-44fb-9a11-ba6c6cf8fa3d.md"
+        let source = read_file(path)?
+        let b = samples()
+        let t = from_markdown(b, .All, path, source)
+        assert t.title == "Prepare Q2 roadmap outline"
+        assert t.list == .Some(b.lists[0].id)
+        assert t.lane == .Week
+        assert t.note.starts_with("Keep this at a theme level")
+        assert checklist(t.note).items.len() == 3
+        assert read_file(path)? == source
+    }
+}
+
+test "prose edits preserve trailing checks, indentation, line endings and embedded examples" {
+    let source = "Read me\r\n\r\n  * [X] Déjà vu\r\n+ [ ] Déjà vu\r\n"
+    let end = prose_end(source)
+    assert source[..end] == "Read me"
+    assert replace_prose(source, end, "Edited") == source.replace("Read me", "Edited")
+    let mixed = "Before\n- [ ] Inline\nAfter\n~~~md\n- [ ] Example\n~~~"
+    assert prose_end(mixed) == mixed.len()
+    let last = "$mixed\n\n- [ ] Bottom"
+    assert last[..prose_end(last)] == mixed
+    let only = "- [ ] One\n- [x] Two"
+    assert prose_end(only) == 0
+    assert replace_prose(only, 0, "New") == "New\n\n$only"
+}
+
+test "display order and inline marks use the same positions, including repeated labels after Unicode" {
+    let source = "🛶 川\r\n- [X] Visit\r\n* [ ] Visit\r\n~~~md\n- [ ] Example\n~~~\n  + [x] More\n+ [ ] Last\nOther"
+    let raw = checklist(source)
+    let display = steps_for_display(source)
+    assert raw.items.len() == 4 && display.done == 2
+    assert display.items[0] == raw.items[1] && display.items[1] == raw.items[3]
+    assert display.items[2] == raw.items[0] && display.items[3] == raw.items[2]
+    assert toggle_check(source, display.items[0].offset)? == source.replace("* [ ] Visit", "* [x] Visit")
+    for mode in [false, true] {
+        let i = 0u64
+        for run in note_styles(source, 14.5, theme(false), mode) {
+            if run.ink.flags == CHECK_MARK {
+                assert run.start + 3 == raw.items[i].offset && run.end == run.start + 5
+                i += 1
+            } else { assert !mode }
+        }
+        assert i == raw.items.len()
+    }
+    assert note_styles("```\n- [ ] code\n```\n- [x]\n- [ ]   \n[ ] literal", 14.5, theme(true), true).is_empty()
+}
+
+test "folding saves a pending step once and leaves existing Markdown untouched" {
+    provide { Mac, std.sys.MemFs } {
+        let app = App { store: open_store("/board")? }
+        let t = app.store.board.tasks[4].clone()
+        let file = note_path(app.store, t.id)?
+        let initial = read_file(file)?
+        act(mut app, .Open(t.id), 0, "")?
+        act(mut app, .FoldChecklist, 0, "")?
+        assert app.editor is .Task(e) && e.steps_hidden
+        act(mut app, .FoldChecklist, 0, "")?
+        assert app.store.undo.is_empty() && read_file(file)? == initial
+        act(mut app, .Step, 0, "Pack a bag")?
+        act(mut app, .FoldChecklist, 0, "")?
+        assert app.editor is .Task(e) && e.steps_hidden && e.step.is_empty()
+        assert read_file(file)? == "$initial\n- [ ] Pack a bag"
+        act(mut app, .Source, 0, "")?
+        act(mut app, .Source, 0, "")?
+        assert app.editor is .Task(e) && e.steps_hidden
+        act(mut app, .Undo, 0, "")?
+        assert read_file(file)? == initial
+        assert app.editor is .Task(e) && e.steps_hidden
+    }
+}

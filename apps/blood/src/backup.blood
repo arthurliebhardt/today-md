@@ -1,0 +1,317 @@
+namespace today
+
+// Version 1 was emitted by the Swift app. Only the import boundary knows its
+// nested representation. The importer never opens the old SQLite store.
+@derive(Copy, std.Json)
+priv struct Header { version: u64 }
+
+@derive(std.Json)
+priv struct Archive {
+    lists: Vec<ArchivedList>
+    @std.Json(rename: "unassignedTasks")
+    inbox: Vec<ArchivedTask>
+}
+
+@derive(std.Json)
+priv struct ArchivedList {
+    id: str = ""
+    @std.Json(rename: "sortOrder")
+    order: i64 = 0
+    name: str
+    icon: str
+    @std.Json(rename: "colorName")
+    color: str
+    tasks: Vec<ArchivedTask>
+}
+
+@derive(std.Json)
+priv struct ArchivedTask {
+    id: str = ""
+    @std.Json(rename: "sortOrder")
+    order: i64 = 0
+    title: str
+    @std.Json(rename: "isDone")
+    done: bool
+    @std.Json(rename: "blockRaw")
+    lane: str
+    @std.Json(omit_empty)
+    note: Option<ArchivedNote>
+    subtasks: Vec<ArchivedCheck>
+    @std.Json(omit_empty)
+    blood: Option<BloodFields> = .None
+    @std.Json(omit_empty)
+    plan: Option<WirePlan> = .None
+    @std.Json(rename: "creationDate")
+    created: str = ""
+}
+
+@derive(std.Json)
+priv struct ArchivedNote { content: str }
+
+@derive(std.Json)
+priv struct ArchivedCheck {
+    @std.Json(rename: "sortOrder")
+    order: i64 = 0
+    title: str
+    @std.Json(rename: "isCompleted")
+    done: bool
+}
+
+priv fn archived_color(name: str) -> Color {
+    match name {
+        "purple" => .Purple
+        "pink" => .Pink
+        "red" => .Coral
+        "orange" => .Orange
+        "yellow" => .Gold
+        "green" => .Green
+        "teal" => .Teal
+        _ => .Blue
+    }
+}
+
+priv fn archived_icon(name: str) -> Symbol {
+    match name {
+        "briefcase" => .Case
+        "person" => .Person
+        "heart" => .Heart
+        "house" => .House
+        "airplane" => .Plane
+        "book" => .Book
+        "paintbrush" => .Brush
+        "leaf" => .Leaf
+        "chevron.left.forwardslash.chevron.right" => .Code
+        "checklist" => .Checklist
+        "calendar" => .Calendar
+        "graduationcap" => .Study
+        "star" => .Star
+        "bolt" => .Bolt
+        "cart" => .Cart
+        "fork.knife" => .Food
+        "music.note" => .Music
+        "gamecontroller" => .Game
+        "dumbbell" => .Gym
+        "tag" => .Tag
+        "paintpalette" => .Palette
+        _ => .Folder
+    }
+}
+
+// A subtask may also be present in the note. Match each occurrence once,
+// including examples inside code because Swift lists those as subtasks too.
+priv fn with_steps(move note: str, steps: Vec<Check>) -> str {
+    let labels: Vec<str> = []
+    for line in note.lines() {
+        let row = line.trim_start_view()
+        if check_mark(row).is_some() { labels.push(row[6..].trim()) }
+    }
+    let used = Vec.filled(labels.len(), false)
+    for step in steps {
+        let title = step.label.trim()
+        if title.is_empty() { continue }
+        let found = for i in 0..labels.len() {
+            if !used[i] && std.text.eq_fold(labels[i], title) {
+                used[i] = true
+                break true
+            }
+        } else { false }
+        if !found { note = add_check(note, title, step.done) }
+    }
+    move note
+}
+
+priv fn archived_note(task: ArchivedTask) -> str {
+    let note = if task.note is .Some(n) { n.content.clone() } else { "" }
+    with_steps(move note, [Check { offset: 0, label: step.title.clone(), done: step.done } for step in task.subtasks])
+}
+
+priv fn extra_block(extra: BloodFields) -> Option<TimeBlock> {
+    let .Some(start) = parse_block_date(extra.start) else { return .None }
+    let block = TimeBlock { start, minutes: extra.minutes }
+    if valid_block(block) { .Some(move block) } else { .None }
+}
+
+priv struct ArchivedRow { list: Option<ListId>, task: ArchivedTask }
+
+priv fn archived_lane(lane: str) -> Lane {
+    match lane {
+        "today" => .Today
+        "thisWeek" => .Week
+        _ => .Backlog
+    }
+}
+
+priv fn import_board(data: str) -> Board fails { StoreError } {
+    restore_board(data, empty_board())?
+}
+
+// Swift UUIDs are independent of this workspace's local numbers. Reusing the
+// row position could attach a sample note's name and properties to a real task.
+priv fn imported_id(mut b: Board, known: Map<str,u64>, key: str) -> u64 {
+    if !key.is_empty() && known.get_cloned(key) is .Some(id) { return id }
+    let id = b.next_id
+    b.next_id += 1
+    id
+}
+
+priv fn restore_board(data: str, current: Board) -> Board fails { StoreError } {
+    let .Ok(header) = try std.json.decode<Header>(data) else { fail .Format }
+    if header.version == 2 {
+        let next = decode_board(data)?
+        // A portable backup does not authorize writes to another Mac's
+        // calendars. Only retain links already owned by this workspace.
+        for task in mut next.tasks {
+            if task.block.clone() is .Some(block) && !block.key.is_empty() {
+                if task_index(current, task.id) is .Some(i) && current.tasks[i].block is .Some(prior) &&
+                    prior.key == block.key && prior.calendar == block.calendar { continue }
+                task.block = .Some(TimeBlock { start: block.start, minutes: block.minutes })
+            }
+        }
+        return move next
+    }
+    if header.version != 1 { fail .Version }
+    let .Ok(old) = try std.json.decode<Archive>(data) else { fail .Format }
+    let b = empty_board()
+    b.next_id = current.next_id
+    let lists = Map.new<str,u64>()
+    let tasks = Map.new<str,u64>()
+    for p in current.lists { if !p.swift_id.is_empty() { lists.insert(p.swift_id.clone(), p.id.raw) } }
+    for t in current.tasks { if !t.swift_id.is_empty() { tasks.insert(t.swift_id.clone(), t.id.raw) } }
+    let rows: Vec<ArchivedRow> = []
+    old.lists.sort_by_key { p => p.order }
+    for p in move old.lists {
+        let key = std.text.lower(p.id)
+        let id = ListId { raw: imported_id(mut b, lists, key) }
+        b.lists.push(Project {
+            id, swift_id: key
+            name: p.name.clone()
+            icon: archived_icon(p.icon)
+            color: archived_color(p.color)
+        })
+        for task in move p.tasks { rows.push(ArchivedRow { list: .Some(id), task }) }
+    }
+    for task in move old.inbox { rows.push(ArchivedRow { list: .None, task }) }
+
+    // The Swift archive nests tasks under lists, but the all-tasks board
+    // interleaves those lists by sort order within each lane.
+    rows.sort_by_key { row => row.task.order }
+    let known = Map.new<str,TaskId>()
+    let plans: Vec<Option<WirePlan>> = []
+    for row in mut rows { row.task.subtasks.sort_by_key { step => step.order } }
+    for lane in [Lane.Today, .Week, .Backlog] {
+        for row in rows {
+            if archived_lane(row.task.lane) != lane { continue }
+            let key = std.text.lower(row.task.id)
+            let id = TaskId { raw: imported_id(mut b, tasks, key) }
+            if !key.is_empty() { known.insert(key.clone(), id) }
+            let block: Option<TimeBlock> = if row.task.blood is .Some(extra) { extra_block(extra) } else { .None }
+            // A linked event on this Mac follows the restored time. Another
+            // Mac's backup never carries permission to change its calendars.
+            if block is .Some(next) && task_index(current, id) is .Some(i) && current.tasks[i].block is .Some(prior) {
+                block = .Some(TimeBlock { start: next.start, minutes: next.minutes, ..prior.clone() })
+            }
+            b.tasks.push(Task {
+                id, swift_id: key
+                title: row.task.title.clone()
+                note: archived_note(row.task)
+                lane
+                done: row.task.done
+                list: row.list
+                starred: row.task.blood is .Some(extra) && extra.starred
+                block: move block
+                created: log_time(row.task.created)
+            })
+            plans.push(row.task.plan.clone())
+        }
+    }
+    // Follow-ups can come before the task they refer to.
+    for i in 0..plans.len() {
+        let task = b.tasks[i]
+        let plan = local_plan_of(plans[i], known)
+        if plan.placement is .Some(p) && !fits_lane(p, task.lane) { plan.placement = .None }
+        if plan.minutes is .Some(n) && !valid_estimate(n) { plan.minutes = .None }
+        if !task.done { plan.completed = .None }
+        b.tasks[i].plan = plan
+    }
+    validate(b)?
+    move b
+}
+
+// Merging never changes a task that is already on the board. An identical
+// copy is counted once, so importing the same backup again adds nothing.
+priv struct MergedBackup {
+    board: Board
+    tasks: u64 = 0
+    lists: u64 = 0
+    skipped: u64 = 0
+}
+
+priv fn merge_key(b: Board, task: Task) -> str {
+    let out = ""
+    for value in [task.title.clone(), std.text.lower(list_name(b, task.list)), lane_name(task.lane), "${task.done}", task.note.clone()] {
+        put_field(mut out, value)
+    }
+    move out
+}
+
+// An added task keeps its Swift ID unless a task here already has it, so its
+// calendar events and synced copies can still be recognized.
+priv fn merge_backup(data: str, current: Board, known_ids: Vec<str> = []) -> MergedBackup fails { StoreError } {
+    let taken = Set.new<str>()
+    for id in known_ids { let _ = taken.insert(id.clone()) }
+    for t in current.tasks { if !t.swift_id.is_empty() { let _ = taken.insert(t.swift_id.clone()) } }
+    let incoming = import_board(data)?
+    let result = MergedBackup { board: current.clone() }
+    let known = Map.new<str,Vec<u64>>()
+    for i in 0..current.tasks.len() {
+        let key = merge_key(current, current.tasks[i])
+        let rows = known.get_cloned(key) ?? []
+        rows.push(i)
+        known.insert(move key, move rows)
+    }
+    let lists = Map.new<u64,ListId>()
+    for item in incoming.lists {
+        if result.board.lists.find({ p => std.text.eq_fold(p.name, item.name) }) is .Some(existing) {
+            lists.insert(item.id.raw, existing.id)
+            continue
+        }
+        let id = ListId { raw: result.board.next_id }
+        result.board.next_id += 1
+        result.board.lists.push(Project { id, swift_id: "", ..item.clone() })
+        result.lists += 1
+        lists.insert(item.id.raw, id)
+    }
+    // A follow-up in the backup refers to the copy added with it, or to the
+    // matching task that is already here.
+    let copies = Map.new<u64,TaskId>()
+    let first = result.board.tasks.len()
+    for task in incoming.tasks {
+        let key = merge_key(incoming, task)
+        let rows = known.get_cloned(key) ?? []
+        let match_at = rows.find_index { i =>
+            let old = current.tasks[i]
+            old.plan.minutes == task.plan.minutes && old.plan.placement == task.plan.placement &&
+                old.plan.completed == task.plan.completed && (old.starred || !task.starred) &&
+                (task.block.is_none() || same_schedule(old.block, task.block))
+        }
+        if match_at is .Some(at) {
+            if rows.try_remove(at) is .Some(i) { copies.insert(task.id.raw, current.tasks[i].id) }
+            known.insert(move key, move rows)
+            result.skipped += 1
+            continue
+        }
+        let list: Option<ListId> = if task.list is .Some(id) { lists.get_cloned(id.raw) } else { .None }
+        copies.insert(task.id.raw, TaskId { raw: result.board.next_id })
+        let swift_id = if !task.swift_id.is_empty() && taken.insert(task.swift_id.clone()) { task.swift_id.clone() } else { "" }
+        result.board.tasks.push(Task { id: .{ raw: result.board.next_id }, list, swift_id, ..task.clone() })
+        result.board.next_id += 1
+        result.tasks += 1
+    }
+    for i in first..result.board.tasks.len() {
+        if result.board.tasks[i].plan.source is .Some(origin) {
+            result.board.tasks[i].plan.source = copies.get_cloned(origin.raw)
+        }
+    }
+    validate(result.board)?
+    move result
+}

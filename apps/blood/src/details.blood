@@ -1,0 +1,200 @@
+namespace today
+
+// A task has one editing surface. Its container changes with the window and
+// the user's choice of focus mode, without creating a second draft.
+priv fn begin_details(mut ui: UI, width: f64, identity: u64, resizable: bool = true) -> f64 needs { Mac } {
+    let x = ui.w - width - 24.0
+    let h = ui.h - 137.0
+    if resizable && max_details(ui.w) >= MIN_DETAILS {
+        Mac.divider(rect(x - GUTTER, 117.0, GUTTER, h), width, MIN_DETAILS, max_details(ui.w),
+            bind(mut ui, .Resize), bind(mut ui, .EndResize))
+    }
+    Mac.glass(rect(x, 117.0, width, h), 25.0, 0, 0)
+    Mac.document(identity)
+    fill(rect(0.0, 0.0, width, h), 25.0, if ui.theme.dark { 0x162338eb } else { 0xf9fcffeb }, ui.theme.edge)
+    h
+}
+
+priv fn task_panel(mut ui: UI, app: App, e: TaskEditor, width: f64) needs { Mac } {
+    let h = begin_details(mut ui, width, e.draft.id.raw)
+    task_fields(mut ui, app, e, width, h)
+    Mac.end()
+}
+
+priv fn task_sheet(mut ui: UI, app: App, e: TaskEditor) needs { Mac } {
+    let expanded = e.mode == .Expanded
+    let w = std.num.min(ui.w - 72.0, if expanded { 820.0 } else { 608.0 })
+    let h = std.num.min(ui.h - 72.0, if expanded { 940.0 } else { 642.0 })
+    Mac.sheet(w, h)
+    Mac.document(e.draft.id.raw)
+    task_fields(mut ui, app, e, w, h)
+    Mac.end()
+}
+
+priv fn task_header(mut ui: UI, b: Board, e: TaskEditor, w: f64) needs { Mac } {
+    let t = ui.theme
+    let task = e.draft
+    let fresh = e.mode == .New
+    let left = if fresh { 156.0 } else { 20.0 }
+    let right = if fresh { w - 56.0 } else { w - 115.0 }
+    if fresh { text(21.0, 20.0, 126.0, "New Task", 17.0, t.text, BOLD) }
+    let name = list_label(b, task.list)
+    let color = if project(b, task.list) is .Some(p) { tint(t, p.color) } else { t.faint }
+    let lane = lane_name(task.lane)
+    let lane_w = Mac.measure(lane, .{ size: 13.0, weight: MEDIUM, color: 0 }) + 23.0
+    let list_w = std.num.min(right - left - lane_w - 15.0,
+        Mac.measure(name, .{ size: 13.0, weight: MEDIUM, color: 0 }) + 38.0)
+    fill(rect(left + 2.0, 26.0, 7.0, 7.0), 3.5, color)
+    text(left + 15.0, 21.0, list_w - 38.0, name, 13.0, t.sub, MEDIUM)
+    icon(left + list_w - 21.0, 20.0, 19.0, "chevron.down", 9.0, t.faint, SEMI)
+    hit(mut ui, rect(left - 4.0, 14.0, list_w + 5.0, 32.0), "List: $name", .ChooseList)
+    let x = left + list_w + 15.0
+    text(x - 11.0, 21.0, 9.0, "/", 13.0, t.faint)
+    text(x + 2.0, 21.0, lane_w - 22.0, lane, 13.0, t.sub, MEDIUM)
+    icon(x + lane_w - 19.0, 20.0, 19.0, "chevron.down", 9.0, t.faint, SEMI)
+    hit(mut ui, rect(x - 2.0, 14.0, lane_w + 4.0, 32.0), "Lane: $lane", .ChooseLane)
+
+    if !fresh {
+        icon_button(mut ui, w - 110.0, 14.0, 32.0, "ellipsis", "Task options", t.sub, .Menu(task.id), 14.0)
+        let expand = e.mode == .Details
+        icon_button(mut ui, w - 78.0, 14.0, 32.0,
+            if expand { "arrow.up.left.and.arrow.down.right" } else { "arrow.down.right.and.arrow.up.left" },
+            if expand { "Expand note" } else { "Restore note size" }, t.sub, .Expand, 14.0)
+    }
+    icon_button(mut ui, w - 46.0, 14.0, 32.0, "xmark", "Close", t.sub, .CloseTask, 13.0)
+
+    icon_button(mut ui, 13.0, 53.0, 32.0, if task.done { "checkmark.circle.fill" } else { "circle" },
+        if task.done { "Reopen" } else { "Mark complete" }, if task.done { tint(t, .Green) } else { t.faint }, .Mark, 19.0)
+    Mac.input(rect(49.0, 54.0, w - 102.0, 34.0), "title", task.title, "Task title",
+        .{ size: 21.0, weight: SEMI, color: t.text }, bind(mut ui, .Title), 0)
+    icon_button(mut ui, w - 48.0, 53.0, 32.0, if task.starred { "star.fill" } else { "star" },
+        if task.starred { "Remove star" } else { "Star task" }, if task.starred { t.star } else { t.faint }, .Favorite, 17.0)
+}
+
+priv fn markdown_toolbar(mut ui: UI, dy: f64) needs { Mac } {
+    let icons = ["textformat.size", "bold", "italic", "chevron.left.forwardslash.chevron.right", "list.bullet", "checklist"]
+    let titles = ["Heading", "Bold", "Italic", "Code", "Bullet", "Checkbox"]
+    let styles = [Format.Heading(2), .Bold, .Italic, .Code, .Bullet, .Check]
+    for i in 0..styles.len() {
+        icon_button(mut ui, 13.0 + i.to_f64() * 29.0, dy + 98.0, 29.0, icons[i], titles[i], ui.theme.sub, .Format(styles[i]), 13.0)
+    }
+    icon_button(mut ui, 188.0, dy + 98.0, 30.0, "ellipsis", "More formatting", ui.theme.sub, .FormatMenu, 14.0)
+}
+
+priv fn notes_field(mut ui: UI, e: TaskEditor, width: f64, bottom: f64, dy: f64 = 0.0) needs { Mac } {
+    let t = ui.theme
+    let raw = e.raw
+    if raw { markdown_toolbar(mut ui, dy) }
+    else {
+        text(22.0, dy + 103.0, 57.0, "Notes", 15.0, t.text, SEMI)
+        if e.mode != .New {
+            let w = std.num.min(153.0, width - 246.0)
+            let label = if e.draft.block is .Some(block) {
+                if w >= 114.0 { "${short_day(block.start / DAY)} ${clock_text(block.start)}" }
+                else { clock_text(block.start) }
+            } else if w < 105.0 { "Plan" } else { "Schedule" }
+            fill(rect(81.0, dy + 99.0, w, 28.0), 14.0, t.control)
+            icon(85.0, dy + 102.0, 22.0, if e.draft.block.is_some() { "clock" } else { "calendar.badge.plus" }, 12.5, t.accent)
+            text(110.0, dy + 105.0, w - 32.0, label, 12.0, t.accent, MEDIUM)
+            hit(mut ui, rect(81.0, dy + 97.0, w, 32.0), "Schedule task", .Plan(.Edit(e.draft.id)), 15.0)
+        }
+        icon_button(mut ui, width - 159.0, dy + 98.0, 31.0, "textformat", "Format text", t.sub, .FormatMenu, 14.0)
+    }
+    let label = if raw { "Notes" } else { "Markdown" }
+    let switch_w = if raw { 81.0 } else { 107.0 }
+    let x = width - switch_w - 14.0
+    icon(x + 5.0, dy + 102.0, 22.0, if raw { "text.alignleft" } else { "chevron.left.forwardslash.chevron.right" }, 12.0, t.accent, MEDIUM)
+    text(x + 31.0, dy + 104.0, switch_w - 34.0, label, 13.0, t.accent, MEDIUM)
+    hit(mut ui, rect(x, dy + 97.0, switch_w, 32.0), label, .Source)
+    let h = bottom - dy - 133.0
+    Mac.panel(rect(13.0, dy + 133.0, width - 26.0, h), .{ radius: 13.0, fill: if raw { t.control } else { 0 } })
+    Mac.document(if raw { 2 } else { 1 })
+    let size = if raw { 13.5 } else if e.mode == .Expanded { 16.0 } else { 14.5 }
+    let end = if raw { e.draft.note.len() } else { e.prose_end }
+    let hint = if end > 0 { "" } else if raw { "Write Markdown…" } else { "Add a note…" }
+    let flags = if raw { MONO } else { 0 }
+    text(11.0, 9.0, width - 55.0, hint, size, t.faint, 0.0, flags)
+    let paint = Mac.editor(rect(0.0, 0.0, width - 26.0, h), "notes", e.draft.note[..end],
+        .{ size, color: t.text, flags }, bind(mut ui, if raw { .Note } else { .Prose }), e.draft.id.raw)
+    if paint != 0 {
+        let runs = note_styles(e.draft.note[..end], size, t, raw)
+        Mac.decorate(e.draft.note[..end], runs.view_of())
+    }
+    Mac.end()
+}
+
+priv fn task_steps(mut ui: UI, e: TaskEditor, checks: Checklist, width: f64, top: f64, bottom: f64) needs { Mac } {
+    let t = ui.theme
+    let n = checks.items.len()
+    fill(rect(22.0, top, width - 44.0, 1.0), 0.0, t.rule)
+    icon(17.0, top + 12.0, 24.0, if e.steps_hidden { "chevron.right" } else { "chevron.down" }, 11.0, t.sub, SEMI)
+    text(45.0, top + 14.0, 107.0, "Checklist", 15.0, t.text, SEMI)
+    let progress = if n == 0 { "" } else { "${checks.done} / $n" }
+    text(width - 144.0, top + 15.0, 121.0, progress, 13.0, t.sub, MEDIUM, RIGHT)
+    hit(mut ui, rect(14.0, top + 4.0, width - 28.0, 36.0),
+        if e.steps_hidden { "Expand checklist" } else { "Collapse checklist" }, .FoldChecklist)
+    if e.steps_hidden { return }
+    let y = bottom - 34.0
+    fill(rect(16.0, y, width - 32.0, 34.0), 12.0, t.control)
+    icon_button(mut ui, 17.0, y + 1.0, 32.0, "plus", "Add step", t.accent, .AddStep, 14.0)
+    Mac.input(rect(51.0, y + 7.0, width - 80.0, 23.0), "step", e.step, "Add a step",
+        .{ size: 14.0, color: t.text }, bind(mut ui, .Step), bind(mut ui, .AddStep))
+    if n == 0 { return }
+    let height = y - top - 48.0
+    let content = n.to_f64() * 34.0
+    let inner = Mac.scroll(rect(14.0, top + 40.0, width - 28.0, height), content)
+    let offset = Mac.scroll_height(content)
+    let first = std.num.max(0.0, (offset - 240.0) / 34.0).to_u64()
+    let last = std.num.min(n, first + (height / 34.0).to_u64() + 16)
+    for i in first..last {
+        let c = checks.items[i]
+        let row = i.to_f64() * 34.0
+        icon(3.0, row + 4.0, 26.0, if c.done { "checkmark.square.fill" } else { "square" }, 16.0,
+            if c.done { t.accent } else { t.sub })
+        text(36.0, row + 7.0, inner - 72.0, c.label, 14.0, if c.done { t.sub } else { t.text },
+             0.0, if c.done { STRIKE } else { 0 })
+        hit(mut ui, rect(0.0, row, inner - 33.0, 33.0), c.label, .Check(c.offset))
+        icon_button(mut ui, inner - 32.0, row + 2.0, 29.0, "minus.circle", "Remove step ${c.label}",
+            t.faint, .RemoveStep(c.offset), 13.0)
+    }
+    Mac.end()
+}
+
+priv fn task_fields(mut ui: UI, app: App, e: TaskEditor, w: f64, h: f64) needs { Mac } {
+    task_header(mut ui, app.store.board, e, w)
+    let fresh = e.mode == .New
+    let foot = if fresh { 74.0 } else if !app.error.is_empty() { 58.0 } else { 16.0 }
+    let bottom = h - foot
+    if e.raw {
+        notes_field(mut ui, e, w, bottom)
+    } else {
+        let checks = steps_for_display(e.draft.note)
+        let desired = if e.steps_hidden { 40.0 } else { 82.0 + 34.0 * checks.items.len().to_f64() }
+        let split = bottom - std.num.min(desired, (bottom - 133.0) * 0.60)
+        let updates = work_log(e.draft.note).entries.len()
+        let end = if updates > 0 { split - 38.0 } else { split - 9.0 }
+        notes_field(mut ui, e, w, end)
+        if updates > 0 {
+            let t = ui.theme
+            icon(17.0, end + 4.0, 24.0, "clock.arrow.circlepath", 12.5, t.sub, MEDIUM)
+            text(45.0, end + 6.0, w - 90.0, "Work log  ·  ${counted(updates, "update")}", 13.0, t.accent, MEDIUM)
+            hit(mut ui, rect(14.0, end + 1.0, w - 28.0, 30.0), "Open the work log in Workspace", .Layout(.Workspace))
+        }
+        task_steps(mut ui, e, checks, w, split, bottom)
+    }
+    if fresh { footer(mut ui, w, h, "Add Task", .None, app.error) }
+    else { edit_status(mut ui, app, w, h) }
+}
+
+// A failed save or an outside change keeps the draft and offers a way out.
+priv fn edit_status(mut ui: UI, app: App, w: f64, h: f64) needs { Mac } {
+    if app.error.is_empty() { return }
+    let action_w = if app.note_conflict { 84.0 } else { 51.0 }
+    let x = w - 97.0 - action_w
+    text(22.0, h - 43.0, x - 24.0, app.error, 12.5, tint(ui.theme, .Coral), MEDIUM, WRAP)
+    text(x, h - 39.0, action_w, if app.note_conflict { "Keep both" } else { "Retry" }, 13.0, ui.theme.accent, SEMI, CENTER)
+    hit(mut ui, rect(x, h - 46.0, action_w, 32.0), if app.note_conflict { "Keep both" } else { "Retry save" },
+        if app.note_conflict { .KeepBoth } else { .SaveEdits })
+    text(w - 97.0, h - 39.0, 78.0, "Discard…", 13.0, ui.theme.sub, MEDIUM, CENTER)
+    hit(mut ui, rect(w - 97.0, h - 46.0, 78.0, 32.0), "Discard unsaved edits", .Discard)
+}

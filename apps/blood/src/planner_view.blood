@@ -1,0 +1,307 @@
+namespace today
+
+priv const HOUR_SCALE: f64 = 1.08
+priv const TIME_GUTTER: f64 = 51.0
+
+priv fn plan_shelf_row(mut ui: UI, app: App, task: Task, y: f64, w: f64) needs { Mac } {
+    let t = ui.theme
+    let list = list_label(app.store.board, task.list)
+    let color = if project(app.store.board, task.list) is .Some(p) { tint(t, p.color) } else { t.faint }
+    Mac.panel(rect(4.0, y, w, 62.0), task_surface(ui, app, task.id, 14.0, 0.045))
+    let label = if task.done { "Reopen" } else { "Complete" }
+    icon_button(mut ui, 3.0, 5.0, 30.0, if task.done { "checkmark.circle.fill" } else { "circle" },
+        "$label ${task.title}", if task.done { tint(t, .Green) } else { t.faint }, .Complete(task.id), 16.0)
+    text(36.0, 10.0, w - 76.0, task.title, 14.0, t.text, MEDIUM, if task.done { STRIKE } else { 0 })
+    Mac.hit(rect(33.0, 0.0, w - 68.0, 62.0), "Plan ${task.title}", .{
+        token: bind(mut ui, .Open(task.id)), alternate: bind(mut ui, .Menu(task.id)),
+        drag: task.id.raw, radius: 11.0, minutes: planned_minutes(task, app.planner.options.duration)
+    })
+    if task.block is .Some(block) {
+        let when = day_label(block.start / DAY, app.planner.now / DAY)
+        icon(34.0, 33.0, 18.0, "clock.fill", 11.0, t.accent)
+        text(56.0, 34.0, w - 89.0, "$when  ${clock_text(block.start)}", 12.0, t.accent, MEDIUM)
+        hit(mut ui, rect(33.0, 30.0, w - 71.0, 28.0), "Show block for ${task.title}", .Plan(.Jump(task.id)))
+    } else {
+        fill(rect(37.0, 39.0, 7.0, 7.0), 3.5, color)
+        let estimate = if task.plan.minutes is .Some(n) { duration_label(n) } else { "" }
+        text(51.0, 34.0, w - (if estimate.is_empty() { 84.0 } else { 134.0 }), list, 12.0, t.sub)
+        text(w - 78.0, 34.0, 66.0, estimate, 12.0, t.sub, MEDIUM, RIGHT)
+    }
+    icon_button(mut ui, w - 35.0, 5.0, 30.0,
+        if task.block.is_some() { "calendar.badge.clock" } else { "calendar.badge.plus" },
+        "Schedule ${task.title}", if task.block.is_some() { t.accent } else { t.sub }, .Plan(.Edit(task.id)), 15.0)
+    Mac.end()
+}
+
+priv fn task_shelf(mut ui: UI, app: App, rows: Vec<u64>, x: f64, width: f64, height: f64) needs { Mac } {
+    let t = ui.theme
+    let b = app.store.board
+    Mac.glass(rect(x, 117.0, width, height), 23.0, 0, 0)
+    fill(rect(0.0, 0.0, width, height), 23.0, t.surface)
+    let filter = if app.query.trim_view().is_empty() { scope_title(b, app.scope) } else { "Search" }
+    text(20.0, 17.0, width - 94.0, filter, 18.0, t.text, BOLD)
+    let arrow = 24.0 + std.num.min(width - 91.0, Mac.measure(filter, .{ size: 18.0, color: t.text, weight: BOLD }))
+    icon(arrow, 19.0, 20.0, "chevron.down", 10.0, t.sub, SEMI)
+    hit(mut ui, rect(11.0, 9.0, width - 61.0, 38.0), "Filter planner tasks", .Plan(.Filter), 13.0)
+    icon_button(mut ui, width - 46.0, 12.0, 32.0, "plus", "New planner task", t.accent, .Add(.Today), 16.0)
+    let total = 0.0f64
+    for lane in [Lane.Today, .Week, .Backlog] {
+        let n = 0u64
+        for i in rows { if b.tasks[i].lane == lane { n += 1 } }
+        if n == 0 { continue }
+        total += 43.0
+        if !expanded(app.planner.folded, lane) { total += n.to_f64() * 69.0 }
+    }
+    let viewport = height - 90.0
+    let inner = Mac.scroll(rect(7.0, 50.0, width - 14.0, viewport), total + 4.0)
+    let offset = Mac.scroll_height(total + 4.0)
+    let y = 0.0
+    for lane in [Lane.Today, .Week, .Backlog] {
+        let n = 0u64
+        for i in rows { if b.tasks[i].lane == lane { n += 1 } }
+        if n == 0 { continue }
+        let hidden = expanded(app.planner.folded, lane)
+        let label = lane_name(lane)
+        let ink = tint(t, lane_color(lane))
+        icon(8.0, y + 9.0, 23.0, lane_icon(lane), 14.5, ink)
+        text(36.0, y + 11.0, inner - 126.0, label, 14.0, t.text, SEMI)
+        text(inner - 87.0, y + 12.0, 47.0, "$n", 12.5, t.sub, MEDIUM, RIGHT)
+        icon(inner - 34.0, y + 9.0, 24.0, if hidden { "chevron.right" } else { "chevron.down" }, 10.0, t.sub, MEDIUM)
+        hit(mut ui, rect(4.0, y + 2.0, inner - 8.0, 36.0), "Toggle $label tasks", .Plan(.Fold(lane)))
+        y += 43.0
+        if hidden { continue }
+        for i in rows {
+            let task = b.tasks[i]
+            if task.lane != lane { continue }
+            if in_view(y, 62.0, offset, viewport) { plan_shelf_row(mut ui, app, task, y, inner - 8.0) }
+            y += 69.0
+        }
+    }
+    if rows.is_empty() {
+        icon(inner/2.0 - 20.0, 44.0, 40.0, "checkmark.circle", 25.0, t.accent)
+        text(10.0, 96.0, inner - 20.0, "No matching tasks", 14.0, t.sub, MEDIUM, CENTER)
+    }
+    Mac.end()
+    text(10.0, height - 29.0, width - 20.0, if app.editor is .Week { "Drag a task onto a day" }
+        else { "Drag a task onto the calendar" }, 12.0, t.sub, MEDIUM, CENTER)
+    Mac.end()
+}
+
+priv fn calendar_controls(mut ui: UI, app: App, w: f64, side: bool) needs { Mac } {
+    let t = ui.theme
+    let first = if side { app.planner.agenda } else { app.planner.week }
+    let title = week_label(first)
+    let standard = !side && w >= 656.0
+    let y = if side { 49.0 } else { 14.0 }
+    let right = if side { w - 15.0 } else { w - 59.0 }
+    let nav = if side { right - 141.0 } else { right - 156.0 }
+    if side {
+        text(21.0, 17.0, w - 130.0, "Week", 20.0, t.text, BOLD)
+        icon_button(mut ui, w - 119.0, 10.0, 32.0, "calendar", "Open planner", t.accent, .Layout(.Planner), 16.0)
+        icon_button(mut ui, w - 84.0, 10.0, 32.0, "slider.horizontal.3", "Calendar settings", t.sub, .Plan(.Settings))
+        icon_button(mut ui, w - 48.0, 10.0, 32.0, "xmark", "Close week", t.sub, .Dismiss, 13.0)
+        let last = first + 6
+        let range = "${short_month(first)} ${date_for(first).day.to_u64()} – ${short_month(last)} ${date_for(last).day.to_u64()}"
+        text(21.0, y + 6.0, nav - 24.0, range, 13.5, t.sub, SEMI)
+    } else {
+        text(22.0, y + 3.0, nav - (if standard { 193.0 } else { 31.0 }), title, if w < 590.0 { 16.0 } else { 18.0 }, t.text, BOLD)
+        if standard {
+            let sink = app.planner.options.destination
+            let name = calendar_name(app.planner.feed, sink)
+            fill(rect(nav - 158.0, y + 1.0, 145.0, 30.0), 15.0, t.control)
+            icon(nav - 151.0, y + 6.0, 20.0, if sink.is_empty() { "internaldrive" } else { "calendar" }, 12.0, t.sub)
+            text(nav - 126.0, y + 7.0, 95.0, name, 12.0, t.sub, MEDIUM)
+            icon(nav - 35.0, y + 7.0, 17.0, "chevron.down", 9.0, t.sub)
+            hit(mut ui, rect(nav - 158.0, y, 145.0, 32.0), "New block calendar", .Plan(.Destination), 16.0)
+        }
+        icon_button(mut ui, w - 48.0, y, 32.0, "slider.horizontal.3", "Calendar settings", t.sub, .Plan(.Settings))
+    }
+    fill(rect(nav, y, right - nav, 32.0), 16.0, t.control)
+    icon_button(mut ui, nav, y, 32.0, "chevron.left", "Previous week", t.sub, .Plan(.Shift(false)), 12.0)
+    text(nav + 34.0, y + 7.0, right - nav - 68.0, "Today", 13.0, t.text, SEMI, CENTER)
+    hit(mut ui, rect(nav + 33.0, y, right - nav - 66.0, 32.0), "Go to today", .Plan(.Reset))
+    icon_button(mut ui, right - 32.0, y, 32.0, "chevron.right", "Next week", t.sub, .Plan(.Shift(true)), 12.0)
+}
+
+priv struct SlotInfo { title: str, color: u32, done: bool = false }
+
+priv fn slot_info(app: App, source: SlotSource, t: Theme) -> SlotInfo {
+    let b = app.store.board
+    if source is .Task(id) && task_index(b, id) is .Some(i) {
+        let task = b.tasks[i]
+        let color = if project(b, task.list) is .Some(p) { tint(t, p.color) } else { t.accent }
+        return SlotInfo { title: task.title.clone(), color, done: task.done }
+    }
+    if source is .External(i) && i < app.planner.feed.events.len() {
+        let event = app.planner.feed.events[i]
+        let color = if source_index(app.planner.feed, event.calendar) is .Some(j) {
+            app.planner.feed.calendars[j].color
+        } else { t.sub }
+        return SlotInfo { title: event.title.clone(), color }
+    }
+    SlotInfo { title: "Unavailable", color: t.faint }
+}
+
+priv fn calendar_note(mut ui: UI, app: App, w: f64, y: f64) -> f64 needs { Mac } {
+    let p = app.planner
+    let unavailable = p.options.connected && p.feed.status != "ready" && !p.waiting
+    if !unavailable && !p.failed && !p.separated { return 0.0 }
+    let hint = if p.failed { p.notice.clone() } else if p.separated { "Conflicting blocks kept separately" }
+        else { "Calendar access needed. Review Settings." }
+    let ink = tint(ui.theme, .Coral)
+    icon(13.0, y + 2.0, 22.0, "exclamationmark.triangle.fill", 12.0, ink)
+    text(39.0, y + 5.0, w - 61.0, hint, 12.5, ink, MEDIUM)
+    hit(mut ui, rect(12.0, y, w - 24.0, 25.0), "Review Calendar settings", .Plan(.Settings))
+    27.0
+}
+
+priv fn week_grid(mut ui: UI, app: App, x: f64, w: f64, h: f64) needs { Mac } {
+    let t = ui.theme
+    let p = app.planner
+    let slots = planner_slots(app.store.board, p, p.week, 7)
+    Mac.glass(rect(x, 117.0, w, h), 23.0, 0, 0)
+    fill(rect(0.0, 0.0, w, h), 23.0, if t.dark { 0x152338cf } else { 0xf6faffcf }, t.edge)
+    calendar_controls(mut ui, app, w, false)
+    let top = 56.0 + calendar_note(mut ui, app, w, 51.0)
+    let all_day: Vec<Vec<SlotSource>> = []
+    let bands = 0u64
+    for i in 0..7u64 {
+        let rows = all_day_rows(slots, p.week + i)
+        bands = std.num.max(bands, std.num.min(2u64, rows.len()))
+        all_day.push(move rows)
+    }
+    let y = top + 57.0 + bands.to_f64() * 23.0
+    let scroll_h = h - y - 41.0
+    let height = DAY.to_f64() * HOUR_SCALE
+    let inner = Mac.scroll(rect(4.0, y, w - 8.0, scroll_h), height)
+    let _ = Mac.scroll_height(height)
+    let column = (inner - TIME_GUTTER) / 7.0
+    Mac.week_grid(rect(0.0, 0.0, inner, height), .{
+        day: p.week, now: p.now, duration: p.options.duration, gutter: TIME_GUTTER, scale: HOUR_SCALE
+        drop: bind(mut ui, .Plan(.Drop(0))), create: bind(mut ui, .Plan(.New(0)))
+    }, p.scroll ?? DAY)
+    for i in 0..7u64 {
+        let day = p.week + i
+        for part in day_segments(slots, day) {
+            let info = slot_info(app, part.source, t)
+            let width = column / part.tracks.to_f64()
+            let left = TIME_GUTTER + i.to_f64() * column + part.track.to_f64() * width
+            let from = std.num.min(height - 16.0, part.from.to_f64() * HOUR_SCALE)
+            let block_h = std.num.min(height - from - 1.0, std.num.max(15.0, (part.until - part.from).to_f64() * HOUR_SCALE - 2.0))
+            let adjust = if part.source is .Task(id) { bind(mut ui, .Plan(.Adjust(id))) } else { 0u64 }
+            let flags = if part.source is .External(_) { 2u32 } else if info.done { 1u32 } else { 0u32 }
+            let time = "${clock_text(part.from)} – ${end_text(part.from, part.until - part.from)}"
+            Mac.week_block(rect(left + 1.0, from + 1.0, std.num.max(1.0, width - 3.0), block_h),
+                .{ open: bind(mut ui, slot_action(part.source)), adjust, start: day * DAY + part.from,
+                    minutes: part.until - part.from, tint: info.color, flags }, info.title, time)
+        }
+    }
+    Mac.week_end()
+    Mac.end()
+    fill(rect(14.0, top, w - 28.0, 1.0), 0.0, t.rule)
+    for i in 0..7u64 {
+        let day = p.week + i
+        let left = TIME_GUTTER + 4.0 + i.to_f64() * column
+        let current = day == p.now / DAY
+        let ink = if current { t.accent } else { t.sub }
+        text(left + 4.0, top + 5.0, column - 8.0, short_day(day), 11.5, ink, SEMI, CENTER)
+        if current { fill(rect(left + column / 2.0 - 14.0, top + 23.0, 28.0, 28.0), 14.0, 0x096ef2ff) }
+        text(left + 4.0, top + 25.5, column - 8.0, "${date_for(day).day.to_u64()}", 16.0,
+            if current { 0xffffffff } else { t.text }, SEMI, CENTER)
+        hit(mut ui, rect(left + 1.0, top + 3.0, column - 2.0, 49.0), "Add block ${iso_day(day)}", .Plan(.New(day * DAY + 540)))
+        for j in 0..std.num.min(2u64, all_day[i].len()) {
+            let source = all_day[i][j]
+            let info = slot_info(app, source, t)
+            let more = j == 1 && all_day[i].len() > 2
+            let label = if more { "+${all_day[i].len() - 1} more" } else { info.title.clone() }
+            let row = top + 55.0 + j.to_f64() * 23.0
+            fill(rect(left + 2.0, row, column - 4.0, 21.0), 6.0, if more { t.control } else { (info.color & 0xffffff00) | 0x32 })
+            text(left + 7.0, row + 3.0, column - 14.0, label, 11.0, t.text, MEDIUM)
+            hit(mut ui, rect(left + 1.0, row - 1.0, column - 2.0, 23.0), "All day $label",
+                if more { .Plan(.AllDay(day)) } else { slot_action(source) })
+        }
+    }
+    fill(rect(15.0, h - 40.0, w - 30.0, 1.0), 0.0, t.rule)
+    let hint = if p.waiting { "Refreshing calendars…" } else { "Double-click an empty time to add a task" }
+    text(20.0, h - 29.0, w - 185.0, hint, 12.0, t.sub, MEDIUM)
+    icon(w - 148.0, h - 31.0, 22.0, "plus", 12.0, t.accent, SEMI)
+    text(w - 121.0, h - 29.0, 103.0, "New time block", 12.5, t.accent, SEMI)
+    hit(mut ui, rect(w - 156.0, h - 36.0, 145.0, 32.0), "New time block", .Plan(.New(0)), 15.0)
+    Mac.end()
+}
+
+priv fn planner_view(mut ui: UI, app: App, rows: Vec<u64>) needs { Mac } {
+    let height = ui.h - 137.0
+    let x = 24.0
+    if app.planner.shelf {
+        let width = std.num.clamp(ui.w * 0.235, 230.0, 312.0)
+        task_shelf(mut ui, app, rows, x, width, height)
+        x += width + 15.0
+    }
+    week_grid(mut ui, app, x, ui.w - x - 24.0, height)
+}
+
+priv fn covers_day(item: Slot, day: u64) -> bool {
+    item.start < (day + 1) * DAY && item.end > day * DAY
+}
+
+priv fn week_panel(mut ui: UI, app: App, width: f64) needs { Mac } {
+    let h = begin_details(mut ui, width, std.u64.MAX)
+    let t = ui.theme
+    let p = app.planner
+    let slots = planner_slots(app.store.board, p, p.agenda, 7)
+    calendar_controls(mut ui, app, width, true)
+    let top = 93.0 + calendar_note(mut ui, app, width, 87.0)
+    fill(rect(15.0, top - 4.0, width - 30.0, 1.0), 0.0, t.rule)
+    let rows: Vec<f64> = []
+    let total = 0.0f64
+    for i in 0..7u64 {
+        let n = 0u64
+        for item in slots { if covers_day(item, p.agenda + i) { n += 1 } }
+        let height = if n == 0 { 69.0 } else { 42.0 + n.to_f64() * 40.0 }
+        rows.push(height)
+        total += height + 6.0
+    }
+    let area = h - top - 45.0
+    let inner = Mac.scroll(rect(8.0, top, width - 16.0, area), total + 4.0)
+    let offset = Mac.scroll_height(total + 4.0)
+    let w = inner - 8.0
+    let y = 2.0
+    for i in 0..7u64 {
+        let day = p.agenda + i
+        let now = day == p.now / DAY
+        let label = if now { "Today" } else if day == p.now / DAY + 1 { "Tomorrow" } else { short_day(day) }
+        let name = "$label  ·  ${short_month(day)} ${date_for(day).day.to_u64()}"
+        let height = rows[i]
+        if in_view(y, height, offset, area) {
+            Mac.panel(rect(4.0, y, w, height), .{ radius: 15.0,
+                fill: if now { (t.accent & 0xffffff00) | 0x18 } else { t.control } })
+            Mac.drop(bind(mut ui, .Plan(.Drop(day))))
+            text(13.0, 10.0, w - 85.0, name, 13.5, if now { t.accent } else { t.text }, SEMI)
+            icon_button(mut ui, w - 35.0, 3.0, 29.0, "plus", "Add on ${iso_day(day)}", t.sub, .Plan(.New(day * DAY + 540)), 13.0)
+            let row = 33.0
+            for item in slots {
+                if !covers_day(item, day) { continue }
+                if in_view(y + row, 40.0, offset, area) {
+                    let info = slot_info(app, item.source, t)
+                    let time = if item.all_day { "All day" } else if item.start < day * DAY { "Earlier" } else { clock_text(item.start) }
+                    fill(rect(14.0, row + 7.0, 3.0, 24.0), 1.5, info.color)
+                    text(25.0, row + 10.0, 53.0, time, 12.5, t.sub, MEDIUM)
+                    text(84.0, row + 9.0, w - 99.0, info.title, 13.5, if info.done { t.faint } else { t.text }, MEDIUM,
+                        if info.done { STRIKE } else { 0 })
+                    hit(mut ui, rect(7.0, row, w - 14.0, 38.0), "Inspect ${info.title}", slot_action(item.source))
+                }
+                row += 40.0
+            }
+            if row == 33.0 {
+                text(14.0, 37.0, w - 35.0, "Drop a task here", 12.0, t.faint, MEDIUM)
+                hit(mut ui, rect(4.0, 30.0, w - 8.0, 35.0), "Schedule on ${iso_day(day)}", .Plan(.New(day * DAY + 540)))
+            }
+            Mac.end()
+        }
+        y += height + 6.0
+    }
+    Mac.end()
+    text(18.0, h - 32.0, width - 36.0, "Drop a task to find a free time", 12.0, t.sub, MEDIUM, CENTER)
+    Mac.end()
+}

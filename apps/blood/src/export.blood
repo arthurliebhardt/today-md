@@ -1,0 +1,42 @@
+namespace today
+
+// A backup is a dated folder that either edition can read: one JSON archive
+// for restoring, and one Markdown file per task for everything else.
+priv fn export_stamp(minute: u64) -> str {
+    "${iso_day(minute / DAY)}-${two(minute % DAY / 60)}${two(minute % 60)}"
+}
+
+priv fn write_export(parent: str, b: Board, ids: Map<u64,str>, minute: u64) -> str
+    needs { Mac, std.sys.Fs } fails { SyncError } {
+    let stamp = export_stamp(minute)
+    let folder = std.path.join(parent, "today-md-export-$stamp")
+    let copy = 2u64
+    // Two exports in the same minute never share a folder.
+    while present(folder)? {
+        folder = std.path.join(parent, "today-md-export-$stamp-$copy")
+        copy += 1
+    }
+    let base = SharedArchive {}
+    let archive = share_board(b, ids, base, now_ns())
+    let name = "today-md-backup-$stamp"
+    let notes = std.path.join(folder, "$name-markdown")
+    make_shared_folder(notes)?
+    write_shared(std.path.join(folder, "$name.json"), encode_shared(archive, now_ns(), std.text.lower(new_uuid()), ""))?
+    for task in archive.tasks {
+        let file = "${note_slug(task.row.title, 60, "untitled-task")}--${std.text.lower(task.row.id)}.md"
+        write_shared(std.path.join(notes, file), render_shared(archive, task, "", ""))?
+    }
+    move folder
+}
+
+priv fn export_backup(mut app: App) needs { Mac, std.sys.Fs } fails { StoreError } {
+    let size = Mac.folder("Choose where to create the backup folder.", "Export Here")
+    if size == 0 { return }
+    let parent = payload(size)
+    // Exports and syncing agree on a task's ID, so a restore recognizes it.
+    let known = app.sync.state.ids.len()
+    let ids = identify(app.store.board, mut app.sync.state.ids)
+    if app.sync.state.ids.len() != known { save_sync(app.store, app.sync)? }
+    let done: Option<str> = try write_export(parent, app.store.board, ids, Mac.local_minute())
+    if done is .Some(folder) { Mac.reveal(folder) } else { fail .Save }
+}

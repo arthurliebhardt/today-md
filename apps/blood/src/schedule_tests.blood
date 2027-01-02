@@ -1,0 +1,108 @@
+namespace today
+
+test "civil weeks start Monday and round-trip across months, years, and leap days" {
+    assert monday(0) == 0
+    assert iso_day(20817) == "2026-12-30" && short_day(20817) == "Wed"
+    assert monday(20817) == 20815 && monday(20821) == 20815 && monday(20822) == 20822
+    assert week_label(20815) == "Dec 28, 2026 – Jan 3, 2027"
+    assert parse_day("2028-02-29") == .Some(21243u64)
+    assert parse_day("2027-02-29").is_none() && parse_day("2027-13-01").is_none()
+    assert parse_day("2026-12-31") == .Some(20818u64) && parse_day("2027-01-01") == .Some(20819u64)
+    assert clock_text(90) == "01:30" && end_text(1380, 60) == "24:00"
+    assert parse_clock("9:30") == .Some(570u64) && parse_clock("09:30") == .Some(570u64)
+    assert parse_clock("09:60").is_none() && parse_clock("24:00").is_none()
+    assert parse_clock("x:42").is_none()
+}
+
+test "Next free skips overlapping meetings, fits an exact gap and falls through to another day" {
+    let base = 20817u64 * DAY
+    let busy: Vec<Interval> = [Interval { start: base + 570, end: base + 625 },
+        Interval { start: base + 540, end: base + 612 }, Interval { start: base + 690, end: base + 750 }]
+    assert next_open(busy.clone(), base + 471, 60, 2) == .Some(base + 480)
+    assert next_open(busy.clone(), base + 520, 60, 2) == .Some(base + 630)
+    assert next_open(busy.clone(), base + 520, 90, 2) == .Some(base + 750)
+    assert next_open(busy.clone(), base + 1165, 60, 1).is_none()
+    assert next_open(move busy, base + 1165, 60, 2) == .Some(base + DAY + 480)
+    assert next_quarter(540) == 540 && next_quarter(541) == 555
+}
+
+test "scheduling and dragging update the lane, and a manual lane change clears the time" {
+    provide { std.sys.MemFs } {
+        let s = open_store("/board")?
+        let before = s.board.clone()
+        let id = before.tasks[0].id
+        let now = 20817u64
+        let time = TimeBlock { start: (now + 1) * DAY + 540, minutes: 45 }
+        apply(mut s, .Schedule(id, .Some(time.clone()), now))?
+        assert s.board.tasks[0].block == .Some(time.clone()) && s.board.tasks[0].lane == .Week
+        assert open_store("/board")?.board == s.board
+        apply(mut s, .Many([id], .Move(.Week, .None, false)))?
+        assert s.board.tasks[11].block == .Some(time.clone())
+        apply(mut s, .Many([id], .Move(.Backlog, .None, false)))?
+        assert s.board.tasks[11].block.is_none()
+        undo(mut s)?
+        assert s.board.tasks[11].block == .Some(time.clone())
+        undo(mut s)?
+        undo(mut s)?
+        assert open_store("/board")?.board == before
+        redo(mut s)?
+        apply(mut s, .Schedule(id, .None, now))?
+        assert s.board.tasks[0].block.is_none() && !s.board.tasks[0].done
+    }
+}
+
+test "invalid dates and blocks fail without saving and Sunday treats tomorrow as This Week" {
+    let now = 20821u64
+    assert block_lane(now * DAY, now) == .Today
+    assert block_lane((now + 1) * DAY, now) == .Week
+    assert block_lane((now + 2) * DAY, now) == .Backlog
+    let b = samples()
+    let task = b.tasks[0].clone()
+    for block in [TimeBlock { start: now * DAY, minutes: 0 },
+        .{ start: now * DAY + 1410, minutes: 31 }, .{ start: 0, minutes: 60 }] {
+        assert (try edit(mut b, .Schedule(task.id, .Some(block.clone()), now))) is .Err(.Invalid)
+        assert b.tasks[0] == task
+    }
+}
+
+test "the local archive round-trips editable times without exposing calendar identifiers" {
+    provide { std.sys.MemFs } {
+        let s = open_store("/board")?
+        let task = s.board.tasks[1].clone()
+        let file = note_path(s, task.id)?
+        let initial = read_file(file)?
+        let t = TimeBlock { start: 20817 * DAY + 600, minutes: 60, key: "private-token", calendar: "private-calendar" }
+        apply(mut s, .Schedule(task.id, .Some(t), 20817))?
+        let data = read_file(file)?
+        assert data.contains("today_md_start: \"2026-12-30T10:00\"") && data.contains("today_md_minutes: 60")
+        assert !data.contains("private-")
+        let edited = data.replace("10:00", "12:15:00").replace("minutes: 60", "minutes: 45")
+        save(file, edited)?
+        assert reconcile(mut s)?
+        assert s.board.tasks[1].block is .Some(block) && block.start == 20817 * DAY + 735 &&
+            block.minutes == 45 && block.key == "private-token"
+        assert read_file(file)? == edited
+        apply(mut s, .Schedule(task.id, .None, 20817))?
+        assert read_file(file)? == initial
+        let bad = data.replace("minutes: 60", "minutes: 900")
+        save(file, bad)?
+        assert (try reconcile(mut s)) is .Err(.InvalidNote)
+        assert s.board.tasks[1].block.is_none() && read_file(file)? == bad
+    }
+}
+
+test "day changes promote scheduled tasks to Today once with no user undo action" {
+    provide { std.sys.MemFs } {
+        let s = open_store("/board")?
+        let task = s.board.tasks[8].id
+        apply(mut s, .Schedule(task, .Some(.{ start: 20822 * DAY + 660, minutes: 60 }), 20817))?
+        assert s.board.tasks[8].lane == .Backlog
+        refresh_lanes(mut s, 20821)?
+        assert s.board.tasks[8].lane == .Week
+        refresh_lanes(mut s, 20822)?
+        assert s.board.tasks[8].lane == .Today && s.undo.is_empty()
+        let rev = s.revision
+        refresh_lanes(mut s, 20822)?
+        assert s.revision == rev && open_store(s.path)?.board == s.board
+    }
+}

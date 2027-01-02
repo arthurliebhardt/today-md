@@ -1,0 +1,37 @@
+name: Check Blood app
+
+on:
+  pull_request:
+    paths:
+      - 'apps/blood/**'
+      - 'apps/macos/scripts/**'
+      - 'apps/macos/ExampleBackup/**'
+      - '.github/workflows/*blood.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: check-blood-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Check Blood sources
+        run: |
+          bash apps/blood/scripts/blood.sh check
+          bash apps/blood/scripts/blood.sh lint
+      - name: Run application and offscreen layout tests
+        run: bash apps/blood/scripts/test.sh --release --guard
+      - name: Check release metadata and publication recovery
+        run: |
+          python3 -m unittest discover -s apps/macos/scripts/tests -v
+          bash -n apps/blood/scripts/release.sh
+          bash -n apps/blood/scripts/publish.sh
+          bash apps/blood/tests/publish.sh

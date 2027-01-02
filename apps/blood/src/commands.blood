@@ -1,0 +1,222 @@
+namespace today
+
+priv fn menus(mut ui: UI, app: App) needs { Mac } {
+    command(mut ui, "File", "Quick Add…", if app.capture.shortcut_ready { "_" } else { "" }, .Capture(.Quick))
+    if app.editor is .Task(_) {
+        for item in formatting_commands() {
+            if !item.key.is_empty() { Mac.shortcut(item.key, bind(mut ui, .Format(item.style)), 1) }
+        }
+        Mac.shortcut("return", bind(mut ui, .Format(.Continue)), 1)
+        Mac.shortcut("tab", bind(mut ui, .Format(.Indent)), 1)
+        Mac.shortcut("backtab", bind(mut ui, .Format(.Outdent)), 1)
+    }
+    if inspecting(app) {
+        command(mut ui, "File", "Save", "s", .SaveEdits)
+        if app.editor is .Task(e) {
+            command(mut ui, "File", "Schedule Task…", "B", .Plan(.Edit(e.draft.id)))
+            command(mut ui, "File", "Open in Obsidian", "M", .Obsidian(e.draft.id))
+            command(mut ui, "File", "Show Markdown File in Finder", "", .RevealNote(e.draft.id))
+        }
+        if !app.docked { return }
+    } else if app.editor is .Task(_) | .List(_) {
+        command(mut ui, "File", "Save", "s", .Submit)
+        return
+    }
+    if app.editor is .Settings | .CaptureSettings | .FolderSync | .Updates | .Shortcuts | .Schedule(_) | .CalendarSettings | .Appointment(_) { return }
+    let target = if list_mode(app) || collapsed(app.prefs.columns, app.focused_lane) { Lane.Today } else { app.focused_lane }
+    command(mut ui, "File", "New Task", "n", if app.editor is .Entry(_) { .ExpandEntry } else { .Add(target) })
+    command(mut ui, "File", "New Task from Markdown…", "o", .OpenNote)
+    command(mut ui, "File", "New List", "N", .AddList)
+    if app.scope is .List(id) { command(mut ui, "File", "Edit List…", "l", .EditList(id)) }
+    Mac.menu("File", "", "", 0, 0)
+    command(mut ui, "File", "Export Markdown…", "e", .Markdown)
+    command(mut ui, "File", "Export Backup…", "E", .Export)
+    command(mut ui, "File", "Import Backup…", "", .Import)
+    command(mut ui, "File", "Import from Swift App…", "", .ImportSwift)
+    Mac.menu("File", "", "", 0, 0)
+    command(mut ui, "File", "Open Markdown Archive", "", .ShowArchive)
+    command(mut ui, "File", "Refresh Markdown Archive", "R", .RefreshArchive)
+    command(mut ui, "File", "Folder Sync…", "", .FolderSync)
+    if app.sync.status != .Off { command(mut ui, "File", "Sync Now", "", .Sync(.Now)) }
+    Mac.menu("File", "", "", 0, 0)
+    command(mut ui, "File", "Settings…", ",", .Settings)
+    command(mut ui, "File", "Updates…", "", .Updates)
+    command(mut ui, "View", "Search All Tasks", "f", .Search)
+    command(mut ui, "View", "Workspace", "4", .Layout(.Workspace), working(app))
+    command(mut ui, "View", "Board", "1", .Layout(.Board), !list_mode(app))
+    command(mut ui, "View", "List", "2", .Layout(.List), list_mode(app) && !(app.prefs.layout is .Planner | .Workspace))
+    command(mut ui, "View", "Calendar Planner", "3", .Layout(.Planner), app.prefs.layout == .Planner)
+    command(mut ui, "View", "Week", "W", .Plan(.Week), app.editor is .Week)
+    command(mut ui, "View", "Calendar Settings…", "", .Plan(.Settings))
+    if app.prefs.layout == .Planner || app.editor is .Week {
+        command(mut ui, "View", "Previous Week", "[", .Plan(.Shift(false)))
+        command(mut ui, "View", "Next Week", "]", .Plan(.Shift(true)))
+        command(mut ui, "View", "Go to Today", "T", .Plan(.Reset))
+    }
+    if !list_mode(app) { command(mut ui, "View", focus_label(app.prefs.columns), "F", .FocusToday) }
+    command(mut ui, "View", "Show Today", "t", .Scope(.Today))
+    command(mut ui, "View", "All Tasks", "0", .Scope(.All))
+    command(mut ui, "View", "Toggle Sidebar", if inspecting(app) { "" } else { "s" }, .Sidebar)
+    command(mut ui, "View", "Keyboard Shortcuts…", "/", .Shortcuts)
+    Mac.shortcut("a", bind(mut ui, .SelectAll), 0)
+    Mac.shortcut("k", bind(mut ui, .Search), 0)
+    work_menus(mut ui, app)
+    if inspecting(app) || app.editor is .Group(_) {
+        Mac.shortcut("D", bind(mut ui, .ApplyToSelection(.Status(true))), 0)
+        Mac.shortcut("delete", bind(mut ui, .ApplyToSelection(.Delete)), 0)
+    }
+}
+
+priv fn option(mut ui: UI, label: str, action: Intent, chosen: bool = false) needs { Mac } {
+    command(mut ui, "", label, "", action, chosen)
+}
+
+priv fn task_menu(mut ui: UI, app: App, id: TaskId) needs { Mac } {
+    let b = app.store.board
+    let .Some(i) = task_index(b, id) else { return }
+    let task = b.tasks[i]
+    option(mut ui, "Edit Task…", .Open(id))
+    option(mut ui, if task.block.is_some() { "Edit Time Block…" } else { "Schedule Task…" }, .Plan(.Edit(id)))
+    if task.block.is_none() { option(mut ui, "Schedule Next Free Time", .Plan(.ScheduleNext(id))) }
+    option(mut ui, "Open in Obsidian", .Obsidian(id))
+    option(mut ui, "Show Markdown File in Finder", .RevealNote(id))
+    option(mut ui, "Copy Markdown", .CopyNote(id))
+    option(mut ui, "Export Note…", .ExportNote(id))
+    option(mut ui, if task.done { "Reopen" } else { "Complete" }, .Complete(id))
+    option(mut ui, if task.starred { "Remove Star" } else { "Star" }, .Star(id))
+    Mac.menu("", "", "", 0, 0)
+    if working(app) {
+        for group in plan_groups() { option(mut ui, "Move to ${group_name(group)}", .Work(.Move(id, group)), plan_group(task) == group) }
+    } else {
+        for lane in [Lane.Today, .Week, .Backlog] {
+            option(mut ui, "Move to ${lane_name(lane)}", .Move(id, lane), !task.done && task.lane == lane)
+        }
+    }
+    Mac.menu("", "", "", 0, 0)
+    option(mut ui, "Delete Task…", .Remove(id))
+}
+
+priv fn nav_menu(mut ui: UI, app: App) needs { Mac } {
+    let b = app.store.board
+    if working(app) {
+        for page in [Page.Inbox, .Today, .Week, .Backlog, .Logbook] {
+            option(mut ui, page_name(page), .Work(.Page(page)), app.scope == .All && app.workspace.page == page)
+        }
+    } else {
+        for scope in [Scope.All, .Today, .Starred, .Inbox, .Completed] {
+            option(mut ui, scope_title(b, scope), .Scope(scope), app.scope == scope)
+        }
+    }
+    Mac.menu("", "", "", 0, 0)
+    for p in b.lists {
+        option(mut ui, p.name, .Scope(.List(p.id)), app.scope == .List(p.id))
+    }
+    option(mut ui, "New List…", .AddList)
+    if app.scope is .List(id) { option(mut ui, "Edit List…", .EditList(id)) }
+    Mac.menu("", "", "", 0, 0)
+    option(mut ui, "Settings…", .Settings)
+}
+
+priv fn group_lanes(mut ui: UI) needs { Mac } {
+    for lane in [Lane.Today, .Week, .Backlog] {
+        option(mut ui, "Move to ${lane_name(lane)}", .ApplyToSelection(.Move(lane, .None, false)))
+    }
+}
+
+priv fn group_lists(mut ui: UI, b: Board) needs { Mac } {
+    option(mut ui, "No List", .ApplyToSelection(.Assign(.None)))
+    for p in b.lists {
+        option(mut ui, p.name, .ApplyToSelection(.Assign(.Some(p.id))))
+    }
+}
+
+priv fn resolve_menu(mut ui: UI, app: App, action: Intent) -> Option<Intent> needs { Mac } {
+    match action {
+        .Plan(.AllDay(day)) => {
+            let slots = planner_slots(app.store.board, app.planner, day, 1)
+            for source in all_day_rows(slots, day) {
+                let info = slot_info(app, source, ui.theme)
+                option(mut ui, info.title, slot_action(source))
+            }
+        }
+        .Plan(.Filter) => {
+            for scope in [Scope.All, .Today, .Starred, .Inbox, .Completed] {
+                option(mut ui, scope_title(app.store.board, scope), .Scope(scope), app.scope == scope)
+            }
+            for p in app.store.board.lists {
+                option(mut ui, p.name, .Scope(.List(p.id)), app.scope == .List(p.id))
+            }
+        }
+        .Plan(.Destination) => {
+            let current = if app.editor is .Schedule(entry) { entry.destination.clone() }
+                else { app.planner.options.destination.clone() }
+            option(mut ui, "Today MD only", .Plan(.Choose(0)), current.is_empty())
+            for i in 0..app.planner.feed.calendars.len() {
+                let c = app.planner.feed.calendars[i]
+                if c.writable { option(mut ui, "${c.title}   ·   ${c.account}", .Plan(.Choose(i+1)), current == c.id) }
+            }
+            if !(app.editor is .Schedule(_) | .CalendarSettings) {
+                Mac.menu("", "", "", 0, 0)
+                option(mut ui, "Calendar Settings…", .Plan(.Settings))
+            }
+        }
+        .Capture(.ChooseList) => {
+            option(mut ui, "No List", .Capture(.Pick(.None)), app.capture.list.is_none())
+            for p in app.store.board.lists {
+                option(mut ui, p.name, .Capture(.Pick(.Some(p.id))), app.capture.list == .Some(p.id))
+            }
+        }
+        .Menu(id) if app.editor is .Group(_) && selected(app, id) => {
+            let count = selection_ids(app).len()
+            option(mut ui, "Mark selected done", .ApplyToSelection(.Status(true)))
+            option(mut ui, "Reopen selected", .ApplyToSelection(.Status(false)))
+            Mac.menu("", "", "", 0, 0)
+            group_lanes(mut ui)
+            Mac.menu("", "", "", 0, 0)
+            option(mut ui, "Delete selected ($count)…", .ApplyToSelection(.Delete))
+        }
+        .Menu(id) => task_menu(mut ui, app, id)
+        .Work(.ChooseGroup) => {
+            let .Task(e) = app.editor else { return .None }
+            for group in plan_groups() { option(mut ui, group_name(group), .Work(.Move(e.draft.id, group)), plan_group(e.draft) == group) }
+        }
+        .Work(.ChooseEstimate) => {
+            let .Task(e) = app.editor else { return .None }
+            option(mut ui, "No Estimate", .Work(.Estimate(.None)), e.draft.plan.minutes.is_none())
+            Mac.menu("", "", "", 0, 0)
+            for minutes in [10u64, 15, 20, 30, 45, 60, 90, 120, 180] {
+                option(mut ui, duration_label(minutes), .Work(.Estimate(.Some(minutes))), e.draft.plan.minutes == .Some(minutes))
+            }
+        }
+        .FormatMenu => {
+            for item in formatting_commands() {
+                if item.style is .Bold | .Bullet | .Divider { Mac.menu("", "", "", 0, 0) }
+                option(mut ui, item.label, .Format(item.style))
+            }
+            if working(app) {
+                Mac.menu("", "", "", 0, 0)
+                option(mut ui, "Create Follow-up from Selection", .Work(.FollowUp))
+            }
+        }
+        .ChooseGroupLane => group_lanes(mut ui)
+        .ChooseGroupList => group_lists(mut ui, app.store.board)
+        .Sidebar if app.compact => nav_menu(mut ui, app)
+        .ChooseLane => {
+            let .Task(e) = app.editor else { return .None }
+            for lane in [Lane.Today, .Week, .Backlog] {
+                option(mut ui, lane_name(lane), .SetLane(lane), e.draft.lane == lane)
+            }
+        }
+        .ChooseList => {
+            let .Task(e) = app.editor else { return .None }
+            option(mut ui, "No List", .SetList(.None), e.draft.list.is_none())
+            for p in app.store.board.lists {
+                option(mut ui, p.name, .SetList(.Some(p.id)), e.draft.list == .Some(p.id))
+            }
+        }
+        _ => return .Some(action)
+    }
+    let token = Mac.popup()
+    if token < 2 { return .None }
+    ui.actions.get_cloned(token - 2)
+}

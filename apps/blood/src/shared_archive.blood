@@ -1,0 +1,450 @@
+namespace today
+
+@derive(Copy, Eq)
+priv enum SyncError { Folder, Download, Read, Format, Newer, Write, Changed, Location }
+
+// Swift doesn't model stars or time blocks. It ignores this extra object and
+// drops it when it next saves, so a missing value never clears a local one.
+@derive(Eq, std.Json)
+priv struct BloodFields {
+    starred: bool = false
+    start: str = ""
+    minutes: u64 = 0
+}
+
+@derive(std.Json)
+priv struct WireStep {
+    id: str
+    title: str
+    @std.Json(rename: "isCompleted")
+    done: bool
+    @std.Json(rename: "sortOrder")
+    order: i64
+}
+
+@derive(std.Json)
+priv struct WireNote {
+    content: str
+    @std.Json(rename: "lastModified")
+    modified: str
+}
+
+// Workspace fields. The app omits the object once every field is empty.
+@derive(Eq, std.Json)
+priv struct WirePlan {
+    @std.Json(omit_empty)
+    placement: Option<str> = .None
+    @std.Json(rename: "estimateMinutes", omit_empty)
+    minutes: Option<i64> = .None
+    @std.Json(rename: "completedAt", omit_empty)
+    completed: Option<str> = .None
+    @std.Json(rename: "sourceTaskID", omit_empty)
+    source: Option<str> = .None
+}
+
+priv fn empty_plan(plan: WirePlan) -> bool {
+    plan.placement.is_none() && plan.minutes.is_none() && plan.completed.is_none() && plan.source.is_none()
+}
+
+priv fn plan_fields(plan: Option<WirePlan>) -> Vec<str> {
+    let .Some(p) = plan else { return [] }
+    let time = if p.completed is .Some(at) { "${(shared_time(at) ?? 0) / SECOND}" } else { "" }
+    [p.placement.clone() ?? "", if p.minutes is .Some(n) { "$n" } else { "" }, time, p.source.clone() ?? ""]
+}
+
+@derive(std.Json)
+priv struct WireTask {
+    id: str
+    title: str
+    @std.Json(rename: "isDone")
+    done: bool
+    @std.Json(rename: "blockRaw")
+    lane: str
+    @std.Json(rename: "schedulingStateRaw")
+    scheduling: str = "unscheduled"
+    @std.Json(omit_empty)
+    plan: Option<WirePlan> = .None
+    @std.Json(rename: "sortOrder")
+    order: i64
+    @std.Json(rename: "creationDate")
+    created: str
+    @std.Json(omit_empty)
+    note: Option<WireNote> = .None
+    @std.Json(rename: "subtasks")
+    steps: Vec<WireStep>
+    @std.Json(omit_empty)
+    blood: Option<BloodFields> = .None
+}
+
+@derive(std.Json)
+priv struct WireList {
+    id: str
+    name: str
+    icon: str
+    @std.Json(rename: "colorName")
+    color: str
+    @std.Json(rename: "sortOrder")
+    order: i64
+    tasks: Vec<WireTask> = []
+}
+
+@derive(std.Json)
+priv struct WireArchive {
+    version: u64
+    @std.Json(rename: "exportedAt")
+    exported: str
+    @std.Json(rename: "syncRevisionID", omit_empty)
+    revision: Option<str> = .None
+    @std.Json(rename: "syncUpdatedAt", omit_empty)
+    updated: Option<str> = .None
+    @std.Json(rename: "syncUpdatedByDeviceID", omit_empty)
+    device: Option<str> = .None
+    @std.Json(rename: "syncVersionVector", omit_empty)
+    vector: Option<Map<str,u64>> = .None
+    @std.Json(rename: "syncDeletedTaskIDs", omit_empty)
+    deleted: Option<Vec<str>> = .None
+    lists: Vec<WireList>
+    @std.Json(rename: "unassignedTasks")
+    inbox: Vec<WireTask>
+}
+
+// Keep the original object beside each row. A field added by a newer app
+// survives a round trip through this one.
+priv struct SharedTask { list: Option<str>, row: WireTask, raw: std.json.Value = .Null }
+priv struct SharedList { row: WireList, raw: std.json.Value = .Null }
+
+priv struct SharedArchive {
+    lists: Vec<SharedList> = []
+    tasks: Vec<SharedTask> = []
+    vector: Map<str,u64> = Map.new<str,u64>()
+    deleted: Vec<str> = []
+    updated: Option<i64> = .None
+    raw: std.json.Value = .Null
+}
+
+priv fn whole_second(raw: str) -> str fails { SyncError } {
+    let .Some(time) = shared_time(raw) else { fail .Format }
+    std.time.format_rfc3339(.{ ns: time - time % SECOND })
+}
+
+priv fn required_uuid(raw: str) -> str fails { SyncError } {
+    let .Some(id) = shared_uuid(raw) else { fail .Format }
+    move id
+}
+
+priv fn member(v: std.json.Value, key: str, index: u64) -> std.json.Value {
+    let .Some(rows) = v.get_view(key) else { return .Null }
+    let .Some(row) = rows.at_view(index) else { return .Null }
+    row.to_owned()
+}
+
+priv fn read_row(mut a: SharedArchive, mut seen: Set<str>, move row: WireTask, list: Option<str>, move raw: std.json.Value)
+    fails { SyncError } {
+    row.id = required_uuid(row.id)?
+    if !seen.insert(row.id.clone()) || row.title.trim_view().is_empty() { fail .Format }
+    row.created = whole_second(row.created)?
+    if row.note is .Some(note) && shared_time(note.modified).is_none() { fail .Format }
+    if row.plan.clone() is .Some(plan) {
+        if plan.minutes is .Some(n) && (n < 1 || n > 1440) { plan.minutes = .None }
+        if plan.placement is .Some(p) && parse_placement(p).is_none() { fail .Format }
+        if plan.completed is .Some(at) { plan.completed = .Some(whole_second(at)?) }
+        if plan.source is .Some(id) { plan.source = .Some(required_uuid(id)?) }
+        row.plan = if empty_plan(plan) { .None } else { .Some(move plan) }
+    }
+    a.tasks.push(SharedTask { list: list.clone(), row: move row, raw: move raw })
+}
+
+priv fn decode_shared(data: str) -> SharedArchive fails { SyncError } {
+    let .Ok(header) = try std.json.decode<Header>(data) else { fail .Format }
+    if header.version != 1 { fail .Newer }
+    let .Ok(wire) = try std.json.decode<WireArchive>(data) else { fail .Format }
+    let .Ok(raw) = try std.json.Value.parse(data) else { fail .Format }
+    let a = SharedArchive { vector: wire.vector.clone() ?? Map.new<str,u64>() }
+    if wire.updated is .Some(time) { a.updated = shared_time(time) }
+    for id in wire.deleted ?? [] { a.deleted.push(required_uuid(id)?) }
+    let seen = Set.new<str>()
+    let names = Set.new<str>()
+    let at: u64 = 0
+    for item in move wire.lists {
+        let source = member(raw, "lists", at)
+        at += 1
+        item.id = required_uuid(item.id)?
+        if !names.insert(item.id.clone()) || item.name.trim_view().is_empty() { fail .Format }
+        let i: u64 = 0
+        let nested = std.mem.take(mut item.tasks)
+        for row in move nested {
+            read_row(mut a, mut seen, move row, .Some(item.id.clone()), member(source, "tasks", i))?
+            i += 1
+        }
+        a.lists.push(SharedList { row: move item, raw: move source })
+    }
+    let i: u64 = 0
+    for row in move wire.inbox {
+        read_row(mut a, mut seen, move row, .None, member(raw, "unassignedTasks", i))?
+        i += 1
+    }
+    a.lists.sort_by_key { item => item.row.order }
+    a.raw = move raw
+    move a
+}
+
+priv struct Members {
+    keys: Vec<str> = []
+    values: Vec<std.json.Value> = []
+}
+
+priv fn members(v: std.json.Value) -> Members {
+    let out = Members {}
+    if v is .Object { keys, values } {
+        for i in 0..keys.len() { out.keys.push(keys[i].clone()); out.values.push(values[i].clone()) }
+    }
+    move out
+}
+
+priv fn object(move m: Members) -> std.json.Value {
+    let Members { keys, values } = move m
+    std.json.Value.Object { keys: keys.items, values: values.items }
+}
+
+priv fn parsed(data: str) -> std.json.Value {
+    std.json.Value.parse(data) ?? std.json.Value.Null
+}
+
+priv fn with_unknown(move next: std.json.Value, prior: std.json.Value, owned: Vec<str>) -> std.json.Value {
+    let out = members(next)
+    let old = members(prior)
+    for i in 0..old.keys.len() {
+        if owned.contains(old.keys[i]) || out.keys.contains(old.keys[i]) { continue }
+        out.keys.push(old.keys[i].clone())
+        out.values.push(old.values[i].clone())
+    }
+    object(move out)
+}
+
+priv fn task_value(task: SharedTask) -> std.json.Value {
+    with_unknown(parsed(std.json.encode(task.row)), task.raw, ["id", "title", "isDone", "blockRaw", "schedulingStateRaw",
+        "plan", "sortOrder", "creationDate", "note", "subtasks", "blood"])
+}
+
+priv fn array(move rows: Vec<std.json.Value>) -> std.json.Value {
+    std.json.Value.List { items: rows.items }
+}
+
+priv fn encode_shared(a: SharedArchive, now: i64, revision: str, device: str) -> str {
+    let stamp = std.time.format_rfc3339(.{ ns: now - now % SECOND })
+    let head = WireArchive { version: 1, exported: stamp.clone(), revision: .Some(revision.clone()), updated: .Some(stamp)
+        device: .Some(device.clone()), vector: .Some(a.vector.clone()), deleted: .Some(a.deleted.clone()), lists: [], inbox: [] }
+    let groups = Map.new<str,u64>()
+    let nested: Vec<Vec<std.json.Value>> = []
+    for i in 0..a.lists.len() { groups.insert(a.lists[i].row.id.clone(), i); nested.push([]) }
+    let inbox: Vec<std.json.Value> = []
+    for task in a.tasks {
+        if task.list is .Some(id) && groups.get_cloned(id) is .Some(i) { nested[i].push(task_value(task)) }
+        else { inbox.push(task_value(task)) }
+    }
+    let lists: Vec<std.json.Value> = []
+    for i in 0..a.lists.len() {
+        let item = a.lists[i]
+        let next = members(with_unknown(parsed(std.json.encode(item.row)), item.raw,
+            ["id", "name", "icon", "colorName", "sortOrder", "tasks"]))
+        let .Some(at) = next.keys.find_index({ key => key == "tasks" }) else { continue }
+        next.values[at] = array(std.mem.take(mut nested[i]))
+        lists.push(object(move next))
+    }
+    let root = members(with_unknown(parsed(std.json.encode(head)), a.raw, ["version", "exportedAt", "syncRevisionID",
+        "syncUpdatedAt", "syncUpdatedByDeviceID", "syncVersionVector", "syncDeletedTaskIDs", "lists", "unassignedTasks"]))
+    for i in 0..root.keys.len() {
+        if root.keys[i] == "lists" { root.values[i] = array(std.mem.take(mut lists)) }
+        else if root.keys[i] == "unassignedTasks" { root.values[i] = array(std.mem.take(mut inbox)) }
+    }
+    std.json.encode_pretty(object(move root))
+}
+
+priv fn put_field(mut out: str, value: str) {
+    out.push("${value.len()}:")
+    out.push(value)
+}
+
+// File order, formatting, note times and step IDs are not edits.
+priv fn shared_key_of(a: SharedArchive) -> str {
+    let out = ""
+    for item in a.lists {
+        for value in [item.row.id.clone(), item.row.name.clone(), item.row.icon.clone(), item.row.color.clone()] {
+            put_field(mut out, value)
+        }
+        put_field(mut out, "${item.row.order}")
+    }
+    let rows = Vec.new<u64>()
+    for i in 0..a.tasks.len() { rows.push(i) }
+    rows.sort_by_key { i => a.tasks[i].row.id.clone() }
+    for i in rows {
+        let task = a.tasks[i]
+        let row = task.row
+        for value in [row.id.clone(), task.list.clone() ?? "", row.title.clone(), "${row.done}", row.lane.clone(),
+            row.scheduling.clone(), "${row.order}", row.created.clone()] { put_field(mut out, value) }
+        put_field(mut out, if row.note is .Some(note) { note.content.clone() } else { "" })
+        put_field(mut out, if row.blood is .Some(extra) { std.json.encode(extra) } else { "" })
+        for value in plan_fields(row.plan) { put_field(mut out, value) }
+    }
+    fingerprint(out)
+}
+
+priv fn covers(a: Map<str,u64>, b: Map<str,u64>) -> bool {
+    for key in b.keys_view() { if (a.get_cloned(key) ?? 0) < (b.get_cloned(key) ?? 0) { return false } }
+    true
+}
+
+priv fn joined_vector(a: Map<str,u64>, b: Map<str,u64>) -> Map<str,u64> {
+    let out = a.clone()
+    for key in b.keys_view() { out.insert(key.clone(), std.num.max(out.get_cloned(key) ?? 0, b.get_cloned(key) ?? 0)) }
+    move out
+}
+
+priv fn shared_fields(task: SharedTask, list_name: str) -> SharedFields {
+    let row = task.row
+    SharedFields {
+        id: row.id.clone(), title: row.title.clone(), list: task.list.clone() ?? "", list_name: list_name.clone()
+        lane: row.lane.clone(), done: "${row.done}", scheduling: row.scheduling.clone(), plan: plan_fields(row.plan)
+        created: "${(shared_time(row.created) ?? 0) / SECOND}"
+        body: if row.note is .Some(note) { note.content.clone() } else { "" }
+    }
+}
+
+priv fn shared_list_name(a: SharedArchive, id: Option<str>) -> str {
+    let .Some(key) = id else { return "Unassigned" }
+    for item in a.lists { if item.row.id == key { return item.row.name.clone() } }
+    "Unassigned"
+}
+
+priv fn render_shared(a: SharedArchive, task: SharedTask, baseline: str, extra: str) -> str {
+    let row = task.row
+    let created = shared_time(row.created) ?? 0
+    let modified = if row.note is .Some(note) { shared_time(note.modified) ?? created } else { created }
+    let label = match row.lane { "today" => "Today", "thisWeek" => "This Week", _ => "Backlog" }
+    let out = "---\n"
+    // An exported copy isn't part of a synced folder and has no baseline.
+    if !baseline.is_empty() { out.push("today_md_baseline: \"$baseline\"\n") }
+    out.push("task_id: \"${row.id}\"\ntitle: ${shared_quote(row.title)}\n")
+    out.push("done: ${row.done}\nlist: ${shared_quote(shared_list_name(a, task.list))}\nlist_id: \"${task.list.clone() ?? ""}\"\n")
+    out.push("lane: \"$label\"\nlane_raw: \"${row.lane}\"\nscheduling_state: \"${row.scheduling}\"\n")
+    out.push("created_at: \"${shared_stamp(created)}\"\nupdated_at: \"${shared_stamp(modified)}\"\n")
+    if row.plan is .Some(plan) {
+        if plan.placement is .Some(p) { out.push("workspace_group: $p\n") }
+        if plan.minutes is .Some(n) { out.push("estimate_minutes: $n\n") }
+        if plan.completed is .Some(at) { out.push("completed_at: \"${shared_stamp(shared_time(at) ?? 0)}\"\n") }
+        if plan.source is .Some(id) { out.push("source_task_id: \"$id\"\n") }
+    }
+    out.push(extra)
+    out.push("---\n\n")
+    if row.note is .Some(note) { out.push(note.content) }
+    move out
+}
+
+priv fn document_list(mut a: SharedArchive, doc: SharedDoc) -> Option<str> {
+    if doc.list is .Some(id) && a.lists.any({ item => item.row.id == id }) { return .Some(id.clone()) }
+    let name = (doc.list_name.clone() ?? "").trim()
+    if name.is_empty() || std.text.eq_fold(name, "Unassigned") { return .None }
+    for item in a.lists { if std.text.eq_fold(item.row.name, name) { return .Some(item.row.id.clone()) } }
+    let id = doc.list.clone() ?? stable_uuid("list:${std.text.lower(name)}")
+    let order: i64 = 0
+    for item in a.lists { order = std.num.max(order, item.row.order + 1) }
+    a.lists.push(SharedList { row: WireList { id: id.clone(), name: move name, icon: "checklist", color: "blue", order } })
+    .Some(move id)
+}
+
+// An unchanged export repeats its own fingerprint. A different fingerprint is
+// an edit made to the file. It conflicts only if the JSON task changed as well.
+priv fn merge_documents(mut a: SharedArchive, docs: Vec<SharedDoc>) -> bool {
+    let conflict = false
+    let positions = Map.new<str,u64>()
+    for i in 0..a.tasks.len() { positions.insert(a.tasks[i].row.id.clone(), i) }
+    let last = Map.new<str,i64>()
+    for task in a.tasks { last.insert(task.row.lane.clone(), std.num.max(last.get_cloned(task.row.lane) ?? -1, task.row.order)) }
+    for doc in docs {
+        if a.deleted.contains(doc.id) { continue }
+        let found = positions.get_cloned(doc.id)
+        if found.is_some() && doc.baseline == doc.revision { continue }
+        let old = if found is .Some(i) { shared_revision(shared_fields(a.tasks[i], shared_list_name(a, a.tasks[i].list))) } else { "" }
+        if found.is_some() && old == doc.revision { continue }
+        let list = document_list(mut a, doc)
+        let stamp = std.time.format_rfc3339(.{ ns: doc.updated - doc.updated % SECOND })
+        let created = if doc.created is .Some(time) { std.time.format_rfc3339(.{ ns: time - time % SECOND }) } else { stamp.clone() }
+        let next = if found is .Some(i) { a.tasks[i].row.clone() } else {
+            WireTask { id: doc.id.clone(), title: "", done: false, lane: "backlog", order: 0, created: created.clone(), steps: [] }
+        }
+        next.title = (doc.title.clone() ?? "").trim()
+        if next.title.is_empty() { next.title = fallback_title(doc) }
+        let plan = next.plan.clone() ?? WirePlan {}
+        if doc.done is .Some(done) && done != next.done {
+            next.done = done
+            // A completion made in a text editor has no time. Inventing one
+            // here would give every Mac a different value.
+            plan.completed = .None
+            if done && doc.plan is .Some(p) { plan.completed = p.completed.clone() }
+        }
+        if doc.scheduling is .Some(state) { next.scheduling = state.clone() }
+        if doc.created.is_some() { next.created = created }
+        let lane = doc.lane.clone() ?? next.lane.clone()
+        if found.is_none() || lane != next.lane || a.tasks[found ?? 0].list != list {
+            next.order = (last.get_cloned(lane) ?? -1) + 1
+            last.insert(lane.clone(), next.order)
+        }
+        if lane != next.lane { next.blood = .None }
+        next.lane = move lane
+        if doc.plan is .Some(p) {
+            plan.minutes = p.minutes
+            plan.source = p.source.clone()
+            plan.placement = p.placement.clone()
+            if next.done && p.completed.is_some() { plan.completed = p.completed.clone() }
+        } else if doc.owned && !doc.baseline.is_empty() {
+            // A tracked note lost its last plan property. Older Swift exports
+            // have no baseline and cannot signal a deliberate removal.
+            plan = WirePlan {}
+        }
+        if plan.placement is .Some(p) {
+            let fits = parse_placement(p) is .Some(kind) && fits_lane(kind, archived_lane(next.lane))
+            if !fits { plan.placement = .None }
+        }
+        next.plan = if empty_plan(plan) { .None } else { .Some(move plan) }
+        let body = canonical_markdown(doc.body)
+        next.note = if body.trim_view().is_empty() { .None } else { .Some(WireNote { content: move body, modified: move stamp }) }
+        // The note is the source of truth after a file edit.
+        next.steps = shared_steps(next.id, if next.note is .Some(note) { note.content.clone() } else { "" }, next.steps)
+        let task = SharedTask { list: move list, row: move next }
+        if found is .Some(i) {
+            task.raw = a.tasks[i].raw.clone()
+            let current = shared_revision(shared_fields(task, shared_list_name(a, task.list)))
+            if current != old {
+                if !doc.baseline.is_empty() { conflict = conflict || old != doc.baseline }
+                else if a.updated is .Some(time) { conflict = conflict || doc.updated - time <= SECOND }
+            }
+            a.tasks[i] = move task
+        } else {
+            positions.insert(task.row.id.clone(), a.tasks.len())
+            a.tasks.push(move task)
+        }
+    }
+    conflict
+}
+
+// Swift lists every "- [ ]" row, even inside code, as a subtask.
+priv fn shared_steps(task: str, note: str, prior: Vec<WireStep>) -> Vec<WireStep> {
+    let steps: Vec<WireStep> = []
+    let used = Vec.filled(prior.len(), false)
+    for line in note.split("\n") {
+        let row = line.trim_view()
+        if !(row.starts_with("- [ ] ") || row.starts_with("- [x] ") || row.starts_with("- [X] ")) { continue }
+        let title = row[6..].clone()
+        let id = ""
+        for i in 0..prior.len() {
+            if !used[i] && std.text.eq_fold(prior[i].title.trim(), title.trim()) {
+                used[i] = true
+                id = prior[i].id.clone()
+                break
+            }
+        }
+        if id.is_empty() { id = stable_uuid("step:$task:${steps.len()}:$title") }
+        steps.push(WireStep { id: move id, title: move title, done: row.byte(3) != ' ', order: steps.len().to_i64() })
+    }
+    move steps
+}

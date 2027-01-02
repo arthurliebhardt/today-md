@@ -1,0 +1,169 @@
+namespace today
+
+@derive(Copy, Eq)
+priv enum CaptureKind { Hidden, Menu, Quick, Preview }
+
+@derive(Copy, Eq)
+priv enum CaptureOption { MenuBar, Shortcut, Edge }
+
+@derive(Copy, Eq)
+priv enum CaptureAction {
+    Menu, Quick, Preview, Dismiss, Cancel, Title, Create, ChooseList, Pick(Option<ListId>)
+    Complete(TaskId), Open(TaskId), Workspace, Sync, Quit
+}
+
+priv struct Capture {
+    kind: CaptureKind = .Hidden
+    title: str = ""
+    list: Option<ListId> = .None
+    focus: bool = false
+    shortcut_ready: bool = false
+    error: str = ""
+}
+
+priv fn flag(enabled: bool) -> u64 { if enabled { 1 } else { 0 } }
+
+priv fn configure_capture(mut ui: UI, mut app: App) needs { Mac } {
+    let events = CaptureBindings {
+        menu: bind(mut ui, .Capture(.Menu))
+        quick: bind(mut ui, .Capture(.Quick))
+        peek: bind(mut ui, .Capture(.Preview))
+        dismiss: bind(mut ui, .Capture(.Dismiss))
+        cancel: bind(mut ui, .Capture(.Cancel))
+        hide: bind(mut ui, .HideWorkspace)
+    }
+    app.capture.shortcut_ready = Mac.integrations(events, flag(app.prefs.menu_bar),
+        flag(app.prefs.global_shortcut), flag(app.prefs.edge_preview)) != 0
+}
+
+priv fn change_integration(mut app: App, option: CaptureOption) needs { std.sys.Fs } fails { StoreError } {
+    let prefs = app.prefs
+    match option {
+        .MenuBar => prefs.menu_bar = !prefs.menu_bar
+        .Shortcut => prefs.global_shortcut = !prefs.global_shortcut
+        .Edge => prefs.edge_preview = !prefs.edge_preview
+    }
+    change_prefs(mut app, prefs)?
+    if (!prefs.menu_bar && app.capture.kind == .Menu) || (!prefs.edge_preview && app.capture.kind == .Preview) {
+        app.capture.kind = .Hidden
+    }
+}
+
+priv fn open_capture(mut app: App, kind: CaptureKind) {
+    if kind == .Preview && (app.capture.kind != .Hidden || !app.prefs.edge_preview) { return }
+    if kind != app.capture.kind && app.capture.title.trim_view().is_empty() { app.capture.list = .None }
+    if app.capture.list is .Some(list) && project_index(app.store.board, list).is_none() {
+        app.capture.list = .None
+    }
+    app.capture.kind = kind
+    app.capture.focus = kind != .Preview
+    app.capture.error = ""
+}
+
+priv fn add_captured_task(mut app: App) needs { std.sys.Fs } fails { StoreError, EditError } {
+    let title = app.capture.title.replace("\r", " ").replace("\n", " ").trim()
+    if title.is_empty() { fail .Title }
+    let task = new_task(app.store.board, .Inbox, .Today)
+    task.title = move title
+    task.list = app.capture.list
+    apply(mut app.store, .SaveTask(move task))?
+    // Clear the field only after the same atomic save used by the board.
+    app.capture.title = ""
+    app.capture.error = ""
+    if app.capture.kind == .Menu {
+        app.capture.focus = true
+    } else {
+        app.capture.kind = .Hidden
+        app.capture.list = .None
+    }
+    app.reveal_lane = .Some(.Today)
+}
+
+priv fn complete_from_bar(mut app: App, id: TaskId) needs { std.sys.Fs } fails { StoreError, EditError } {
+    let .Some(i) = task_index(app.store.board, id) else { fail .Missing }
+    if app.store.board.tasks[i].done || app.store.board.tasks[i].lane != .Today { return }
+    let active = selected(app, id)
+    if active { save_edits(mut app, true)? }
+    apply(mut app.store, .Many([id], .Status(true)))?
+    app.capture.error = ""
+    if active {
+        if app.editor is .Group(_) { dismiss(mut app) }
+        else { refresh_task(mut app) }
+    }
+}
+
+priv fn capture_action(mut app: App, action: CaptureAction, move value: str)
+    needs { Mac, std.sys.Fs } fails { StoreError, EditError } {
+    match action {
+        .Menu => if app.capture.kind == .Menu { app.capture.kind = .Hidden }
+            else if app.prefs.menu_bar { open_capture(mut app, .Menu) }
+        .Quick => open_capture(mut app, .Quick)
+        .Preview => open_capture(mut app, .Preview)
+        .Dismiss => app.capture.kind = .Hidden
+        .Cancel => {
+            app.capture.title = ""
+            app.capture.list = .None
+            app.capture.error = ""
+            app.capture.kind = .Hidden
+        }
+        .Title => {
+            app.capture.title = move value
+            app.capture.error = ""
+        }
+        .Pick(list) => {
+            app.capture.list = list
+            app.capture.focus = true
+            app.capture.error = ""
+        }
+        .Create => if app.capture.kind != .Hidden { add_captured_task(mut app)? }
+        .Complete(id) => complete_from_bar(mut app, id)?
+        .Open(id) => {
+            if app.editor is .List(_) | .Schedule(_) || (app.editor is .Task(e) && e.mode == .New) {
+                app.capture.error = "Finish your open draft in Today MD first."
+                return
+            }
+            save_edits(mut app, true)?
+            let .Some(i) = task_index(app.store.board, id) else { fail .Missing }
+            let selected_task = app.store.board.tasks[i].clone()
+            app.capture.kind = .Hidden
+            select_scope(mut app, .All)
+            open_task(mut app, selected_task.id)?
+            app.error = ""
+            Mac.workspace(1)
+        }
+        .Workspace => {
+            app.capture.kind = .Hidden
+            Mac.workspace(1)
+        }
+        // A problem needs a decision in the main window. Otherwise just sync.
+        .Sync => if sync_attention(app) {
+            if app.editor is .List(_) | .Schedule(_) || (app.editor is .Task(e) && e.mode == .New) {
+                app.capture.error = "Finish your open draft in Today MD first."
+                return
+            }
+            save_edits(mut app, true)?
+            app.capture.kind = .Hidden
+            app.editor = .FolderSync
+            Mac.workspace(1)
+        } else { Mac.sync_after(0.0) }
+        .Quit => Mac.quit()
+        .ChooseList => fail .Invalid
+    }
+}
+
+// Report failures where the command came from. A background capture must
+// never bring an alert from the main window over the user's current app.
+priv fn dispatch_capture(mut app: App, action: CaptureAction, move value: str) needs { Mac, std.sys.Fs } {
+    capture_action(mut app, action, move value) catch {
+        EditError.Title => app.capture.error = "Enter a task title."
+        EditError.Missing => app.capture.error = "The task or list changed. Select it again."
+        StoreError.Changed => app.capture.error = "Workspace changed. Reopen Today MD."
+        StoreError.ArchiveChanged | StoreError.InvalidNote | StoreError.ArchiveIO =>
+            app.capture.error = "Check the Markdown archive in Today MD."
+        EditError.Invalid | EditError.Duplicate => app.capture.error = "Check your task and try again."
+        StoreError.TooLarge => app.capture.error = "The workspace is too large to save."
+        StoreError.Read | StoreError.Encoding | StoreError.Format | StoreError.Version | StoreError.Save =>
+            app.capture.error = "Couldn’t save. Check the workspace and try again."
+    }
+    if !app.capture.error.is_empty() { app.capture.focus = true }
+}

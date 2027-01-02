@@ -1,0 +1,117 @@
+namespace today
+
+test "capture, star, complete, restore, and delete a task" {
+    let b = empty_board()
+    let draft = new_task(b, .Starred, .Week)
+    let id = draft.id
+    draft.title = " Fix the handle  "
+    edit(mut b, .SaveTask(move draft))?
+    assert b.tasks[0].title == "Fix the handle"
+    assert count_in(b, .Starred) == 1
+    edit(mut b, .Star(id))?
+    assert count_in(b, .Starred) == 0
+    edit(mut b, .Complete(id))?
+    assert count_in(b, .All) == 0
+    assert count_in(b, .Completed) == 1
+    provide { Mac } { assert visible(b, .Today, "HAND fix") == [0u64] }
+    edit(mut b, .Complete(id))?
+    assert count_in(b, .Inbox) == 1
+    edit(mut b, .Delete(id))?
+    assert b.tasks.is_empty()
+    assert (try edit(mut b, .Complete(id))).is_err()
+}
+
+test "drag within and between lanes preserves identity and relative order" {
+    let b = samples()
+    let a = b.tasks[0].id
+    let d = b.tasks[3].id
+    let w = b.tasks[4].id
+    edit(mut b, .Move(d, .Today, .Some(a)))?
+    assert b.tasks[0].id == d
+    assert b.tasks[1].id == a
+    edit(mut b, .Move(d, .Week, .Some(w)))?
+    assert b.tasks[3].id == d
+    assert b.tasks[3].lane == .Week
+    assert b.tasks[4].id == w
+    edit(mut b, .Move(a, .Backlog, .None))?
+    assert b.tasks[b.tasks.len() - 1].id == a
+    assert count_in(b, .Today) == 2
+}
+
+test "renaming a list retains tasks, deleting it moves them to the inbox" {
+    let b = samples()
+    let id = b.lists[0].id
+    let p = b.lists[0].clone()
+    p.name = " Studio "
+    edit(mut b, .SaveList(move p))?
+    assert list_name(b, .Some(id)) == "Studio"
+    let n = count_in(b, .List(id))
+    assert n > 0
+    edit(mut b, .DeleteList(id))?
+    assert count_in(b, .Inbox) == n
+    assert b.tasks.len() == 12
+}
+
+test "empty titles and duplicate list names do not consume identifiers" {
+    let b = samples()
+    let old = b.clone()
+    let blank = new_task(b, .All, .Today)
+    blank.title = "  \t\n"
+    assert (try edit(mut b, .SaveTask(move blank))) is .Err(.Title)
+    let p = new_list(b)
+    p.name = "  woRK"
+    assert (try edit(mut b, .SaveList(move p))) is .Err(.Duplicate)
+    assert b == old
+}
+
+test "removing examples preserves edited tasks, new tasks and their lists" {
+    let b = samples()
+    let t = new_task(b, .List(b.lists[0].id), .Backlog)
+    t.title = "Buy printer paper"
+    edit(mut b, .SaveTask(move t))?
+    let id = b.tasks[1].id
+    edit(mut b, .Star(id))?
+    edit(mut b, .ClearSamples)?
+    edit(mut b, .ClearSamples)?
+    assert b.tasks.len() == 2
+    assert b.lists.len() == 2
+    assert b.tasks[0].title == "Buy printer paper"
+    assert b.tasks[1].id == id
+}
+
+test "checklists use UTF-8 byte positions and preserve CRLF, duplicate titles and code" {
+    let note = "🍎 Früchte\r\n  - [X] Äpfel\r\n* [ ] Äpfel\n~~~md\n- [ ] sample\n~~~\n"
+    let checks = checklist(note)
+    assert checks.items.len() == 2
+    assert checks.done == 1
+    assert checks.items[0].label == "Äpfel"
+    let changed = toggle_check(note, checks.items[1].offset)?
+    assert changed == note.replace("* [ ]", "* [x]")
+    assert (try toggle_check(note, 0)).is_err()
+    assert toggle_check(changed, checks.items[1].offset)? == note
+    assert checklist(add_check(note, "Birnen", false)).items.len() == 3
+}
+
+test "checklists, tags and project names are searchable" {
+    let b = samples()
+    provide { Mac } {
+        assert visible(b, .All, "kyoto train").len() == 1
+        assert visible(b, .All, "travel").len() == 2
+        assert visible(b, .All, "   ").len() == 10
+    }
+    assert markdown(b).contains("- [x] Water the plants (Personal)")
+    assert markdown(b).contains("    - [x] Compare flights")
+}
+
+test "case-insensitive search finds a checked step containing a Unicode name" {
+    let b = samples()
+    let visit = new_task(b, .All, .Week)
+    visit.title = "Studio visit"
+    visit.note = "- [x] Call Zoë"
+    visit.starred = true
+    edit(mut b, .SaveTask(move visit))?
+    provide { Mac } {
+        assert visible(b, .All, "Zoë") == [0u64]
+        assert visible(b, .All, "ZOË") == [0u64]
+    }
+}

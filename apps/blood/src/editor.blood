@@ -1,0 +1,142 @@
+namespace today
+
+@derive(Copy, Eq)
+priv enum TaskMode { New, Details, Expanded }
+
+priv struct TaskEditor {
+    draft: Task
+    mode: TaskMode
+    raw: bool = false
+    steps_hidden: bool = false
+    // The boundary stays fixed while typing so a new checkbox cannot move
+    // the insertion point out of the editor in the middle of a keystroke.
+    prose_end: u64
+    step: str = ""
+    dirty: bool = false
+}
+
+priv fn task_editor(move task: Task, mode: TaskMode) -> TaskEditor {
+    let end = prose_end(task.note)
+    TaskEditor { draft: move task, mode, prose_end: end }
+}
+
+priv fn inspecting(app: App) -> bool {
+    app.editor is .Task(e) && e.mode != .New
+}
+
+priv fn pending_edits(app: App) -> bool {
+    if app.editor is .Entry(e) { return !e.title.trim_view().is_empty() }
+    app.editor is .Task(e) && e.mode != .New && (e.dirty || !e.step.is_empty())
+}
+
+priv fn toggle_expansion(mut app: App) {
+    let .Task(e) = app.editor else { return }
+    if e.mode == .New { return }
+    let current = e.clone()
+    current.mode = if e.mode == .Details { .Expanded } else { .Details }
+    app.editor = .Task(move current)
+    app.focus = "notes"
+}
+
+priv fn append_step(mut e: TaskEditor) {
+    if !e.step.trim_view().is_empty() {
+        e.draft.note = add_check(e.draft.note, e.step, false)
+        e.dirty = true
+    }
+    e.step = ""
+}
+
+// Keep the draft intact until the atomic store write has succeeded. Idle
+// saves skip the unfinished step field. Switching tasks commits it as well.
+priv fn save_edits(mut app: App, include_step: bool) needs { std.sys.Fs } fails { StoreError, EditError } {
+    if app.editor is .Entry(_) && include_step { finish_entry(mut app)?; return }
+    let .Task(current) = app.editor else { return }
+    if current.mode == .New || (!current.dirty && !(include_step && !current.step.is_empty())) { return }
+    let e = current.clone()
+    if include_step { append_step(mut e) }
+    let .Some(i) = task_index(app.store.board, e.draft.id) else { fail .Missing }
+    if app.store.board.tasks[i] != e.draft {
+        apply(mut app.store, .SaveTask(e.draft.clone()))?
+        e.draft.sample = false
+        // A manual lane change can clear a block. Keep subsequent text
+        // edits from restoring the old time or calendar association.
+        e.draft.block = app.store.board.tasks[i].block.clone()
+    }
+    e.dirty = false
+    app.note_conflict = false
+    app.editor = .Task(move e)
+    app.error = ""
+}
+
+// A card action, drag, or undo may have changed the open task independently.
+priv fn refresh_task(mut app: App) {
+    let .Task(e) = app.editor else { return }
+    if e.mode == .New { return }
+    let .Some(i) = task_index(app.store.board, e.draft.id) else {
+        dismiss(mut app)
+        return
+    }
+    let saved = app.store.board.tasks[i]
+    if saved != e.draft {
+        let next = task_editor(saved.clone(), e.mode)
+        next.raw = e.raw
+        next.steps_hidden = e.steps_hidden
+        app.editor = .Task(move next)
+    }
+}
+
+priv fn update_task(mut app: App, action: Intent, move value: str) needs { Mac, std.sys.Fs }
+    fails { EditError, StoreError } {
+    let .Task(current) = app.editor else { fail .Missing }
+    let e = current.clone()
+    match action {
+        .Title => e.draft.title = move value
+        .Note => {
+            e.prose_end = value.len()
+            e.draft.note = move value
+        }
+        .Prose => {
+            let end = value.len()
+            e.draft.note = replace_prose(e.draft.note, e.prose_end, move value)
+            e.prose_end = end
+        }
+        .SetList(list) => e.draft.list = list
+        .SetLane(lane) => e.draft.lane = lane
+        .Mark => e.draft.done = !e.draft.done
+        .Favorite => e.draft.starred = !e.draft.starred
+        .Source => {
+            append_step(mut e)
+            e.raw = !e.raw
+            e.prose_end = prose_end(e.draft.note)
+            app.focus = "notes"
+        }
+        .Check(offset) => e.draft.note = toggle_check(e.draft.note, offset)?
+        .RemoveStep(offset) => {
+            e.draft.note = remove_check(e.draft.note, offset)?
+            e.prose_end = prose_end(e.draft.note)
+            app.focus = "window"
+        }
+        .Step => e.step = move value
+        .FoldChecklist => {
+            if !e.steps_hidden { append_step(mut e) }
+            e.steps_hidden = !e.steps_hidden
+            app.focus = "window"
+        }
+        .AddStep => {
+            append_step(mut e)
+            app.focus = "step"
+        }
+        _ => fail .Invalid
+    }
+    let existing = e.mode != .New
+    if !(action is .Step | .AddStep | .Source | .FoldChecklist) { e.dirty = true }
+    app.editor = .Task(move e)
+    app.error = ""
+    if existing {
+        if action is .Title | .Note | .Prose {
+            Mac.defer_save()
+        } else if action != .Step {
+            save_edits(mut app, false)?
+        }
+    }
+}

@@ -1,6 +1,8 @@
 .git
 .github
 .gitignore
+apps/blood
+apps/macos
 **/node_modules
 **/.build
 **/build

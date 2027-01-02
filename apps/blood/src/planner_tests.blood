@@ -1,0 +1,280 @@
+namespace today
+
+priv fn example_appointment(start: u64, minutes: u64, title: str) -> Appointment {
+    Appointment { identifier: "id", calendar: "c", key: "", title: title.clone(), start, end: start + minutes,
+        all_day: false, busy: true, location: "", url: "" }
+}
+
+test "overlapping events take distinct tracks, adjacency reuses space and midnight clips safely" {
+    let base = 20817u64 * DAY
+    let p = Planner {}
+    p.feed.events = [
+        example_appointment(base - 30, 60, "Midnight"),
+        example_appointment(base + 540, 90, "Long"),
+        example_appointment(base + 570, 40, "Inside"),
+        example_appointment(base + 610, 30, "Across"),
+        example_appointment(base + 640, 60, "After"),
+        example_appointment(base + 1410, 60, "Overnight")
+    ]
+    let slots = planner_slots(empty_board(), p, 20817, 7)
+    let pieces = day_segments(slots, 20817)
+    assert pieces.len() == 6 && pieces[0].from == 0 && pieces[0].until == 30
+    assert pieces[1].tracks == 2 && pieces[1].track == 0 && pieces[2].track == 1
+    assert pieces[3].track == 1 && pieces[3].tracks == 2 && pieces[4].tracks == 1
+    assert pieces[5].until == DAY
+    let tail = day_segments(slots, 20818)
+    assert tail.len() == 1 && tail[0].from == 0 && tail[0].until == 30
+}
+
+test "available time respects visible busy calendars and ignores free meetings and the task being moved" {
+    let b = samples()
+    let base = 20817u64 * DAY
+    let p = Planner {}
+    p.feed.events = [example_appointment(base + 540, 30, "Free"), example_appointment(base + 570, 60, "Busy")]
+    p.feed.events[0].busy = false
+    b.tasks[0].block = .Some(.{ start: base + 630, minutes: 45 })
+    assert available_time(b, p, .None, base + 540, 30, 1) == .Some(base + 540)
+    assert available_time(b, p, .None, base + 540, 60, 1) == .Some(base + 675)
+    assert available_time(b, p, .Some(b.tasks[0].id), base + 540, 60, 1) == .Some(base + 630)
+    p.options.hidden.push("c")
+    assert available_time(b, p, .None, base + 540, 60, 1) == .Some(base + 540)
+}
+
+test "a shifted linked meeting is imported by identity without publishing it twice" {
+    let b = samples()
+    let base = 20817u64 * DAY
+    let block = TimeBlock { start: base + 600, minutes: 60, key: "block-a", calendar: "c" }
+    b.tasks[0].block = .Some(block.clone())
+    let ledger = linked_blocks(b)
+    ledger.records[0].identifier = "id"
+    let feed = CalendarFeed { status: "ready", events: [example_appointment(base + DAY + 600, 45, "Changed")] }
+    assert changed_links(b, ledger, "owner").is_empty()
+    let _ = accept_moves(mut b, mut ledger, feed, 20817)
+    assert b.tasks[0].block == .Some(block.clone())
+    feed.events[0].key = "block-a"
+    let _ = accept_moves(mut b, mut ledger, feed, 20817)
+    assert b.tasks[0].lane == .Week && b.tasks[0].title == "Changed"
+    assert b.tasks[0].block is .Some(t) && t.minutes == 45 && t.start == base + DAY + 600
+    assert changed_links(b, ledger, "owner").is_empty()
+    let p = Planner { feed: move feed }
+    assert planner_slots(b, p, 20817, 7).len() == 1
+    let copy = import_board(std.json.encode(b))?
+    assert copy.tasks[0].block is .Some(t) && t.key.is_empty() && t.calendar.is_empty()
+    assert restore_board(std.json.encode(b), b)? == b
+}
+
+test "external deletion keeps the local task and time, while a conflicting change preserves the local edit" {
+    let b = samples()
+    let base = 20817u64 * DAY
+    b.tasks[1].block = .Some(.{ start: base, minutes: 60, calendar: "local", key: "single" })
+    let original = b.tasks[1].title.clone()
+    let links = linked_blocks(b)
+    let feed = CalendarFeed { status: "ready", missing: ["single"] }
+    let _ = accept_moves(mut b, mut links, feed, 20817)
+    assert links.records.is_empty() && b.tasks[1].title == original
+    assert b.tasks[1].block is .Some(local) && local.start == base && local.key.is_empty()
+    assert changed_links(b, links, "owner").is_empty()
+    b.tasks[1].block = .Some(.{ start: base, minutes: 60, calendar: "local", key: "different" })
+    let known = linked_blocks(b)
+    b.tasks[1].title = "Keep this change"
+    let _ = accept_moves(mut b, mut known, feed, 20817)
+    assert b.tasks[1].title == "Keep this change"
+    let changes = changed_links(b, known, "owner")
+    assert changes.len() == 1 && changes[0].old.is_some() && changes[0].next.is_some()
+    b.tasks[1].block = .None
+    assert changed_links(b, known, "owner")[0].next.is_none()
+}
+
+test "a calendar drop, resize, exact-time edit and undo share the regular storage path" {
+    provide { Mac, std.sys.MemFs } {
+        let app = App { store: open_store("/board")? }
+        let base = 20817u64 * DAY
+        clock_update(mut app.planner, base + 603)
+        let id = app.store.board.tasks[1].id
+        act(mut app, .Plan(.Drop(0)), id.raw, "${base + DAY + 540}")?
+        assert app.store.board.tasks[1].block is .Some(slot) && slot.minutes == 20
+        act(mut app, .Plan(.Adjust(id)), base + 660, "90")?
+        let task = app.store.board.tasks[1].clone()
+        assert task.lane == .Today && task.block is .Some(t) && t.start == base + 660 && t.minutes == 90
+        act(mut app, .Plan(.Edit(id)), 0, "")?
+        act(mut app, .Plan(.Time), 0, "25:00")?
+        act(mut app, .Plan(.Submit), 0, "")?
+        assert !app.error.is_empty() && app.editor is .Schedule(_) && app.store.board.tasks[1] == task
+        act(mut app, .Plan(.Time), 0, "11:45")?
+        act(mut app, .Plan(.ChangeDay(true)), 0, "")?
+        act(mut app, .Plan(.Length(30)), 0, "")?
+        act(mut app, .Plan(.Submit), 0, "")?
+        assert app.store.board.tasks[1].lane == .Week && app.store.board.tasks[1].block is .Some(t) && t.minutes == 30
+        assert open_store("/board")?.board == app.store.board
+        act(mut app, .Undo, 0, "")?
+        assert app.store.board.tasks[1] == task
+    }
+}
+
+test "a manual lane change in task details cannot restore an old calendar link on the next save" {
+    provide { Mac, std.sys.MemFs } {
+        let app = App { store: open_store("/board")? }
+        let base = 20817u64 * DAY
+        let id = app.store.board.tasks[1].id
+        clock_update(mut app.planner, base + 480)
+        apply(mut app.store, .Schedule(id, .Some(.{ start: base+600, minutes: 45, key: "key", calendar: "c" }), 20817))?
+        act(mut app, .Open(id), 0, "")?
+        act(mut app, .SetLane(.Backlog), 0, "")?
+        assert app.editor is .Task(e) && e.draft.block.is_none()
+        act(mut app, .Prose, 0, "A new note")?
+        act(mut app, .SaveEdits, 0, "")?
+        let task = open_store("/board")?.board.tasks[1]
+        assert task.lane == .Backlog && task.block.is_none() && task.note == "A new note"
+        assert !read_file(note_path(app.store, id)?)?.contains("today_md_start:")
+    }
+}
+
+test "the Week panel searches for the first free slot on the chosen date and saves one local task" {
+    provide { Mac, std.sys.MemFs } {
+        let app = App { store: open_store("/board")? }
+        let base = 20817u64 * DAY
+        clock_update(mut app.planner, base + 502)
+        act(mut app, .Plan(.Week), 0, "")?
+        app.planner.feed.events.push(example_appointment(base + 512,60,"Meeting"))
+        act(mut app, .Plan(.DefaultLength(30)), 0, "")?
+        app.store.board.tasks[1].plan.minutes = .None
+        let id = app.store.board.tasks[1].id
+        act(mut app, .Plan(.Drop(20817)), id.raw, "")?
+        let task = app.store.board.tasks[1].clone()
+        assert task.block is .Some(block) && block.start == base + 585 && block.minutes == 30
+        assert app.editor is .Week && app.store.undo.len() == 1
+        assert calendar_options(app.store).duration == 30
+        let file = note_markdown(app.store.board, task)
+        assert from_markdown(app.store.board, .All, "test.md", file).block == task.block
+        act(mut app, .Plan(.Shift(true)), 0, "")?
+        assert app.planner.agenda == 20824
+        act(mut app, .Plan(.Reset), 0, "")?
+        assert app.planner.agenda == 20817
+        act(mut app, .Undo, 0, "")?
+        assert app.store.board.tasks[1].block.is_none()
+    }
+}
+
+test "stale calendar responses and disabled feeds never repopulate the planner" {
+    provide { Mac, std.sys.MemFs } {
+        let app = App { store: open_store("/board")? }
+        app.planner.options.connected = true
+        app.planner.request = 10
+        act(mut app, .Plan(.Feed), 9, r#"{"status":"ready"}"#)?
+        assert app.planner.feed.status == "offline"
+        act(mut app, .Plan(.Feed), 10, r#"{"status":"ready"}"#)?
+        assert app.planner.feed.status == "ready"
+        act(mut app, .Plan(.Disconnect), 0, "")?
+        act(mut app, .Plan(.Feed), 10, r#"{"status":"ready"}"#)?
+        assert app.planner.feed.status == "offline" && !app.planner.options.connected
+        assert app.store.undo.is_empty()
+    }
+}
+
+test "concurrent edits to different fields merge, two different moves preserve both versions" {
+    let board = samples()
+    let base = 20817u64 * DAY
+    let time = TimeBlock { start: base + 600, minutes: 60, key: "block-key", calendar: "c" }
+    board.tasks[0].block = .Some(time.clone())
+    let book = linked_blocks(board)
+    book.records[0].identifier = "id"
+    let feed = CalendarFeed { status: "ready", events: [example_appointment(base + 645, 60, board.tasks[0].title)] }
+    feed.events[0].key = "block-key"
+    board.tasks[0].title = "Renamed in Today MD"
+    assert !accept_moves(mut board, mut book, feed, 20817)
+    assert board.tasks[0].block is .Some(block) && block.start == base + 645
+    let changes = changed_links(board, book, "owner")
+    assert changes.len() == 1 && changes[0].next is .Some(next) && next.title == "Renamed in Today MD"
+    board.tasks[0].block = .Some(TimeBlock { start: base + 705, ..time })
+    feed.events[0].start = base + 750
+    feed.events[0].end = base + 810
+    assert accept_moves(mut board, mut book, feed, 20817)
+    assert book.records.is_empty() && changed_links(board, book, "owner").is_empty()
+    assert board.tasks[0].block is .Some(local) && local.start == base + 705 && local.key.is_empty()
+    let p = Planner { feed: move feed }
+    assert planner_slots(board, p, 20817, 7).len() == 2
+}
+
+test "all-day overlap remains inspectable on each affected day" {
+    let base = 20817u64 * DAY
+    let p = Planner {}
+    for i in 0..4u64 {
+        let item = example_appointment(base, DAY * 2, "All day $i")
+        item.all_day = true
+        p.feed.events.push(move item)
+    }
+    let slots = planner_slots(empty_board(), p, 20817, 7)
+    assert day_segments(slots, 20817).is_empty()
+    assert all_day_rows(slots, 20817).len() == 4 && all_day_rows(slots, 20818).len() == 4
+    assert all_day_rows(slots, 20819).is_empty()
+}
+
+test "Swift time blocks link to matching open tasks once and never replace another time" {
+    let b = empty_board()
+    let ids = ["aaaaaaaa-0000-4000-8000-000000000001", "aaaaaaaa-0000-4000-8000-000000000002", "aaaaaaaa-0000-4000-8000-000000000003", "aaaaaaaa-0000-4000-8000-000000000004"]
+    for i in 0..4u64 {
+        b.tasks.push(Task { title: "Task $i", swift_id: ids[i].clone(), ..new_task(b, .All, .Backlog) })
+        b.next_id += 1
+    }
+    let day = 20817u64 * DAY
+    b.tasks[1].done = true
+    b.tasks[2].block = .Some(.{ start: day + 600, minutes: 30 })
+    b.tasks[3].block = .Some(.{ start: day + 660, minutes: 60 })
+    let row = SwiftBlock { identifier: "e", calendar: "cal", task: std.text.upper(ids[0]), title: "Event title", start: day + 900, end: day + 960 }
+    let rows = [
+        row.clone(), SwiftBlock { identifier: "past", start: day + 60, end: day + 120, ..row.clone() },
+        SwiftBlock { identifier: "first", start: day + 700, end: day + 730, ..row.clone() },
+        SwiftBlock { identifier: "done", task: ids[1].clone(), ..row.clone() },
+        SwiftBlock { identifier: "other", task: ids[2].clone(), ..row.clone() },
+        SwiftBlock { identifier: "same", task: ids[3].clone(), start: day + 660, end: day + 720, ..row.clone() },
+        SwiftBlock { identifier: "unknown", task: "aaaaaaaa-0000-4000-8000-000000000009", ..row.clone() }]
+    let all: Vec<SwiftBlock> = [r.clone() for r in rows]
+    let plan = plan_adoptions(b, all, day + 480)
+    assert plan.len() == 2
+    assert plan[0].record.identifier == "same" && plan[0].task == b.tasks[3].id
+    assert plan[1].record.identifier == "first" && plan[1].record.title == "Event title" && plan[1].record.block.minutes == 30
+}
+
+test "a new calendar event describes its task and later edits leave that text alone" {
+    let b = empty_board()
+    let list = new_list(b)
+    list.name = "Work"
+    b.next_id += 1
+    let id = list.id
+    b.lists.push(move list)
+    b.tasks.push(Task { title: "Write", list: .Some(id), note: "Bring the outline\n", block: .Some(.{ start: 20817 * DAY + 600, minutes: 30, calendar: "c", key: "k" })
+        ..new_task(b, .All, .Week) })
+    let book = LinkBook {}
+    let first = changed_links(b, book, "me")
+    assert first.len() == 1 && first[0].notes == "List: Work\nLane: This Week\n\nBring the outline"
+    let saved = linked_blocks(b)
+    b.tasks[0].title = "Rewrite"
+    let second = changed_links(b, saved, "me")
+    assert second.len() == 1 && second[0].notes.is_empty() && second[0].old.is_some()
+}
+
+priv fn block_length(app: App, id: TaskId) -> Option<u64> {
+    let .Some(i) = task_index(app.store.board, id) else { return .None }
+    if app.store.board.tasks[i].block is .Some(block) { .Some(block.minutes) } else { .None }
+}
+
+test "a new block reserves the estimate and a moved block keeps its own length" {
+    provide { Mac, std.sys.MemFs } {
+        let base = 20817u64 * DAY
+        let app = blank_app("/a/workspace.json")?
+        clock_update(mut app.planner, base + 480)
+        app.store.clock = 1798600000
+        apply(mut app.store, .Capture([CaptureDraft { title: "Long", group: .Later, minutes: .Some(100) }, CaptureDraft { title: "Tiny", group: .Later, minutes: .Some(5) },
+            CaptureDraft { title: "Open", group: .Later }]))?
+        let ids: Vec<TaskId> = [t.id for t in app.store.board.tasks]
+        act(mut app, .Plan(.Drop(0)), ids[0].raw, "${base + DAY + 540}")?
+        assert block_length(app, ids[0]) == .Some(100)
+        act(mut app, .Plan(.Adjust(ids[0])), base + DAY + 600, "45")?
+        act(mut app, .Plan(.Drop(20819)), ids[0].raw, "")?
+        assert block_length(app, ids[0]) == .Some(45)
+        act(mut app, .Plan(.ScheduleNext(ids[1])), 0, "")?
+        assert block_length(app, ids[1]) == .Some(15)
+        act(mut app, .Plan(.Edit(ids[2])), 0, "")?
+        assert app.editor is .Schedule(d) && d.duration == "60"
+    }
+}

@@ -1,0 +1,101 @@
+namespace today
+
+test "Focus Today and individual folds persist without changing the board or selecting hidden cards" {
+    provide { Mac, std.sys.MemFs } {
+        let app = App { store: open_store("/workspace.json")? }
+        let original = app.store.saved.clone()
+        let today = app.store.board.tasks[3].id
+        let trip = app.store.board.tasks[4].id
+        let backlog = app.store.board.tasks[7].id
+        act(mut app, .Open(trip), 0, "")?
+        act(mut app, .FocusToday, 0, "")?
+        assert app.focused_lane == .Today && app.editor is .None
+        assert focusing_today(preferences(app.store).columns)
+        assert visible_ids(app, false).len() == 4 && !visible_ids(app, false).contains(trip)
+        act(mut app, .SelectAll, 0, "")?
+        assert selection_ids(app).len() == 4 && !selected(app, trip)
+        act(mut app, .Collapse(.Backlog), 0, "")?
+        act(mut app, .Open(today), 0, "")?
+        act(mut app, .Range(backlog), 0, "")?
+        assert selection_ids(app) == [today, backlog]
+        act(mut app, .FocusToday, 0, "")?
+        assert app.editor is .None && focusing_today(app.prefs.columns)
+        act(mut app, .FocusToday, 0, "")?
+        assert preferences(app.store).columns == Columns {}
+        assert visible_ids(app, false).len() == 10
+        assert app.store.undo.is_empty() && read_file(app.store.path)? == original
+    }
+}
+
+test "folded columns accept drops, clear hidden selections and keep search global" {
+    provide { Mac, std.sys.MemFs } {
+        let app = App { store: open_store("/workspace.json")? }
+        let first = app.store.board.tasks[0].id
+        act(mut app, .FocusToday, 0, "")?
+        act(mut app, .Open(first), 0, "")?
+        act(mut app, .Drop(.Backlog, .None), first.raw, "")?
+        assert app.editor is .None && !visible_ids(app, false).contains(first)
+        act(mut app, .Query, 0, "onboarding")?
+        assert visible_ids(app, false).contains(first)
+        act(mut app, .Clear, 0, "")?
+        act(mut app, .Undo, 0, "")?
+        assert visible_ids(app, false).contains(first)
+    }
+}
+
+test "lane titles save into the chosen list and mirror once, with cancel and undo" {
+    provide { Mac, std.sys.MemFs } {
+        let app = App { store: open_store("/board")? }
+        let initial = app.store.board.clone()
+        let list = initial.lists[1].id
+        act(mut app, .Scope(.List(list)), 0, "")?
+        act(mut app, .StartEntry(.Week), 0, "")?
+        act(mut app, .EntryTitle, 0, "   ")?
+        act(mut app, .Submit, 0, "")?
+        assert app.editor is .Entry(_)
+        act(mut app, .EntryTitle, 0, "Cancel this")?
+        act(mut app, .Dismiss, 0, "")?
+        assert app.store.board == initial && app.store.undo.is_empty()
+        act(mut app, .StartEntry(.Backlog), 0, "")?
+        act(mut app, .EntryTitle, 0, "  Meet Zoë  ")?
+        act(mut app, .Submit, 0, "")?
+        let task = app.store.board.tasks[0].clone()
+        assert task.title == "Meet Zoë" && task.lane == .Backlog && task.list == .Some(list)
+        assert app.store.undo.len() == 1 && app.store.archive.records.len() == 13
+        assert read_file(note_path(app.store, task.id)?)?.contains("Meet Zoë")
+        act(mut app, .Undo, 0, "")?
+        assert app.store.board == initial
+    }
+}
+
+test "expanding an inline title keeps its lane and star and never inserts two tasks" {
+    provide { Mac, std.sys.MemFs } {
+        let app = App { store: open_store("/workspace.json")? }
+        act(mut app, .Scope(.Starred), 0, "")?
+        act(mut app, .StartEntry(.Week), 0, "")?
+        act(mut app, .EntryTitle, 0, "Plan visit")?
+        act(mut app, .ExpandEntry, 0, "")?
+        assert app.editor is .Task(e) && e.draft.title == "Plan visit" && e.draft.lane == .Week && e.draft.starred
+        assert app.store.board.tasks.len() == 12 && app.store.undo.is_empty()
+        act(mut app, .Prose, 0, "Bring tickets")?
+        act(mut app, .Submit, 0, "")?
+        assert app.store.board.tasks.len() == 13 && app.store.board.tasks[0].note == "Bring tickets"
+        assert app.store.undo.len() == 1
+    }
+}
+
+test "switching away from an inline title preserves it and an unsuccessful save leaves the draft" {
+    provide { Mac, std.sys.MemFs } {
+        let app = App { store: open_store("/board")? }
+        act(mut app, .StartEntry(.Today), 0, "")?
+        act(mut app, .EntryTitle, 0, "Check mail")?
+        save("/board", "changed externally")?
+        let blocked: Option<()> = try act(mut app, .FocusToday, 0, "")
+        assert blocked.is_none() && app.editor is .Entry(e) && e.title == "Check mail"
+        assert !focusing_today(app.prefs.columns)
+        save("/board", app.store.saved)?
+        act(mut app, .FocusToday, 0, "")?
+        assert app.store.board.tasks[0].title == "Check mail"
+        assert focusing_today(app.prefs.columns)
+    }
+}

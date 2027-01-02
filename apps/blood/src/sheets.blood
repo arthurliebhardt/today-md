@@ -1,0 +1,71 @@
+namespace today
+
+priv fn button(mut ui: UI, r: Rect, title: str, action: Intent, primary: bool = false) needs { Mac } {
+    let t = ui.theme
+    Mac.glass(r, r.h / 2.0, if primary { 0x076deaff } else { 0 }, 1)
+    text(3.0, r.h / 2.0 - 9.0, r.w - 6.0, title, 13.5, if primary { 0xffffffff } else { t.text }, SEMI, CENTER)
+    hit(mut ui, rect(0.0, 0.0, r.w, r.h), title, action, r.h / 2.0)
+    Mac.end()
+}
+
+priv fn sheet_header(mut ui: UI, width: f64, title: str) needs { Mac } {
+    let t = ui.theme
+    text(28.0, 24.0, width - 95.0, title, 18.0, t.text, BOLD)
+    fill(rect(width - 54.0, 19.0, 30.0, 30.0), 15.0, t.control)
+    icon_button(mut ui, width - 54.0, 19.0, 30.0, "xmark", "Close", t.sub, .Dismiss, 12.0)
+}
+
+priv fn footer(mut ui: UI, w: f64, h: f64, label: str, remove: Option<Intent>, error: str) needs { Mac } {
+    let t = ui.theme
+    let y = h - 61.0
+    if !error.is_empty() {
+        text(28.0, y - 1.0, w - 290.0, error, 13.0, tint(t, .Coral), MEDIUM, WRAP)
+    } else if remove is .Some(action) {
+        icon_button(mut ui, 22.0, y, 36.0, "trash", "Delete", tint(t, .Coral), action, 15.0)
+    }
+    button(mut ui, rect(w - 242.0, y, 88.0, 36.0), "Cancel", .Dismiss)
+    button(mut ui, rect(w - 144.0, y, 116.0, 36.0), label, .Submit, true)
+}
+
+priv fn list_sheet(mut ui: UI, app: App, p: Project) needs { Mac } {
+    let w = 502.0
+    let h = 436.0
+    Mac.sheet(w, h)
+    list_fields(mut ui, app, p, w, h)
+    Mac.end()
+}
+
+priv fn list_fields(mut ui: UI, app: App, p: Project, w: f64, h: f64) needs { Mac } {
+    let t = ui.theme
+    let fresh = project_index(app.store.board, p.id).is_none()
+    sheet_header(mut ui, w, if fresh { "New List" } else { "Edit List" })
+    fill(rect(28.0, 76.0, w - 56.0, 52.0), 16.0, t.control)
+    icon(40.0, 85.0, 34.0, symbol(p.icon), 22.0, tint(t, p.color), MEDIUM)
+    Mac.input(rect(84.0, 88.0, w - 131.0, 30.0), "name", p.name, "List name",
+        .{ size: 19.0, weight: SEMI, color: t.text }, bind(mut ui, .Name), 0)
+    text(28.0, 151.0, 200.0, "Color", 13.5, t.sub, SEMI)
+    let colors = [Color.Blue, .Purple, .Pink, .Coral, .Orange, .Gold, .Green, .Teal]
+    let names = ["Blue", "Purple", "Pink", "Coral", "Orange", "Yellow", "Green", "Teal"]
+    for i in 0..colors.len() {
+        let c = colors[i]
+        let x = 27.0 + i.to_f64() * 48.0
+        fill(rect(x + 4.0, 182.0, 30.0, 30.0), 15.0, tint(t, c))
+        if p.color == c { icon(x + 6.0, 184.0, 26.0, "checkmark", 13.0, 0xffffffff, BOLD) }
+        hit(mut ui, rect(x, 178.0, 38.0, 38.0), names[i], .PickColor(c), 19.0)
+    }
+    text(28.0, 237.0, 200.0, "Icon", 13.5, t.sub, SEMI)
+    let icons = [Symbol.Folder, .Checklist, .Case, .Person, .House, .Calendar, .Book, .Study, .Heart, .Star, .Bolt,
+        .Cart, .Food, .Leaf, .Music, .Game, .Gym, .Plane, .Tag, .Palette, .Brush, .Code]
+    let labels = ["Folder", "Checklist", "Work", "Personal", "Home", "Calendar", "Reading", "Study", "Health", "Star", "Urgent",
+        "Shopping", "Food", "Nature", "Music", "Games", "Fitness", "Travel", "Tag", "Creative", "Design", "Code"]
+    for i in 0..icons.len() {
+        let s = icons[i]
+        let x = 26.0 + (i % 11).to_f64() * 41.0
+        let y = 262.0 + (i / 11).to_f64() * 43.0
+        let color = if s == p.icon { tint(t, p.color) } else { t.sub }
+        if s == p.icon { fill(rect(x, y, 38.0, 38.0), 12.0, t.control) }
+        icon_button(mut ui, x, y, 38.0, symbol(s), labels[i], color, .PickIcon(s), 18.0)
+    }
+    let remove: Option<Intent> = if fresh { .None } else { .Some(.RemoveList(p.id)) }
+    footer(mut ui, w, h, if fresh { "Create List" } else { "Save" }, remove, app.error)
+}

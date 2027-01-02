@@ -1,0 +1,224 @@
+namespace today
+
+// A directory scan runs on open, activation and external file events. A
+// locally edited task goes through local_plan instead of scanning the vault.
+priv fn scan_archive(mut board: Board, dir: str, previous: ArchiveIndex, mut issue_file: str, clock: u64 = 0) -> ArchivePlan
+    needs { std.sys.Fs } fails { StoreError } {
+    let .Ok(entries) = try std.sys.Fs.list(dir) else { fail .ArchiveIO }
+    let names = Map.new<str,u64>()
+    for i in 0..previous.records.len() { names.insert(previous.records[i].name.clone(), i) }
+    let positions = note_positions(previous)
+    let tasks = task_positions(board)
+    let identities = Set.new<u64>()
+    let seen = Set.new<u64>()
+    let plan = ArchivePlan {}
+    entries.sort_by_key { entry => entry.name.clone() }
+    for file in entries {
+        if file.kind != .File || file.hidden || !markdown_file(file.name) { continue }
+        issue_file = file.name.clone()
+        let raw = read_markdown(std.path.join(dir, file.name))?
+        let digest = fingerprint(raw)
+        let location = names.get_cloned(file.name)
+        if location is .Some(i) {
+            let old = previous.records[i]
+            if old.document == digest && tasks.get_cloned(old.id.raw) is .Some(j) &&
+                note_revision(board, board.tasks[j]) == old.model {
+                if !identities.insert(old.id.raw) { fail .InvalidNote }
+                let _ = seen.insert(old.id.raw)
+                plan.index.records.push(old.clone())
+                continue
+            }
+        }
+        // Obsidian can create an empty file while the user is still naming it.
+        if raw.trim_view().is_empty() {
+            if location.is_none() { continue }
+            fail .InvalidNote
+        }
+        let doc = parse_document(raw)?
+        let id = doc.id
+        if location is .Some(i) {
+            let known = previous.records[i].id
+            if id is .Some(other) && other != known { fail .InvalidNote }
+            id = .Some(known)
+        }
+        let existing: Option<u64> = .None
+        let local: Option<Task> = .None
+        if id is .Some(key) {
+            if !identities.insert(key.raw) { fail .InvalidNote }
+            existing = tasks.get_cloned(key.raw)
+            if positions.get_cloned(key.raw) is .Some(i) {
+                let old = previous.records[i]
+                if old.document == digest {
+                    if existing is .Some(j) {
+                        let t = board.tasks[j]
+                        let _ = seen.insert(t.id.raw)
+                        if note_revision(board, t) == old.model {
+                            // A rename changes only the index. The editor may
+                            // have removed optional fields or changed the YAML.
+                            plan.index.records.push(NoteRecord { name: file.name.clone(), ..old.clone() })
+                            continue
+                        }
+                        // The board was saved before an interrupted file write.
+                        stage_note(mut plan, board, t, file.name, .Some(digest), render_document(doc, board, t))?
+                    } else {
+                        plan.writes.push(NoteWrite { name: file.name.clone(), expected: .Some(digest), content: .None })
+                    }
+                    continue
+                }
+                if existing is .Some(j) {
+                    let t = board.tasks[j]
+                    if note_revision(board, t) != old.model { local = .Some(t.clone()) }
+                }
+            } else if existing is .Some(j) {
+                local = .Some(board.tasks[j].clone())
+            }
+        }
+        let before: Option<Task> = if existing is .Some(j) { .Some(board.tasks[j].clone()) } else { .None }
+        let index = import_document(mut board, doc, file.name, existing)
+        settle_imported(mut board.tasks[index], before, clock)
+        // After an interrupted local save, the editor may have changed the
+        // same file before we could retry. Preserve both durable versions.
+        if local is .Some(t) && note_revision(board, t) != note_revision(board, board.tasks[index]) {
+            let copy = local_copy(t, board.next_id)
+            board.tasks.push(move copy)
+            board.next_id += 1
+        }
+        let task = board.tasks[index]
+        if !seen.insert(task.id.raw) { fail .InvalidNote }
+        if doc.id == .Some(task.id) {
+            // Accept the exact bytes written by the external editor. In
+            // particular, do not normalize its YAML or touch the file time.
+            plan.index.records.push(NoteRecord {
+                id: task.id, name: file.name.clone(), document: digest, model: note_revision(board, task)
+            })
+        } else {
+            stage_note(mut plan, board, task, file.name, .Some(digest), render_document(doc, board, task))?
+        }
+    }
+    issue_file = ""
+    for task in board.tasks {
+        if seen.contains(task.id.raw) { continue }
+        let name = if positions.get_cloned(task.id.raw) is .Some(i) {
+            previous.records[i].name.clone()
+        } else { archive_name(task) }
+        stage_new(mut plan, dir, board, task, name)?
+    }
+    move plan
+}
+
+priv fn settle_imported(mut task: Task, before: Option<Task>, clock: u64) {
+    if task.plan.placement is .Some(p) && !fits_lane(p, task.lane) { task.plan.placement = .None }
+    let now: Option<u64> = if clock == 0 { .None } else { .Some(clock) }
+    if !task.done { task.plan.completed = .None }
+    else if task.plan.completed.is_none() && !(before is .Some(old) && old.done) { task.plan.completed = now }
+    if before.is_none() && task.created.is_none() { task.created = now }
+}
+
+// While taking ownership of a plain note, remember its assigned ID across
+// the two atomic writes. An interruption must not import it a second time.
+@derive(std.Json)
+priv struct Intake { workspace: str, index: ArchiveIndex }
+
+priv fn intake_path(path: str) -> str {
+    std.path.join(workspace_folder(path), "markdown-intake.json")
+}
+
+// External data establishes a new undo boundary just as in the Swift app.
+// File-only edits to tags, formatting or the filename leave history alone.
+priv fn reconcile(mut store: Store) -> bool needs { std.sys.Fs } fails { StoreError } {
+    let dir = archive_dir(store.path)
+    store.issue_file = ""
+    ensure_folder(dir)?
+    let previous = load_index(store.path)?
+    store.archive = previous.clone()
+    let journal = intake_path(store.path)
+    let recovering = archive_exists(journal)?
+    if recovering {
+        let .Ok(entry) = try std.json.decode<Intake>(read_markdown(journal)?) else { fail .InvalidNote }
+        if entry.workspace == fingerprint(store.saved) {
+            for record in entry.index.records {
+                if !markdown_file(record.name) { fail .InvalidNote }
+            }
+            store.archive = move entry.index
+        }
+    }
+    let next = store.board.clone()
+    let plan = scan_archive(mut next, dir, store.archive, mut store.issue_file, store.clock)?
+    let changed = next != store.board
+    let added = next.tasks.len() > store.board.tasks.len()
+    if changed {
+        validate(next)?
+        let encoded = std.json.encode(next)
+        if read_file(store.path)? != store.saved { fail .Changed }
+        if added {
+            let entry = Intake { workspace: fingerprint(encoded), index: plan.index.clone() }
+            save(journal, std.json.encode(entry))?
+        }
+        save(store.path, encoded)?
+        store.saved = move encoded
+        store.board = move next
+        store.revision += 1
+        store.undo.clear()
+        store.redo.clear()
+    }
+    write_plan(store.path, previous, mut plan)?
+    store.archive = move plan.index
+    if (recovering || added) && (try std.sys.Fs.remove(journal)).is_err() { fail .ArchiveIO }
+    store.archive_issue = .None
+    changed
+}
+
+priv fn refresh_archive(mut app: App, manual: bool) needs { std.sys.Fs } fails { StoreError } {
+    // Defer imports while a new task/list reserves the next ID, and while
+    // uncommitted input must still be checked against its original document.
+    if pending_edits(app) || app.editor is .List(_) | .Schedule(_) || (app.editor is .Task(e) && e.mode == .New) {
+        app.refresh_pending = true
+        return
+    }
+    app.refresh_pending = false
+    match try reconcile(mut app.store) {
+        .Ok(changed) => if changed {
+            app.planner.align_needed = true
+            if app.editor is .Group(_) { dismiss(mut app) }
+            refresh_task(mut app)
+        }
+        .Err(problem) => {
+            app.store.archive_issue = .Some(problem)
+            // A successful workspace save can precede a failed index write.
+            refresh_task(mut app)
+            if manual { fail problem }
+        }
+    }
+}
+
+priv fn local_copy(t: Task, next_id: u64) -> Task {
+    Task { id: .{ raw: next_id }, title: "${t.title} (local copy)", sample: false, swift_id: "", block: .None, ..t.clone() }
+}
+
+priv fn keep_both(mut app: App) needs { std.sys.Fs } fails { StoreError, EditError } {
+    let .Task(current) = app.editor else { fail .Missing }
+    if !app.note_conflict { fail .Invalid }
+    let copy = current.clone()
+    append_step(mut copy)
+    let _ = reconcile(mut app.store)?
+    let task = local_copy(copy.draft, app.store.board.next_id)
+    apply(mut app.store, .SaveTask(move task))?
+    app.editor = .Task(task_editor(app.store.board.tasks[0].clone(), .Details))
+    app.note_conflict = false
+    app.error = ""
+    app.refresh_pending = false
+}
+
+priv fn open_obsidian(store: Store, id: TaskId) needs { Mac, std.sys.Fs } fails { StoreError } {
+    let folder = archive_dir(store.path)
+    let file = note_path(store, id)?
+    if !archive_exists(std.path.join(folder, ".obsidian"))? {
+        if Mac.alert("Set up the Markdown archive", "In Obsidian, choose Open folder as vault and select this Markdown Archive folder. Then open the task again.", "Show Folder") != 0 {
+            Mac.open_folder(folder)
+        }
+    } else if Mac.obsidian(file) == 0 {
+        if Mac.alert("Obsidian isn’t available", "You can also edit this Markdown file with a text editor.", "Show in Finder") != 0 {
+            Mac.reveal(file)
+        }
+    }
+}

@@ -1,0 +1,312 @@
+namespace today
+
+// Workspace refines the three board lanes. Up next is Today without a
+// placement, and Inbox is Backlog with one, so older tasks need no migration.
+@derive(Copy, Eq, std.Json)
+priv enum Placement { Later, Inbox }
+
+@derive(Copy, Eq, std.Json)
+priv struct TaskPlan {
+    @std.Json(omit_empty)
+    placement: Option<Placement> = .None
+    @std.Json(omit_empty)
+    minutes: Option<u64> = .None
+    // Seconds since 1970. An older completion has no recorded time.
+    @std.Json(omit_empty)
+    completed: Option<u64> = .None
+    @std.Json(omit_empty)
+    source: Option<TaskId> = .None
+}
+
+@derive(Copy, Eq)
+priv enum PlanGroup { Next, Later, Week, Backlog, Inbox }
+
+@derive(Copy, Eq)
+priv enum Page { Inbox, Today, Week, Backlog, Logbook }
+
+priv fn plan_groups() -> [PlanGroup; 5] { [PlanGroup.Next, .Later, .Week, .Backlog, .Inbox] }
+
+priv fn group_name(group: PlanGroup) -> str {
+    match group {
+        .Next => "Up next"
+        .Later => "Later"
+        .Week => "This Week"
+        .Backlog => "Backlog"
+        .Inbox => "Inbox"
+    }
+}
+
+priv fn group_lane(group: PlanGroup) -> Lane {
+    match group { .Next | .Later => .Today, .Week => .Week, .Backlog | .Inbox => .Backlog }
+}
+
+priv fn group_placement(group: PlanGroup) -> Option<Placement> {
+    match group { .Later => .Some(.Later), .Inbox => .Some(.Inbox), _ => .None }
+}
+
+priv fn group_icon(group: PlanGroup) -> str {
+    match group {
+        .Next => "sun.max.fill"
+        .Later => "sun.haze.fill"
+        .Week => "calendar"
+        .Backlog => "tray.full.fill"
+        .Inbox => "tray.fill"
+    }
+}
+
+priv fn plan_group(task: Task) -> PlanGroup {
+    match task.lane {
+        .Today => if task.plan.placement == .Some(.Later) { .Later } else { .Next }
+        .Week => .Week
+        .Backlog => if task.plan.placement == .Some(.Inbox) { .Inbox } else { .Backlog }
+    }
+}
+
+priv fn fits_lane(placement: Placement, lane: Lane) -> bool {
+    match placement { .Later => lane == .Today, .Inbox => lane == .Backlog }
+}
+
+// The same spelling as the Swift app's files.
+priv fn placement_key(placement: Placement) -> str { match placement { .Later => "later", .Inbox => "inbox" } }
+
+priv fn parse_placement(raw: str) -> Option<Placement> {
+    match raw { "later" => .Some(.Later), "inbox" => .Some(.Inbox), _ => .None }
+}
+
+priv fn page_name(page: Page) -> str {
+    match page {
+        .Inbox => "Inbox"
+        .Today => "Today"
+        .Week => "This Week"
+        .Backlog => "Backlog"
+        .Logbook => "Logbook"
+    }
+}
+
+priv fn page_icon(page: Page) -> str {
+    match page {
+        .Inbox => "tray.fill"
+        .Today => "sun.max.fill"
+        .Week => "calendar"
+        .Backlog => "tray.full.fill"
+        .Logbook => "book.closed.fill"
+    }
+}
+
+priv fn group_page(group: PlanGroup) -> Page {
+    match group { .Inbox => .Inbox, .Next | .Later => .Today, .Week => .Week, .Backlog => .Backlog }
+}
+
+// New work lands in the least committed group of a page.
+priv fn capture_group(page: Page) -> PlanGroup {
+    match page { .Inbox | .Logbook => .Inbox, .Today => .Later, .Week => .Week, .Backlog => .Backlog }
+}
+
+priv fn valid_estimate(minutes: u64) -> bool { minutes >= 1 && minutes <= 1440 }
+
+// Every edit passes through here once. Moving a task out of a lane drops the
+// refinement that belonged to it, and completing it records when that happened.
+priv fn stamp_plans(before: Board, mut next: Board, now: u64) {
+    let positions = task_positions(before)
+    let time: Option<u64> = if now == 0 { .None } else { .Some(now) }
+    for task in mut next.tasks {
+        if task.plan.placement is .Some(p) && !fits_lane(p, task.lane) { task.plan.placement = .None }
+        if positions.get_cloned(task.id.raw) is .Some(i) {
+            let old = before.tasks[i]
+            if task.done != old.done && task.plan.completed == old.plan.completed {
+                task.plan.completed = if task.done { time } else { .None }
+            }
+        } else {
+            if task.created.is_none() { task.created = time }
+            if task.done && task.plan.completed.is_none() { task.plan.completed = time }
+        }
+        if !task.done { task.plan.completed = .None }
+    }
+}
+
+priv struct CaptureDraft {
+    title: str
+    group: PlanGroup
+    list: Option<ListId> = .None
+    minutes: Option<u64> = .None
+    source: Option<TaskId> = .None
+}
+
+priv fn capture_tag(word: str) -> Option<PlanGroup> {
+    match word {
+        "@next" => .Some(.Next)
+        "@today" | "@later" => .Some(.Later)
+        "@week" => .Some(.Week)
+        "@backlog" => .Some(.Backlog)
+        "@inbox" => .Some(.Inbox)
+        _ => .None
+    }
+}
+
+priv fn capture_minutes(word: str) -> Option<u64> {
+    if word.len() < 2 { return .None }
+    let unit = word.byte(word.len() - 1)
+    if unit != 'm' && unit != 'h' { return .None }
+    for i in 0..word.len() - 1 { if !std.text.is_ascii_digit(word.byte(i)) { return .None } }
+    let value = std.num.parse_u64(word[..word.len() - 1]) ?? 0u64
+    if !valid_estimate(value) { return .None }
+    let minutes = if unit == 'h' { value * 60 } else { value }
+    if valid_estimate(minutes) { .Some(minutes) } else { .None }
+}
+
+// Consume only unambiguous words at the end. An unknown tag and everything
+// before it stay in the title exactly as typed.
+priv fn parse_capture(raw: str, group: PlanGroup, list: Option<ListId>, lists: Vec<Project>) -> Option<CaptureDraft> {
+    let title = raw.trim()
+    if title.is_empty() { return .None }
+    let draft = CaptureDraft { title: "", group, list }
+    while true {
+        let start = title.len()
+        while start > 0 && !std.text.is_ascii_space(title.byte(start - 1)) { start -= 1 }
+        if start == 0 { break }
+        let word = std.text.lower(title[start..])
+        if capture_tag(word) is .Some(target) {
+            draft.group = target
+        } else if word.starts_with("#") {
+            let name = word[1..].clone()
+            let found: Option<ListId> = .None
+            let matches = 0u64
+            for item in lists {
+                if std.text.lower(item.name).replace(" ", "-") == name { found = .Some(item.id); matches += 1 }
+            }
+            if matches != 1 { break }
+            draft.list = found
+        } else if capture_minutes(word) is .Some(minutes) {
+            draft.minutes = .Some(minutes)
+        } else { break }
+        title = title[..start].trim()
+    }
+    draft.title = move title
+    .Some(move draft)
+}
+
+priv fn parse_captures(raw: str, group: PlanGroup, list: Option<ListId>, lists: Vec<Project>) -> Vec<CaptureDraft> {
+    let rows: Vec<CaptureDraft> = []
+    for line in raw.replace("\r\n", "\n").replace("\r", "\n").split("\n") {
+        if parse_capture(line, group, list, lists) is .Some(draft) { rows.push(draft.clone()) }
+    }
+    move rows
+}
+
+// Add a whole paste as one change. A missing list rejects all of it.
+priv fn add_captures(mut b: Board, drafts: Vec<CaptureDraft>) fails { EditError } {
+    if drafts.is_empty() { fail .Title }
+    for draft in drafts {
+        if draft.title.trim_view().is_empty() { fail .Title }
+        if draft.list is .Some(id) && project_index(b, id).is_none() { fail .Missing }
+    }
+    for draft in drafts {
+        let task = new_task(b, .All, group_lane(draft.group))
+        task.title = draft.title.trim()
+        task.list = draft.list
+        task.plan = TaskPlan { placement: group_placement(draft.group), minutes: draft.minutes, source: draft.source }
+        b.tasks.push(move task)
+        b.next_id += 1
+    }
+}
+
+// The log is ordinary Markdown at the end of a note. Anything that doesn't
+// match the format exactly, including another section with this heading, is
+// treated as part of the note.
+priv const LOG_HEADING: str = "## Work log\n\n"
+
+@derive(Copy)
+priv struct LogEntry {
+    // Seconds since 1970, and the exact range of the text in the note.
+    at: u64
+    start: u64
+    end: u64
+}
+
+priv struct WorkLog {
+    // Where the body ends, before the blank line that precedes the heading.
+    body: u64
+    entries: Vec<LogEntry> = []
+}
+
+priv fn log_time(raw: str) -> Option<u64> {
+    let .Ok(time) = try std.time.parse_rfc3339(raw) else { return .None }
+    if time.ns < 0 { return .None }
+    .Some((time.ns / SECOND).to_u64())
+}
+
+priv fn log_stamp(at: u64) -> str { std.time.format_rfc3339(.{ ns: at.to_i64() * SECOND }) }
+
+priv fn work_log(note: str) -> WorkLog {
+    let none = WorkLog { body: note.len() }
+    let .Ok(at) = try note.rfind(LOG_HEADING) else { return move none }
+    if at > 0 && !note[..at].ends_with("\n\n") { return move none }
+    let log = WorkLog { body: if at == 0 { 0u64 } else { at - 2 } }
+    let end = note.len()
+    while end > at && note.byte(end - 1) == '\n' { end -= 1 }
+    let start = at + LOG_HEADING.len()
+    while start < end && note.byte(start) == '\n' { start += 1 }
+    while start < end {
+        let stop = note.find_from("\n", start) ?? end
+        if stop > end { stop = end }
+        let row = note[start..stop]
+        if !row.starts_with("- ") { return move none }
+        let .Ok(space) = try row.find_from(" ", 2) else { return move none }
+        let .Some(time) = log_time(row[2..space].clone()) else { return move none }
+        log.entries.push(LogEntry { at: time, start: start + space + 1, end: stop })
+        start = stop + 1
+    }
+    if log.entries.is_empty() { return move none }
+    move log
+}
+
+priv fn log_line(text: str) -> str {
+    let parts: Vec<str> = []
+    for line in text.replace("\r", "\n").split("\n") { if !line.trim_view().is_empty() { parts.push(line.clone()) } }
+    std.text.join(parts, " ").trim()
+}
+
+// Adding or editing an update leaves every other byte of the note alone.
+priv fn record_update(note: str, text: str, at: u64) -> str {
+    let line = log_line(text)
+    if line.is_empty() { return note.clone() }
+    let log = work_log(note)
+    if log.entries.len() > 0 {
+        let end = log.entries[log.entries.len() - 1].end
+        return "${note[..end]}\n- ${log_stamp(at)} $line${note[end..]}"
+    }
+    let gap = if note.is_empty() { "" } else { "\n\n" }
+    "$note$gap$LOG_HEADING- ${log_stamp(at)} $line"
+}
+
+priv fn change_update(note: str, index: u64, text: str) -> str fails { EditError } {
+    let line = log_line(text)
+    let log = work_log(note)
+    if index >= log.entries.len() { fail .Missing }
+    if line.is_empty() { return note.clone() }
+    let entry = log.entries[index]
+    "${note[..entry.start]}$line${note[entry.end..]}"
+}
+
+@derive(Copy)
+priv struct LogbookRow {
+    task: u64
+    // Zero marks a completion from before times were recorded.
+    at: u64
+    entry: Option<LogEntry> = .None
+}
+
+priv fn logbook(b: Board) -> Vec<LogbookRow> {
+    let rows: Vec<LogbookRow> = []
+    for i in 0..b.tasks.len() {
+        let task = b.tasks[i]
+        if task.done { rows.push(LogbookRow { task: i, at: task.plan.completed ?? 0 }) }
+        if !task.note.contains(LOG_HEADING) { continue }
+        for e in work_log(task.note).entries {
+            rows.push(LogbookRow { task: i, at: e.at, entry: .Some(e) })
+        }
+    }
+    // Newest first. Rows from the same second keep the board order.
+    rows.sort_by_key { row => std.u64.MAX - row.at }
+    move rows
+}

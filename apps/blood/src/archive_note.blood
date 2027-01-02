@@ -1,0 +1,289 @@
+namespace today
+
+// A task's portable export has no local identity. The live archive adds one
+// so changing the title or renaming the file cannot create another task.
+priv fn archive_name(task: Task) -> str {
+    "${note_slug(task.title, 96, "task")}--${task.id.raw}.md"
+}
+
+priv fn note_slug(title: str, limit: u64, fallback: str) -> str {
+    let name = ""
+    let separator = false
+    for ch in std.text.lower(title).chars() {
+        if name.len() >= limit { break }
+        if (ch >= 97 && ch <= 122) || (ch >= 48 && ch <= 57) || ch >= 128 {
+            if separator && !name.is_empty() { name.push("-") }
+            name.push(std.text.from_scalar(ch))
+            separator = false
+        } else { separator = true }
+    }
+    if name.is_empty() { fallback.clone() } else { move name }
+}
+
+priv fn fingerprint(value: view str) -> str {
+    std.enc.hex_32(std.hash.blake3(value))
+}
+
+priv struct Document {
+    id: Option<TaskId> = .None
+    title: Option<str> = .None
+    list: Option<str> = .None
+    lane: Option<Lane> = .None
+    done: Option<bool> = .None
+    starred: Option<bool> = .None
+    start: Option<u64> = .None
+    minutes: Option<u64> = .None
+    placement: Option<Placement> = .None
+    estimate: Option<u64> = .None
+    completed: Option<u64> = .None
+    header: str = ""
+    newline: str = "\n"
+    gap: bool = true
+    body: str = ""
+}
+
+priv fn property_value(raw: view str) -> str fails { StoreError } {
+    let value = raw.trim_view()
+    if value.starts_with("\"") {
+        let .Ok(decoded) = try std.json.decode<str>(value) else { fail .InvalidNote }
+        return move decoded
+    }
+    if value.starts_with("'") {
+        if value.len() < 2 || !value.ends_with("'") { fail .InvalidNote }
+        return value[1..value.len() - 1].clone().replace("''", "'")
+    }
+    value.clone()
+}
+
+priv fn property_bool(raw: str) -> bool fails { StoreError } {
+    match std.text.lower(raw) {
+        "true" => true
+        "false" => false
+        _ => fail .InvalidNote
+    }
+}
+
+priv fn property_lane(raw: str) -> Lane fails { StoreError } {
+    match std.text.lower(raw) {
+        "today" => .Today
+        "week" | "this week" | "thisweek" => .Week
+        "backlog" => .Backlog
+        _ => fail .InvalidNote
+    }
+}
+
+priv fn note_key(line: view str) -> str {
+    let .Ok(end) = try line.find(":") else { return "" }
+    match line[..end] {
+        "today_md_id" | "title" | "list" | "lane" | "done" | "starred" |
+        "today_md_start" | "today_md_minutes" |
+        "workspace_group" | "estimate_minutes" | "completed_at" => line[..end].clone()
+        _ => ""
+    }
+}
+
+priv fn parse_properties(mut doc: Document) fails { StoreError } {
+    let seen = Set.new<str>()
+    for line in doc.header.lines() {
+        let key = note_key(line)
+        if key.is_empty() { continue }
+        if !seen.insert(key.clone()) { fail .InvalidNote }
+        let value = property_value(line[key.len() + 1..])?
+        match key {
+            "today_md_id" => {
+                if !value.starts_with("blood-") { fail .InvalidNote }
+                let n = std.num.parse_u64(value[6..]) ?? 0u64
+                if n == 0 { fail .InvalidNote }
+                doc.id = .Some(TaskId { raw: n })
+            }
+            "title" => {
+                if value.trim_view().is_empty() { fail .InvalidNote }
+                doc.title = .Some(value.trim())
+            }
+            "list" => doc.list = .Some(value.trim())
+            "lane" => doc.lane = .Some(property_lane(value)?)
+            "done" => doc.done = .Some(property_bool(value)?)
+            "starred" => doc.starred = .Some(property_bool(value)?)
+            "today_md_start" => {
+                let .Some(start) = parse_block_date(value) else { fail .InvalidNote }
+                doc.start = .Some(start)
+            }
+            "today_md_minutes" => {
+                let minutes = std.num.parse_u64(value) ?? 0u64
+                doc.minutes = .Some(minutes)
+            }
+            "workspace_group" => {
+                let .Some(placement) = parse_placement(std.text.lower(value)) else { fail .InvalidNote }
+                doc.placement = .Some(placement)
+            }
+            "estimate_minutes" => {
+                let minutes = std.num.parse_u64(value) ?? 0u64
+                if !valid_estimate(minutes) { fail .InvalidNote }
+                doc.estimate = .Some(minutes)
+            }
+            "completed_at" => {
+                let .Some(at) = log_time(value) else { fail .InvalidNote }
+                doc.completed = .Some(at)
+            }
+            _ => {}
+        }
+    }
+    if doc.start is .Some(start) {
+        if !valid_block(.{ start, minutes: doc.minutes ?? 60 }) { fail .InvalidNote }
+    } else if doc.minutes.is_some() { fail .InvalidNote }
+}
+
+// Read only Today MD's scalar properties. Preserve other YAML, including
+// indented arrays and nested keys, without reformatting it.
+priv fn parse_document(data: str) -> Document fails { StoreError } {
+    let nl = if data.starts_with("---\r\n") { "\r\n" } else { "\n" }
+    if !data.starts_with("---$nl") { return Document { body: data.clone() } }
+    let first = 3 + nl.len()
+    let pos = first
+    while pos < data.len() {
+        let end = data.find_from("\n", pos) ?? data.len()
+        if data[pos..end].trim_end_view() == "---" {
+            let start = std.num.min(end + 1, data.len())
+            let gap = data[start..].starts_with(nl)
+            let body_start = if gap { start + nl.len() } else { start }
+            let doc = Document {
+                header: data[first..pos].clone(), newline: nl.clone(), gap, body: data[body_start..].clone()
+            }
+            parse_properties(mut doc)?
+            return move doc
+        }
+        pos = end + 1
+    }
+    fail .InvalidNote
+}
+
+priv fn property_line(key: str, b: Board, task: Task) -> str {
+    match key {
+        "today_md_id" => "today_md_id: \"blood-${task.id.raw}\""
+        "title" => "title: ${std.json.encode(task.title)}"
+        "list" => "list: ${std.json.encode(list_name(b, task.list))}"
+        "lane" => "lane: ${std.json.encode(lane_name(task.lane))}"
+        "done" => "done: ${task.done}"
+        "starred" => "starred: ${task.starred}"
+        "today_md_start" => if task.block is .Some(block) { "today_md_start: \"${block_date(block.start)}\"" } else { "" }
+        "today_md_minutes" => if task.block is .Some(block) { "today_md_minutes: ${block.minutes}" } else { "" }
+        "workspace_group" => if task.plan.placement is .Some(p) { "workspace_group: ${placement_key(p)}" } else { "" }
+        "estimate_minutes" => if task.plan.minutes is .Some(n) { "estimate_minutes: $n" } else { "" }
+        "completed_at" => if task.plan.completed is .Some(at) { "completed_at: \"${log_stamp(at)}\"" } else { "" }
+        _ => ""
+    }
+}
+
+priv fn property_matches(key: str, doc: Document, b: Board, task: Task) -> bool {
+    match key {
+        "today_md_id" => doc.id == .Some(task.id)
+        "title" => doc.title is .Some(title) && title == task.title
+        "list" => doc.list is .Some(name) && name == list_name(b, task.list)
+        "lane" => doc.lane == .Some(task.lane)
+        "done" => doc.done == .Some(task.done)
+        "starred" => doc.starred == .Some(task.starred)
+        "today_md_start" => task.block is .Some(block) && doc.start == .Some(block.start)
+        "today_md_minutes" => task.block is .Some(block) && doc.minutes == .Some(block.minutes)
+        "workspace_group" => doc.placement == task.plan.placement
+        "estimate_minutes" => doc.estimate == task.plan.minutes
+        "completed_at" => doc.completed == task.plan.completed
+        _ => true
+    }
+}
+
+// These properties exist only while the task has a value for them.
+priv fn property_absent(key: str, task: Task) -> bool {
+    match key {
+        "today_md_start" | "today_md_minutes" => task.block.is_none()
+        "workspace_group" => task.plan.placement.is_none()
+        "estimate_minutes" => task.plan.minutes.is_none()
+        "completed_at" => task.plan.completed.is_none()
+        _ => false
+    }
+}
+
+priv fn render_document(doc: Document, b: Board, task: Task) -> str {
+    let nl = doc.newline
+    let out = "---$nl"
+    let existing = Set.new<str>()
+    let format = false
+    for row in doc.header.lines() {
+        if row.starts_with("today_md_format:") { format = true }
+        let key = note_key(row)
+        if property_absent(key, task) { continue }
+        if !key.is_empty() { let _ = existing.insert(key.clone()) }
+        if property_matches(key, doc, b, task) { out.push(row) }
+        else { out.push(property_line(key, b, task)) }
+        out.push(nl)
+    }
+    if !format { out.push("today_md_format: 2$nl") }
+    for key in ["today_md_id", "title", "list", "lane", "starred", "done", "today_md_start", "today_md_minutes",
+        "workspace_group", "estimate_minutes", "completed_at"] {
+        if property_absent(key, task) { continue }
+        if !existing.contains(key) {
+            out.push(property_line(key, b, task))
+            out.push(nl)
+        }
+    }
+    out.push("---$nl")
+    if doc.gap { out.push(nl) }
+    out.push(task.note)
+    move out
+}
+
+priv fn list_for_property(mut b: Board, name: str) -> Option<ListId> {
+    if name.is_empty() || std.text.eq_fold(name, "Inbox") || name == "Unassigned" { return .None }
+    if b.lists.find({ item => std.text.eq_fold(item.name, name) }) is .Some(item) {
+        return .Some(item.id)
+    }
+    let p = new_list(b)
+    p.name = name.clone()
+    let id = p.id
+    b.lists.push(move p)
+    b.next_id += 1
+    .Some(id)
+}
+
+priv fn import_document(mut b: Board, doc: Document, name: str, existing: Option<u64>) -> u64 {
+    let task = if existing is .Some(i) { b.tasks[i].clone() } else { new_task(b, .Inbox, .Today) }
+    if doc.list is .Some(label) && label != list_name(b, task.list) {
+        task.list = list_for_property(mut b, label)
+    }
+    if existing.is_none() { task.id = TaskId { raw: b.next_id } }
+    if doc.title is .Some(title) { task.title = title.clone() }
+    if task.title.is_empty() {
+        let first = doc.body[..(doc.body.find("\n") ?? doc.body.len())].trim_view()
+        if first.starts_with("# ") { task.title = first[2..].trim() }
+        if task.title.is_empty() { task.title = name[..name.len() - 3].trim() }
+        if task.title.is_empty() { task.title = "Untitled task" }
+    }
+    if doc.lane is .Some(lane) { task.lane = lane }
+    if doc.done is .Some(done) { task.done = done }
+    if doc.starred is .Some(starred) { task.starred = starred }
+    if doc.start is .Some(start) {
+        let minutes = doc.minutes ?? 60
+        if task.block is .Some(prior) {
+            task.block = .Some(TimeBlock { start, minutes, ..prior.clone() })
+        } else {
+            task.block = .Some(TimeBlock { start, minutes })
+        }
+    } else if doc.id.is_some() { task.block = .None }
+    // Removing a property clears it. A completion made in another editor has
+    // no time of its own, so an unchanged task keeps the one it has.
+    if doc.id.is_some() || existing.is_none() {
+        task.plan.placement = doc.placement
+        task.plan.minutes = doc.estimate
+    }
+    if doc.completed.is_some() { task.plan.completed = doc.completed }
+    task.note = doc.body.clone()
+    if existing is .Some(i) {
+        if task != b.tasks[i] {
+            task.sample = false
+            b.tasks[i] = move task
+        }
+        return i
+    }
+    b.tasks.push(move task)
+    b.next_id += 1
+    b.tasks.len() - 1
+}

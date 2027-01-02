@@ -1,0 +1,484 @@
+namespace today
+
+priv fn blank_app(path: str) -> App needs { Mac, std.sys.Fs } fails { StoreError } {
+    ensure_folder(workspace_folder(path))?
+    if !archive_exists(path)? { save(path, std.json.encode(empty_board()))? }
+    App { store: open_store(path)? }
+}
+
+priv fn add_task(mut app: App, title: str, lane: Lane = .Today, note: str = "") -> TaskId
+    needs { std.sys.Fs } fails { StoreError, EditError } {
+    let task = new_task(app.store.board, .Inbox, lane)
+    task.title = title.clone()
+    task.note = note.clone()
+    let id = task.id
+    apply(mut app.store, .SaveTask(move task))?
+    id
+}
+
+priv fn titles(app: App) -> Vec<str> {
+    let rows = [task.title.clone() for task in app.store.board.tasks]
+    rows.sort()
+    move rows
+}
+
+priv fn shared_file(app: App, title: str) -> str needs { std.sys.Fs } fails { StoreError } {
+    let folder = shared_notes(app.sync.state.path)
+    for entry in std.sys.Fs.list(folder) ?? [] {
+        let path = std.path.join(folder, entry.name)
+        if read_file(path)?.contains("title: \"$title\"") { return move path }
+    }
+    fail .Read
+}
+
+test "two Macs exchange edits, stars, time blocks, order and deletions" {
+    provide { Mac, std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/cloud")?
+        let a = blank_app("/a/workspace.json")?
+        let b = blank_app("/b/workspace.json")?
+        let first = add_task(mut a, "Write \"notes\"", .Today, "Intro\n- [ ] Draft\n* Loose bullet")?
+        let second = add_task(mut a, "Call Zoë", .Week)?
+        apply(mut a.store, .SaveList(Project { name: "Work", icon: .Case, color: .Coral, ..new_list(a.store.board) }))?
+        apply(mut a.store, .Assign(first, .Some(a.store.board.lists[0].id)))?
+        apply(mut a.store, .Star(first))?
+        let day = parse_block_date("2026-12-30T09:15") ?? 0
+        let task = a.store.board.tasks[1].clone()
+        task.block = .Some(TimeBlock { start: day, minutes: 45 })
+        apply(mut a.store, .SaveTask(move task))?
+        connect_folder(mut a, "/cloud")
+        assert a.sync.status == .Idle
+        connect_folder(mut b, "/cloud")
+        assert b.sync.status == .Idle && titles(b) == titles(a)
+        let got = b.store.board.tasks.find({ t => t.title.starts_with("Write") })
+        assert got is .Some(t) && t.starred && t.note == "Intro\n- [ ] Draft\n* Loose bullet"
+        assert got is .Some(t) && list_name(b.store.board, t.list) == "Work" && t.block is .Some(block) && block.minutes == 45
+        assert b.store.board.lists[0].icon == .Case && b.store.board.lists[0].color == .Coral
+        // Nothing changed, so another pass writes nothing.
+        let json = read_file("/cloud/today-md-sync.json")?
+        sync_folder(mut a)
+        sync_folder(mut b)
+        assert read_file("/cloud/today-md-sync.json")? == json
+
+        let call = b.store.board.tasks.find({ t => t.title == "Call Zoë" })
+        let .Some(call) = call else { assert false; return }
+        apply(mut b.store, .Delete(call.id))?
+        let _ = add_task(mut b, "From B", .Backlog)?
+        sync_folder(mut b)
+        sync_folder(mut a)
+        assert a.sync.status == .Idle && titles(a) == ["From B", "Write \"notes\""]
+        assert a.store.board.tasks.any({ t => t.id == first && t.starred })
+        assert a.store.undo.is_empty() && task_index(a.store.board, second).is_none()
+        // Undoing a synced deletion restores the same shared task.
+        apply(mut a.store, .Delete(first))?
+        sync_folder(mut a)
+        undo(mut a.store)?
+        sync_folder(mut a)
+        sync_folder(mut b)
+        assert titles(b) == titles(a) && b.sync.status == .Idle
+        let shared = decode_shared(read_file("/cloud/today-md-sync.json")?)?
+        assert shared.tasks.len() == 2 && shared.deleted.len() == 1
+        assert std.sys.Fs.list("/cloud/Markdown Archive")?.len() == 2
+    }
+}
+
+test "independent edits pause sync and both choices keep a backup" {
+    for use_folder in [true, false] {
+        provide { Mac, std.sys.MemFs } {
+            std.sys.Fs.make_dir_all("/cloud")?
+            let a = blank_app("/a/workspace.json")?
+            let b = blank_app("/b/workspace.json")?
+            let _ = add_task(mut a, "Shared")?
+            connect_folder(mut a, "/cloud")
+            connect_folder(mut b, "/cloud")
+            let _ = add_task(mut a, "Only A")?
+            let _ = add_task(mut b, "Only B")?
+            sync_folder(mut a)
+            let saved = read_file("/cloud/today-md-sync.json")?
+            sync_folder(mut b)
+            assert b.sync.status == .Conflict && titles(b) == ["Only B", "Shared"]
+            // Neither a timer nor a later edit can resolve it silently.
+            let _ = add_task(mut b, "Later B")?
+            sync_folder(mut b)
+            assert read_file("/cloud/today-md-sync.json")? == saved
+            sync_folder(mut b, .Some(use_folder))
+            assert b.sync.status == .Idle
+            assert titles(b) == (if use_folder { ["Only A", "Shared"] } else { ["Later B", "Only B", "Shared"] })
+            let backups = std.sys.Fs.list("/cloud/Conflict Backups")?
+            assert backups.len() == 1
+            let merged = merge_backup(read_file("/cloud/Conflict Backups/${backups[0].name}")?, b.store.board)?
+            assert merged.skipped == 1 && merged.tasks == (if use_folder { 2 } else { 1 })
+            sync_folder(mut a)
+            assert a.sync.status == .Idle && titles(a) == titles(b)
+        }
+    }
+}
+
+test "a Mac with only sample tasks adopts the folder and real tasks never vanish" {
+    provide { Mac, std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/cloud")?
+        let a = blank_app("/a/workspace.json")?
+        let _ = add_task(mut a, "Real")?
+        connect_folder(mut a, "/cloud")
+        std.sys.Fs.make_dir_all("/fresh")?
+        std.sys.Fs.make_dir_all("/used")?
+        let fresh = App { store: open_store("/fresh/workspace.json")? }
+        assert fresh.store.board.tasks.len() == 12
+        connect_folder(mut fresh, "/cloud")
+        assert fresh.sync.status == .Idle && titles(fresh) == ["Real"]
+        let used = App { store: open_store("/used/workspace.json")? }
+        let _ = add_task(mut used, "Mine")?
+        connect_folder(mut used, "/cloud")
+        assert used.sync.status == .Conflict && used.store.board.tasks.len() == 13
+        // The app's own archive has another format and can't be shared.
+        std.sys.Fs.make_dir_all("/used/inner")?
+        for path in ["/used", "/used/inner", "/"] { assert !can_share(used.store, path) }
+        assert can_share(used.store, "/cloud")
+    }
+}
+
+test "file edits sync back while stale, deleted and conflicting files stay safe" {
+    provide { Mac, std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/cloud")?
+        let a = blank_app("/a/workspace.json")?
+        let id = add_task(mut a, "Trip", .Today, "Pack")?
+        let gone = add_task(mut a, "Old", .Today, "Old text")?
+        connect_folder(mut a, "/cloud")
+        let trip = shared_file(a, "Trip")?
+        let old = shared_file(a, "Old")?
+        let stale = read_file(old)?
+        save(trip, read_file(trip)?.replace("Pack", "Pack light").replace("done: false", "done: true\ntags: [travel]"))?
+        save("/cloud/Markdown Archive/New idea.md", "Try it")?
+        sync_folder(mut a)
+        assert a.sync.status == .Idle && titles(a) == ["New Idea", "Old", "Trip"]
+        assert a.store.board.tasks.any({ t => t.id == id && t.done && t.note == "Pack light" })
+        // The imported file now has an ID. A later save keeps foreign properties.
+        assert read_file("/cloud/Markdown Archive/New idea.md")?.contains("task_id:")
+        apply(mut a.store, .Delete(gone))?
+        sync_folder(mut a)
+        assert read_file(trip)?.contains("tags: [travel]") && !std.sys.Fs.exists(old)?
+        assert read_file("/cloud/Markdown Archive/New idea.md")?.contains("task_id:")
+        assert std.sys.Fs.list("/cloud/Markdown Archive")?.len() == 2
+        save(old, stale)?
+        sync_folder(mut a)
+        assert a.sync.status == .Idle && titles(a) == ["New Idea", "Trip"]
+        // The same task changed here and in the file.
+        save(trip, read_file(trip)?.replace("Pack light", "Pack warm"))?
+        let task = a.store.board.tasks.find({ t => t.id == id })
+        let .Some(task) = task else { assert false; return }
+        task.note = "Pack boots"
+        apply(mut a.store, .SaveTask(move task))?
+        sync_folder(mut a)
+        assert a.sync.status == .Conflict && a.store.board.tasks.any({ t => t.note == "Pack boots" })
+        assert read_file(trip)?.contains("Pack warm")
+    }
+}
+
+test "fields from a newer Swift app and unknown icons survive a round trip" {
+    provide { Mac, std.sys.MemFs } {
+        let id = "0B6C1B5E-6C0E-4C67-9B5C-0A2E6B1D7F11"
+        let list = "1B6C1B5E-6C0E-4C67-9B5C-0A2E6B1D7F11"
+        std.sys.Fs.make_dir_all("/cloud")?
+        save("/cloud/today-md-sync.json", "{\"version\":1,\"exportedAt\":\"2026-01-01T00:00:00Z\",\"future\":[1.50],\"syncVersionVector\":{\"swift\":3},\"lists\":[{\"id\":\"$list\",\"name\":\"Lab\",\"icon\":\"checklist\",\"colorName\":\"brown\",\"sortOrder\":0,\"pinned\":true,\"tasks\":[{\"id\":\"$id\",\"title\":\"Test\",\"isDone\":false,\"blockRaw\":\"thisWeek\",\"schedulingStateRaw\":\"scheduled\",\"sortOrder\":4,\"creationDate\":\"2025-05-05T05:05:05Z\",\"plan\":{\"estimateMinutes\":20},\"note\":{\"content\":\"- [ ] One\",\"lastModified\":\"2025-06-05T05:05:05Z\"},\"subtasks\":[{\"id\":\"$list\",\"title\":\"One\",\"isCompleted\":false,\"sortOrder\":0}]}]}],\"unassignedTasks\":[]}")?
+        let a = blank_app("/a/workspace.json")?
+        connect_folder(mut a, "/cloud")
+        assert a.sync.status == .Idle && titles(a) == ["Test"]
+        apply(mut a.store, .Complete(a.store.board.tasks[0].id))?
+        sync_folder(mut a)
+        let data = std.json.format_pretty_with(read_file("/cloud/today-md-sync.json")?, .{ indent: 0 })?.replace("\n", "").replace(" ", "")
+        for part in ["\"future\":[1.50]", "\"pinned\":true", "\"plan\":{\"estimateMinutes\":20}", "\"icon\":\"checklist\"",
+            "\"colorName\":\"brown\"", "\"schedulingStateRaw\":\"scheduled\"", "\"creationDate\":\"2025-05-05T05:05:05Z\"",
+            "\"lastModified\":\"2025-06-05T05:05:05Z\"", "\"isDone\":true", "\"swift\":3"] { assert data.contains(part) }
+        assert data.contains("\"id\":\"$list\",\"title\":\"One\"")
+    }
+}
+
+test "an interrupted push is recognized and unavailable folders never look empty" {
+    provide { Mac, std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/cloud")?
+        let a = blank_app("/a/workspace.json")?
+        let _ = add_task(mut a, "One")?
+        connect_folder(mut a, "/cloud")
+        let before = std.json.encode(a.sync.state)
+        let _ = add_task(mut a, "Two")?
+        sync_folder(mut a)
+        // Rebuild the state as it was after the write and before its receipt.
+        let state = std.json.decode<FolderState>(before)?
+        let shared = decode_shared(read_file("/cloud/today-md-sync.json")?)?
+        state.pending = .Some(PendingPush { revision: shared_key_of(shared), local: local_key(a.store.board), vector: shared.vector.clone() })
+        a.sync.state = move state
+        let _ = add_task(mut a, "Three")?
+        sync_folder(mut a)
+        assert a.sync.status == .Idle && decode_shared(read_file("/cloud/today-md-sync.json")?)?.tasks.len() == 3
+
+        let data = read_file("/cloud/today-md-sync.json")?
+        std.sys.Fs.rename("/cloud", "/offline")?
+        let _ = add_task(mut a, "Four")?
+        sync_folder(mut a)
+        assert a.sync.status == .Failed && !std.sys.Fs.exists("/cloud")?
+        std.sys.Fs.rename("/offline", "/cloud")?
+        save("/cloud/today-md-sync.json", "{\"version\":1,\"lists\":")?
+        sync_folder(mut a)
+        assert a.sync.status == .Failed && titles(a).len() == 4
+        assert read_file("/cloud/today-md-sync.json")? == "{\"version\":1,\"lists\":"
+        std.sys.Fs.rename("/cloud/today-md-sync.json", "/cloud/.today-md-sync.json.icloud")?
+        sync_folder(mut a)
+        assert a.sync.status == .Failed && !std.sys.Fs.exists("/cloud/today-md-sync.json")?
+        std.sys.Fs.remove("/cloud/.today-md-sync.json.icloud")?
+        save("/cloud/today-md-sync.json", data)?
+        sync_folder(mut a)
+        assert a.sync.status == .Idle && decode_shared(read_file("/cloud/today-md-sync.json")?)?.tasks.len() == 4
+    }
+}
+
+test "sync waits for an unfinished draft and resumes after a restart" {
+    provide { Mac, std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/cloud")?
+        let a = blank_app("/a/workspace.json")?
+        let b = blank_app("/b/workspace.json")?
+        let id = add_task(mut a, "Draft")?
+        connect_folder(mut a, "/cloud")
+        connect_folder(mut b, "/cloud")
+        let _ = add_task(mut b, "Remote")?
+        sync_folder(mut b)
+        act(mut a, .Open(id), 0, "")?
+        act(mut a, .Prose, 0, "Typing")?
+        act(mut a, .Sync(.Tick), 0, "")?
+        assert a.sync.status == .Waiting && titles(a) == ["Draft"] && pending_edits(a)
+        act(mut a, .Dismiss, 0, "")?
+        assert !pending_edits(a)
+        // The local save and the folder now differ. Ask instead of merging.
+        sync_folder(mut a)
+        assert a.sync.status == .Conflict
+        let again = App { store: open_store("/a/workspace.json")? }
+        sync_start(mut again)
+        sync_folder(mut again)
+        assert again.sync.status == .Conflict && again.sync.state.device == a.sync.state.device
+        sync_folder(mut again, .Some(false))
+        sync_folder(mut b)
+        assert titles(b) == ["Draft"] && b.store.board.tasks[0].note == "Typing"
+    }
+}
+
+test "plans, follow-ups and completion times sync, and an older Swift save doesn't clear them" {
+    provide { Mac, std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/cloud")?
+        let a = blank_app("/a/workspace.json")?
+        let b = blank_app("/b/workspace.json")?
+        a.store.clock = 1798350000
+        b.store.clock = 1798360000
+        let parent = add_task(mut a, "Parent", .Week)?
+        apply(mut a.store, .Capture([CaptureDraft { title: "Child", group: .Inbox, minutes: .Some(25), source: .Some(parent) },
+            CaptureDraft { title: "Soon", group: .Later }]))?
+        apply(mut a.store, .Complete(a.store.board.tasks[2].id))?
+        connect_folder(mut a, "/cloud")
+        connect_folder(mut b, "/cloud")
+        assert a.sync.status == .Idle && b.sync.status == .Idle
+        let child = b.store.board.tasks.find({ t => t.title == "Child" })
+        let origin = b.store.board.tasks.find({ t => t.title == "Parent" })
+        let soon = b.store.board.tasks.find({ t => t.title == "Soon" })
+        assert child is .Some(t) && origin is .Some(o) && t.plan.source == .Some(o.id) && t.plan.minutes == .Some(25) && plan_group(t) == .Inbox
+        assert soon is .Some(t) && plan_group(t) == .Later && t.plan.completed == .Some(1798350000) && t.created == .Some(1798350000)
+        let note = read_file(shared_file(a, "Soon")?)?
+        assert note.contains("workspace_group: later\n") && note.contains("completed_at: \"2026-12-27T05:40:00.000Z\"\n")
+        // An untouched file is not an edit, and a second pass is quiet.
+        let json = read_file("/cloud/today-md-sync.json")?
+        sync_folder(mut b)
+        sync_folder(mut a)
+        assert read_file("/cloud/today-md-sync.json")? == json
+        // Clearing an estimate reaches the other Mac.
+        let at = b.store.board.tasks.find_index({ t => t.title == "Child" }) ?? 0
+        let task = b.store.board.tasks[at].clone()
+        task.plan.minutes = .None
+        apply(mut b.store, .SaveTask(move task))?
+        sync_folder(mut b)
+        sync_folder(mut a)
+        assert a.store.board.tasks.find({ t => t.title == "Child" }) is .Some(t) && t.plan.minutes.is_none() && t.plan.source.is_some()
+        // An edit to the Markdown file changes only that property.
+        let path = shared_file(a, "Child")?
+        save(path, read_file(path)?.replace("workspace_group: inbox\n", "workspace_group: inbox\nestimate_minutes: 40\n"))?
+        sync_folder(mut a)
+        assert a.sync.status == .Idle
+        assert a.store.board.tasks.find({ t => t.title == "Child" }) is .Some(t) && t.plan.minutes == .Some(40) && t.plan.source.is_some()
+        // The released Swift app knows none of these fields. Its save drops
+        // all of them at once, along with this app's own object.
+        let raw = parsed(read_file("/cloud/today-md-sync.json")?)
+        let archive = decode_shared(std.json.encode(raw))?
+        for t in mut archive.tasks { t.row.plan = .None; t.row.blood = .None; t.raw = .Null }
+        archive.vector.insert("swift", 1)
+        for t in mut archive.tasks { if t.row.title == "Parent" { t.row.title = "Parent renamed" } }
+        save("/cloud/today-md-sync.json", encode_shared(archive, 1798370000 * SECOND, "r", "swift"))?
+        for entry in std.sys.Fs.list("/cloud/Markdown Archive")? { std.sys.Fs.remove("/cloud/Markdown Archive/${entry.name}")? }
+        sync_folder(mut a)
+        assert a.sync.status == .Idle && titles(a) == ["Child", "Parent renamed", "Soon"]
+        assert a.store.board.tasks.find({ t => t.title == "Child" }) is .Some(t) && t.plan.minutes == .Some(40) && plan_group(t) == .Inbox
+    }
+}
+
+test "clearing the last Workspace plan syncs between Blood Macs" {
+    provide { Mac, std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/cloud")?
+        let a = blank_app("/a/workspace.json")?
+        let b = blank_app("/b/workspace.json")?
+        apply(mut a.store, .Capture([CaptureDraft { title: "Only planned", group: .Later, minutes: .Some(30) }]))?
+        connect_folder(mut a, "/cloud")
+        connect_folder(mut b, "/cloud")
+        assert b.store.board.tasks.len() == 1 && plan_group(b.store.board.tasks[0]) == .Later && b.store.board.tasks[0].plan.minutes == .Some(30)
+        // Moving the only Later task to Up next and removing its estimate leaves
+        // no task with a plan on the board. Another Blood Mac must still apply it.
+        let task = a.store.board.tasks[0].clone()
+        task.plan = TaskPlan {}
+        apply(mut a.store, .SaveTask(move task))?
+        sync_folder(mut a)
+        sync_folder(mut b)
+        assert b.sync.status == .Idle
+        assert plan_group(b.store.board.tasks[0]) == .Next && b.store.board.tasks[0].plan.minutes.is_none()
+    }
+}
+
+test "a synced Obsidian edit survives temporary loss of the shared Markdown file" {
+    provide { Mac, std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/cloud")?
+        let a = blank_app("/a/workspace.json")?
+        let _ = add_task(mut a, "Trip", .Today, "Pack")?
+        connect_folder(mut a, "/cloud")
+        let path = shared_file(a, "Trip")?
+        save(path, read_file(path)?.replace("Pack", "Pack light"))?
+        sync_folder(mut a)
+        assert a.sync.status == .Idle && a.store.board.tasks[0].note == "Pack light"
+        let json = read_file("/cloud/today-md-sync.json")?
+        std.sys.Fs.rename(path, "/outside.md")?
+        sync_folder(mut a)
+        assert a.sync.status == .Idle && a.store.board.tasks[0].note == "Pack light"
+        let b = blank_app("/b/workspace.json")?
+        connect_folder(mut b, "/cloud")
+        assert b.sync.status == .Idle && b.store.board.tasks[0].note == "Pack light"
+        std.sys.Fs.rename("/outside.md", path)?
+        sync_folder(mut a)
+        assert a.sync.status == .Idle && read_file("/cloud/today-md-sync.json")? == json
+    }
+}
+
+test "merging the losing side of an estimate conflict recovers its estimate" {
+    provide { Mac, std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/cloud")?
+        let a = blank_app("/a/workspace.json")?
+        let b = blank_app("/b/workspace.json")?
+        apply(mut a.store, .Capture([CaptureDraft { title: "Test", group: .Later, minutes: .Some(30) }]))?
+        connect_folder(mut a, "/cloud")
+        connect_folder(mut b, "/cloud")
+        let left = a.store.board.tasks[0].clone()
+        left.plan.minutes = .Some(45)
+        apply(mut a.store, .SaveTask(move left))?
+        let right = b.store.board.tasks[0].clone()
+        right.plan.minutes = .Some(60)
+        apply(mut b.store, .SaveTask(move right))?
+        sync_folder(mut a)
+        sync_folder(mut b)
+        assert b.sync.status == .Conflict
+        sync_folder(mut b, .Some(false))
+        assert b.sync.status == .Idle && b.store.board.tasks[0].plan.minutes == .Some(60)
+        let backups = std.sys.Fs.list("/cloud/Conflict Backups")?
+        assert backups.len() == 1
+        let data = read_file("/cloud/Conflict Backups/${backups[0].name}")?
+        assert import_board(data)?.tasks[0].plan.minutes == .Some(45)
+        let merged = merge_backup(data, b.store.board)?
+        assert merged.tasks == 1 && merged.board.tasks.any({ t => t.plan.minutes == .Some(45) })
+        assert merged.board.tasks.any({ t => t.plan.minutes == .Some(60) })
+        assert merge_backup(data, merged.board)?.board == merged.board
+    }
+}
+
+test "removing the only estimate line in shared Markdown clears the estimate" {
+    provide { Mac, std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/cloud")?
+        let a = blank_app("/a/workspace.json")?
+        let _ = add_task(mut a, "Test")?
+        let t = a.store.board.tasks[0].clone()
+        t.plan.minutes = .Some(25)
+        apply(mut a.store, .SaveTask(move t))?
+        connect_folder(mut a, "/cloud")
+        let b = blank_app("/b/workspace.json")?
+        connect_folder(mut b, "/cloud")
+        assert b.store.board.tasks[0].plan.minutes == .Some(25)
+        let path = shared_file(a, "Test")?
+        let before = read_file(path)?
+        assert before.contains("estimate_minutes: 25\n") && !before.contains("workspace_group:")
+        save(path, before.replace("estimate_minutes: 25\n", ""))?
+        sync_folder(mut a)
+        assert a.sync.status == .Idle
+        assert a.store.board.tasks[0].plan.minutes.is_none()
+        sync_folder(mut b)
+        assert b.sync.status == .Idle && b.store.board.tasks[0].plan.minutes.is_none()
+    }
+}
+
+test "retry a failed Markdown export even after the JSON write succeeded" {
+    provide { Mac, std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/cloud")?
+        let a = blank_app("/a/workspace.json")?
+        let _ = add_task(mut a, "Trip", .Today, "Pack")?
+        save("/cloud/Markdown Archive", "Blocked")?
+        connect_folder(mut a, "/cloud")
+        assert a.sync.status == .Failed
+        let json = read_file("/cloud/today-md-sync.json")?
+        assert decode_shared(json)?.tasks.len() == 1
+        let again = App { store: open_store("/a/workspace.json")? }
+        sync_start(mut again)
+        sync_folder(mut again)
+        assert again.sync.status == .Failed
+        std.sys.Fs.remove("/cloud/Markdown Archive")?
+        sync_folder(mut again)
+        assert again.sync.status == .Idle && read_file(shared_file(again, "Trip")?)?.contains("Pack")
+        sync_folder(mut again)
+        assert std.sys.Fs.list("/cloud/Markdown Archive")?.len() == 1
+        assert read_file("/cloud/today-md-sync.json")? == json
+    }
+}
+
+test "retrying a pending export respects an intervening Markdown edit" {
+    provide { Mac, std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/cloud")?
+        let a = blank_app("/a/workspace.json")?
+        let _ = add_task(mut a, "Trip", .Today, "Pack")?
+        connect_folder(mut a, "/cloud")
+        let path = shared_file(a, "Trip")?
+        let json = decode_shared(read_file("/cloud/today-md-sync.json")?)?
+        a.sync.state.pending = .Some(PendingPush { revision: shared_key_of(json), local: local_key(a.store.board), vector: json.vector.clone() })
+        save(path, read_file(path)?.replace("Pack", "Bring boots"))?
+        sync_folder(mut a)
+        assert a.sync.status == .Idle && a.store.board.tasks[0].note == "Bring boots"
+        assert read_file(path)?.contains("Bring boots")
+    }
+}
+
+test "an invalid estimate in a tracked note does not erase the saved plan" {
+    provide { Mac, std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/cloud")?
+        let a = blank_app("/a/workspace.json")?
+        apply(mut a.store, .Capture([CaptureDraft { title: "Test", group: .Next, minutes: .Some(25) }]))?
+        connect_folder(mut a, "/cloud")
+        let path = shared_file(a, "Test")?
+        let invalid = read_file(path)?.replace("estimate_minutes: 25", "estimate_minutes: typo")
+        save(path, invalid)?
+        sync_folder(mut a)
+        assert a.sync.status == .Failed && a.store.board.tasks[0].plan.minutes == .Some(25)
+        assert read_file(path)? == invalid
+    }
+}
+
+test "an imported edit reaches the open editor even when saving the sync receipt fails" {
+    provide { Mac, std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/cloud")?
+        let a = blank_app("/a/workspace.json")?
+        let id = add_task(mut a, "Trip", .Today, "Pack")?
+        connect_folder(mut a, "/cloud")
+        act(mut a, .Open(id), 0, "")?
+        let path = shared_file(a, "Trip")?
+        save(path, read_file(path)?.replace("Pack", "Bring boots"))?
+        std.sys.Fs.remove(sync_state_path(a.store))?
+        std.sys.Fs.make_dir_all(sync_state_path(a.store))?
+        sync_folder(mut a)
+        assert a.sync.status == .Failed && a.store.board.tasks[0].note == "Bring boots"
+        assert a.editor is .Task(e) && e.draft.note == "Bring boots"
+    }
+}

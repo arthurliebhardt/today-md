@@ -1,0 +1,69 @@
+namespace today
+
+// Today remains a destination even when both optional columns are folded.
+@derive(Copy, Eq, std.Json)
+priv struct Columns { week_hidden: bool = false, backlog_hidden: bool = false }
+
+priv fn collapsed(columns: Columns, lane: Lane) -> bool {
+    match lane {
+        .Today => false
+        .Week => columns.week_hidden
+        .Backlog => columns.backlog_hidden
+    }
+}
+
+priv fn focusing_today(columns: Columns) -> bool {
+    columns.week_hidden && columns.backlog_hidden
+}
+
+priv fn toggle_column(mut app: App, lane: Lane) needs { std.sys.Fs } fails { StoreError } {
+    let columns = app.prefs.columns
+    match lane {
+        .Today => {
+            let hide = !focusing_today(columns)
+            columns = Columns { week_hidden: hide, backlog_hidden: hide }
+        }
+        .Week => columns.week_hidden = !columns.week_hidden
+        .Backlog => columns.backlog_hidden = !columns.backlog_hidden
+    }
+    change_prefs(mut app, Preferences { columns, ..app.prefs })?
+    if lane == .Today || collapsed(columns, app.focused_lane) { app.focused_lane = .Today }
+    // Hidden cards must not remain targets for a selection shortcut.
+    for id in selection_ids(app) {
+        if task_index(app.store.board, id) is .Some(i) && collapsed(columns, app.store.board.tasks[i].lane) {
+            dismiss(mut app)
+            break
+        }
+    }
+}
+
+priv fn focus_label(columns: Columns) -> str {
+    if focusing_today(columns) { "Show all lanes" } else { "Focus Today" }
+}
+
+priv fn start_entry(mut app: App, lane: Lane) {
+    app.focused_lane = lane
+    app.editor = .Entry(LaneDraft { lane })
+    app.error = ""
+    app.focus = "inline"
+}
+
+// Choose the ID at commit time. A menu bar capture or a new Markdown file
+// can arrive while a title is being typed.
+priv fn entry_task(app: App, entry: LaneDraft) -> Task {
+    let task = new_task(app.store.board, app.scope, entry.lane)
+    task.title = entry.title.trim()
+    move task
+}
+
+priv fn finish_entry(mut app: App) needs { std.sys.Fs } fails { StoreError, EditError } {
+    let .Entry(entry) = app.editor else { return }
+    if !entry.title.trim_view().is_empty() {
+        let task = entry_task(app, entry)
+        let lane = entry.lane
+        apply(mut app.store, .SaveTask(move task))?
+        app.reveal_lane = .Some(lane)
+    }
+    app.editor = .None
+    app.error = ""
+}

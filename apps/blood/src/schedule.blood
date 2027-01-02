@@ -1,0 +1,195 @@
+namespace today
+
+// A planner day is a Gregorian civil day since 1970. Times stay in local
+// wall minutes so the Monday after a clock change still starts at midnight.
+priv const DAY: u64 = 1440
+priv const STEP: u64 = 15
+priv const FIRST_DAY: u64 = 10957
+priv const LAST_DAY: u64 = 84005
+
+@derive(std.Json, Eq)
+priv struct TimeBlock {
+    start: u64
+    minutes: u64
+    @std.Json(omit_empty)
+    calendar: str = ""
+    @std.Json(omit_empty)
+    key: str = ""
+}
+
+@derive(Copy, Eq)
+priv struct Interval { start: u64, end: u64 }
+
+priv fn valid_block(block: TimeBlock) -> bool {
+    block.start / DAY >= FIRST_DAY && block.start / DAY <= LAST_DAY &&
+        block.minutes >= STEP && block.minutes <= DAY && block.start % DAY + block.minutes <= DAY &&
+        block.calendar.is_empty() == block.key.is_empty()
+}
+
+// A block keeps its length when it moves. A new one reserves the estimate.
+priv fn planned_minutes(task: Task, standard: u64) -> u64 {
+    if task.block is .Some(block) { return block.minutes }
+    if task.plan.minutes is .Some(n) { return std.num.clamp(n, STEP, DAY) }
+    standard
+}
+
+priv fn monday(day: u64) -> u64 {
+    // Zero is the uninitialized clock before the first local date sample.
+    if day < 4 { return 0 }
+    day - (day + 3) % 7
+}
+
+priv fn block_lane(start: u64, today: u64) -> Lane {
+    let day = start / DAY
+    if day == today { return .Today }
+    if day == today + 1 || monday(day) == monday(today) { return .Week }
+    .Backlog
+}
+
+priv fn set_block(mut board: Board, id: TaskId, move next: Option<TimeBlock>, today: u64) fails { EditError } {
+    let .Some(i) = task_index(board, id) else { fail .Missing }
+    if next is .Some(block) {
+        if !valid_block(block) { fail .Invalid }
+        board.tasks[i].lane = block_lane(block.start, today)
+    }
+    board.tasks[i].block = move next
+    board.tasks[i].sample = false
+}
+
+priv fn two(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+priv fn clock_text(minute: u64) -> str {
+    "${two(minute % DAY / 60)}:${two(minute % 60)}"
+}
+
+priv fn block_date(start: u64) -> str {
+    "${iso_day(start / DAY)}T${clock_text(start)}"
+}
+
+priv fn parse_block_date(value: view str) -> Option<u64> {
+    if value.len() != 16 && (value.len() != 19 || !value.ends_with(":00")) { return .None }
+    if value.byte(10) != 'T' && value.byte(10) != ' ' { return .None }
+    if !std.text.is_ascii(value) { return .None }
+    let .Some(day) = parse_day(value[..10]) else { return .None }
+    let .Some(time) = parse_clock(value[11..16]) else { return .None }
+    .Some(day * DAY + time)
+}
+
+priv fn same_schedule(left: Option<TimeBlock>, right: Option<TimeBlock>) -> bool {
+    if left is .Some(a) && right is .Some(b) {
+        return a.start == b.start && a.minutes == b.minutes
+    }
+    left.is_none() && right.is_none()
+}
+
+priv fn end_text(start: u64, minutes: u64) -> str {
+    if (start + minutes) % DAY == 0 { "24:00" } else { clock_text(start + minutes) }
+}
+
+priv fn duration_label(minutes: u64) -> str {
+    if minutes < 60 { return "${minutes}m" }
+    if minutes % 60 == 0 { return "${minutes / 60}h" }
+    "${minutes / 60}h ${minutes % 60}m"
+}
+
+priv fn date_for(day: u64) -> std.time.Date {
+    std.time.utc(std.time.Timestamp { ns: day.to_i64() * 86400000000000 }).date
+}
+
+priv fn iso_day(day: u64) -> str {
+    let d = date_for(day)
+    "${d.year}-${two(d.month.to_u64())}-${two(d.day.to_u64())}"
+}
+
+priv fn short_day(day: u64) -> str {
+    let days = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+    days[(day + 3) % 7].clone()
+}
+
+priv fn short_month(day: u64) -> str {
+    let months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+    months[date_for(day).month.to_u64() - 1].clone()
+}
+
+priv fn day_label(day: u64, today: u64) -> str {
+    if day == today { return "Today" }
+    if day == today + 1 { return "Tomorrow" }
+    "${short_month(day)} ${date_for(day).day.to_u64()}"
+}
+
+priv fn week_label(day: u64) -> str {
+    let start = date_for(day)
+    let end = date_for(day + 6)
+    let first = "${short_month(day)} ${start.day.to_u64()}"
+    let last = "${short_month(day + 6)} ${end.day.to_u64()}"
+    if start.month == end.month { return "$first–${end.day.to_u64()}, ${end.year}" }
+    if start.year == end.year { return "$first – $last, ${end.year}" }
+    "$first, ${start.year} – $last, ${end.year}"
+}
+
+priv fn parse_clock(value: view str) -> Option<u64> {
+    if (value.len() != 4 && value.len() != 5) || value.byte(value.len() - 3) != ':' { return .None }
+    for ch in value.chars() { if ch != ':' && (ch < 48 || ch > 57) { return .None } }
+    let hour = std.num.parse_u64(value[..value.len() - 3]) ?? 99u64
+    let minute = std.num.parse_u64(value[value.len() - 2..]) ?? 99u64
+    if hour >= 24 || minute >= 60 { return .None }
+    .Some(hour * 60 + minute)
+}
+
+priv fn parse_day(value: view str) -> Option<u64> {
+    if value.len() != 10 || value.byte(4) != '-' || value.byte(7) != '-' { return .None }
+    for ch in value.chars() { if ch != '-' && (ch < 48 || ch > 57) { return .None } }
+    // ISO dates have the same ordering as civil days. Round-trip through
+    // the standard library, rejecting invalid month lengths and leap days.
+    let lo = FIRST_DAY
+    let hi = LAST_DAY + 1
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let date = iso_day(mid)
+        if date == value { return .Some(mid) }
+        if date < value { lo = mid + 1 } else { hi = mid }
+    }
+    .None
+}
+
+priv fn next_quarter(minute: u64) -> u64 { (minute + STEP - 1) / STEP * STEP }
+
+// Intervals are half-open. Adjacent meetings leave no gap between them.
+// Every proposal must fit inside the working day and the search horizon.
+priv fn next_open(move busy: Vec<Interval>, earliest: u64, duration: u64, days: u64) -> Option<u64> {
+    if duration < STEP || duration > 720 { return .None }
+    busy.sort_by_key { interval => interval.start }
+    let day = earliest / DAY
+    for i in 0..days {
+        let morning = (day + i) * DAY + 480
+        let evening = morning + 720
+        let candidate = next_quarter(std.num.max(earliest, morning))
+        for interval in busy {
+            if interval.end <= candidate || interval.end <= interval.start { continue }
+            if candidate + duration <= interval.start || interval.start >= evening { break }
+            candidate = next_quarter(interval.end)
+            if candidate + duration > evening { break }
+        }
+        if candidate + duration <= evening { return .Some(candidate) }
+    }
+    .None
+}
+
+// Date rollover is a property of the saved board, even with no Calendar
+// account connected. Completed tasks and past work keep their lanes.
+priv fn align_lanes(mut board: Board, today: u64) {
+    for task in mut board.tasks {
+        if task.done { continue }
+        if task.block is .Some(block) && block.start / DAY >= today {
+            task.lane = block_lane(block.start, today)
+        }
+    }
+}
+
+priv fn refresh_lanes(mut store: Store, today: u64) needs { std.sys.Fs } fails { StoreError } {
+    if today < FIRST_DAY || today > LAST_DAY { return }
+    if !store.board.tasks.any({ t => t.block.is_some() && !t.done }) { return }
+    let next = store.board.clone()
+    align_lanes(mut next, today)
+    publish(mut store, move next, .CalendarRefresh)?
+}
