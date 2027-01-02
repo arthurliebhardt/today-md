@@ -1036,7 +1036,7 @@ func checkCapture(_ folder: URL) throws {
         try waitFor("open board") { s.item("Focus Today") != nil && s.tasks.count == 12 }
         try s.resize(1320, 757)
         try s.press("Settings")
-        try s.press("Menu Bar & Quick Add…")
+        try s.press("Menu Bar & Quick Add")
         try waitFor("capture settings") { s.item("Back to Settings") != nil }
         try s.snapshot("capture-settings")
         try s.toggleSetting("Show in menu bar")
@@ -1142,7 +1142,7 @@ func checkCapture(_ folder: URL) throws {
         try s.press("Open Today MD")
         try waitFor("workspace restored") { s.item("Edit postcard") != nil && s.running.isActive }
         try s.press("Settings")
-        try s.press("Menu Bar & Quick Add…")
+        try s.press("Menu Bar & Quick Add")
         try checkShortcutCollision(s)
         try s.toggleSetting("Top-edge preview")
         try s.toggleSetting("Global Quick Add shortcut")
@@ -1161,7 +1161,7 @@ func checkCapture(_ folder: URL) throws {
                 reopened.tasks[1].title == "Send receipts" && reopened.tasks[1].done
         }
         try reopened.press("Settings")
-        try reopened.press("Menu Bar & Quick Add…")
+        try reopened.press("Menu Bar & Quick Add")
         try reopened.toggleSetting("Show in menu bar")
         try reopened.press("Close")
         pump(0.35)
@@ -1862,16 +1862,30 @@ func checkPages(_ folder: URL) throws {
         ok("a new list is saved")
         for (height, name) in [(CGFloat(757), "settings"), (600, "settings-short")] {
             try s.resize(1320, height); try s.press("Settings")
-            try waitFor("settings rows") { s.item("Calendar…") != nil && s.item("Updates…") != nil && s.item("Import from Swift App…") != nil }
+            try waitFor("settings rows") { s.item("Calendar") != nil && s.item("Updates") != nil && s.item("Import from Swift App…") != nil }
             pump(0.4); try s.captureSnapshot(name, full: true)
-            try s.press("Calendar…"); try waitFor("calendar settings") { s.item("Connect macOS Calendar") != nil }
-            try s.press("Close"); try waitFor("back in settings") { s.item("Updates…") != nil }
-            try s.press("Updates…"); try waitFor("updates") { s.item("Calendar…") == nil && s.item("Close") != nil }
+            try s.press("Calendar"); try waitFor("calendar settings") { s.item("Connect macOS Calendar") != nil }
+            try s.press("Close"); try waitFor("back in settings") { s.item("Updates") != nil }
+            try s.press("Updates"); try waitFor("updates") { s.item("Calendar") == nil && s.item("Close") != nil }
             try s.press("Close"); pump(0.4)
         }
         try s.resize(1320, 757)
         ok("Settings lists Calendar, Updates and the Swift import, also in a short window")
-        try s.press("Settings"); try s.press("Dark"); try s.press("Close"); pump(0.4)
+        try s.press("Settings")
+        for look in ["Light", "Dark"] {
+            try s.press(look)
+            try waitFor("\(look) saved") {
+                (try? String(contentsOf: dir.appendingPathComponent("preferences.json"), encoding: .utf8))?.contains(#""\#(look)""#) == true
+            }
+            pump(0.4); try s.captureSnapshot("settings-\(look.lowercased())", full: true)
+            for page in ["Menu Bar & Quick Add", "Folder Sync", "Updates"] {
+                try s.press(page); try waitFor(page) { s.item("Back to Settings") != nil }
+                pump(0.3); try s.captureSnapshot("settings-\(look.lowercased())-\(page.prefix(4).lowercased())", full: true)
+                try s.press("Back to Settings"); try waitFor("back from \(page)") { s.item("Import Backup…") != nil }
+            }
+        }
+        ok("the appearance previews switch the app and every page returns to Settings")
+        try s.press("Close"); pump(0.4)
         try s.press("Today"); try s.press("Open Send notes to the team"); try s.snapshot("workspace-dark")
         try s.resize(900, 600); try s.snapshot("workspace-narrow")
         try s.resize(1320, 757)

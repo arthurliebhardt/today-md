@@ -76,7 +76,7 @@ Choose a list and press **Return** to add tasks in succession.
 
 ![The Today menu with a new task assigned to Work](docs/menu-entry.png)
 
-**Settings > Menu Bar & Quick Add…** controls the menu bar item, shortcut
+**Settings > Menu Bar & Quick Add** controls the menu bar item, shortcut
 and top-edge preview separately. If another app has the shortcut, release
 it there and switch the shortcut off and on in Today MD. You can always
 choose **File > Quick Add…**. With the menu bar item enabled, **⌘W** closes
@@ -188,7 +188,7 @@ keeps the task and its notes.
 The default destination, **Today MD only**, works offline. A local block
 is saved in the JSON workspace and that task’s Markdown file.
 
-1. Choose **View > Calendar Settings…** or **Settings > Calendar…** and click **Connect macOS Calendar**.
+1. Choose **View > Calendar Settings…** or **Settings > Calendar** and click **Connect macOS Calendar**.
    Allow [Calendar access](https://developer.apple.com/documentation/eventkit/accessing-the-event-store)
    to show meetings and edit linked time blocks.
    A new event includes the task's list, lane and note.

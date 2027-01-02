@@ -95,6 +95,7 @@ priv extern service Mac {
     fn highlight(query: [u8]) = "td_highlight"
     fn measure(value: [u8], style: Ink) -> f64 = "td_measure"
     fn icon(frame: Rect, name: [u8], style: Ink) = "td_icon"
+    fn scene(frame: Rect, radius: f64, time: u64) = "td_scene"
     fn hit(frame: Rect, label: [u8], action: Action) = "td_hit"
     fn ring(frame: Rect, fraction: f64, stroke: f64, tint: u32) = "td_ring"
     fn input(frame: Rect, key: [u8], value: [u8], hint: [u8], style: Ink, token: u64, accept: u64) = "td_input"

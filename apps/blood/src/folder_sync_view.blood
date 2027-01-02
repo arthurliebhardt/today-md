@@ -155,16 +155,6 @@ priv fn change_sync(mut app: App, action: SyncAction) needs { Mac, std.sys.Fs } 
 
 priv fn sync_attention(app: App) -> bool { app.sync.status is .Conflict | .Failed }
 
-priv fn sync_label(app: App) -> str {
-    match app.sync.status {
-        .Off => "Off"
-        .Idle => "On"
-        .Waiting => "Waiting"
-        .Conflict => "Review"
-        .Failed => "Paused"
-    }
-}
-
 priv fn sync_status_line(app: App) -> str needs { Mac } {
     match app.sync.status {
         .Off => ""
@@ -198,16 +188,14 @@ priv fn sync_summary(app: App) -> str needs { Mac } {
 
 priv fn sync_fields(mut ui: UI, app: App) needs { Mac } {
     let t = ui.theme
-    icon_button(mut ui, 18.0, 17.0, 34.0, "chevron.left", "Back to Settings", t.accent, .Settings, 15.0)
-    text(54.0, 22.0, 370.0, "Folder Sync", 18.0, t.text, BOLD)
-    icon_button(mut ui, 452.0, 17.0, 34.0, "xmark", "Close", t.sub, .CloseTask, 12.0)
+    settings_header(mut ui, "Folder Sync")
     let alerting = sync_attention(app)
     text(29.0, 67.0, 450.0, sync_summary(app), 13.5, if alerting { tint(t, .Coral) } else { t.sub }, 0.0, WRAP)
     let path = app.sync.state.path
     Mac.panel(rect(28.0, 122.0, 452.0, 62.0), .{ fill: t.control, radius: 16.0 })
-    icon(12.0, 13.0, 36.0, if path.is_empty() { "folder.badge.plus" } else { "folder.fill" }, 20.0, t.accent, MEDIUM)
-    text(57.0, 12.0, 380.0, if path.is_empty() { "No folder selected" } else { std.path.file_name(path) ?? path }, 14.0, t.text, SEMI)
-    text(57.0, 34.0, 380.0, if path.is_empty() { "Choose a folder that is available on every Mac." } else { path.clone() }, 12.5, t.sub)
+    symbol_tile(14.0, 13.0, 36.0, if path.is_empty() { "folder.badge.plus" } else { "folder.fill" }, .Blue)
+    text(62.0, 12.0, 375.0, if path.is_empty() { "No folder selected" } else { std.path.file_name(path) ?? path }, 14.0, t.text, SEMI)
+    text(62.0, 34.0, 375.0, if path.is_empty() { "Choose a folder that is available on every Mac." } else { path.clone() }, 12.5, t.sub)
     Mac.end()
     if path.is_empty() {
         button(mut ui, rect(28.0, 206.0, 160.0, 36.0), "Choose Folder…", .Sync(.Choose), true)
@@ -223,7 +211,7 @@ priv fn sync_fields(mut ui: UI, app: App) needs { Mac } {
 }
 
 priv fn sync_sheet(mut ui: UI, app: App) needs { Mac } {
-    Mac.sheet(508.0, 318.0)
+    Mac.sheet(508.0, if app.sync.state.path.is_empty() { 270.0 } else { 318.0 })
     sync_fields(mut ui, app)
     Mac.end()
 }

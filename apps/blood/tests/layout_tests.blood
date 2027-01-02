@@ -103,18 +103,40 @@ test "the task and list editors fit at minimum height without a window" {
         list_fields(mut ui, app, app.store.board.lists[0], ui.w, ui.h)
         Mac.finish(0, 0, 0, 0, 0)
         assert Probe.inspect() > 0
-        for height in [488.0f64, 215.0 + SETTINGS_ROW * settings_rows(app).len().to_f64()] {
-            let sheet = UI { w: 508.0, h: height, theme: theme(false) }
-            Probe.prepare(508.0, height)
-            let _ = Mac.begin(1, "settings")
-            settings_fields(mut sheet, app, 508.0, height)
-            Mac.finish(0, 0, 0, 0, 0)
-            assert Probe.inspect() > 0
-            for action in [Intent.Plan(.Settings), .Updates, .ImportSwift, .ClearSamples] { assert sheet.actions.contains(action) }
-        }
     }
 }
 
+test "Settings fits tall and short windows and shows the state of each feature" {
+    provide { Mac, Probe } {
+        let app = App { store: .{ path: "", board: samples() } }
+        assert calendar_card(app).state == .Off && sync_card(app).state == .Off
+        assert capture_card(app).state == .Alert
+        app.capture.shortcut_ready = true
+        assert capture_card(app).detail == "On"
+        app.prefs.edge_preview = false
+        assert capture_card(app).detail == "2 of 3 on" && capture_card(app).state == .On
+        for trouble in [false, true] {
+            app.planner.options.connected = true
+            app.planner.failed = trouble
+            app.sync.status = if trouble { .Failed } else { .Idle }
+            app.prefs.appearance = if trouble { .Dark } else { .System }
+            assert calendar_card(app).state == (if trouble { .Alert } else { .On })
+            assert sync_card(app).state == (if trouble { .Alert } else { .On })
+            for height in [488.0f64, SETTINGS_BODY + 112.0] {
+                let sheet = UI { w: SETTINGS_WIDTH, h: height, theme: theme(trouble) }
+                Probe.prepare(SETTINGS_WIDTH, height)
+                let _ = Mac.begin(1, "settings")
+                settings_fields(mut sheet, app, SETTINGS_WIDTH, height)
+                Mac.finish(0, 0, 0, 0, 0)
+                assert Probe.inspect() > 0
+                for action in [Intent.Appearance(.Dark), .Plan(.Settings), .FolderSync, .CaptureSettings, .Updates, .ShowArchive,
+                    .Markdown, .Export, .Import, .ImportSwift, .Reveal, .RefreshArchive, .ClearSamples] {
+                    assert sheet.actions.contains(action)
+                }
+            }
+        }
+    }
+}
 
 test "the docked editor leaves all three lanes usable and fits beside search and list results" {
     provide { Mac, Probe } {
@@ -352,8 +374,9 @@ test "folder sync controls fit in every state" {
                 app.sync.status = status
                 app.sync.state.path = if status == .Off { "" } else { "/Users/me/Library/Mobile Documents/com~apple~CloudDocs/A long folder name/Today MD" }
                 app.sync.notice = if status == .Failed { sync_message(.Folder, "") } else { "" }
-                let ui = UI { w: 508.0, h: 318.0, theme: theme(dark) }
-                Probe.prepare(508.0, 318.0)
+                let height = if status == .Off { 270.0 } else { 318.0 }
+                let ui = UI { w: 508.0, h: height, theme: theme(dark) }
+                Probe.prepare(508.0, height)
                 let _ = Mac.begin(if dark { 2 } else { 1 }, "folder-sync")
                 sync_fields(mut ui, app)
                 Mac.finish(0, 0, 0, 0, 0)

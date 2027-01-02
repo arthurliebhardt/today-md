@@ -1,0 +1,207 @@
+namespace today
+
+// One destination in Settings. The line below its title shows its current state.
+@derive(Copy, Eq)
+priv enum SettingState { Plain, On, Off, Alert }
+
+priv struct SettingsCard { symbol: str, color: Color, title: str, detail: str, state: SettingState = .Plain, action: Intent }
+
+priv const SETTINGS_WIDTH: f64 = 640.0
+priv const SETTINGS_BODY: f64 = 530.0
+
+// White symbols need the deeper colors in both appearances.
+priv fn symbol_tile(x: f64, y: f64, box: f64, name: str, color: Color) needs { Mac } {
+    fill(rect(x, y, box, box), box * 0.27, tint(theme(false), color))
+    icon(x, y, box, name, box * 0.47, 0xffffffff, SEMI)
+}
+
+// The header of a page opened from Settings.
+priv fn settings_header(mut ui: UI, title: str) needs { Mac } {
+    let t = ui.theme
+    icon_button(mut ui, 18.0, 17.0, 34.0, "chevron.left", "Back to Settings", t.accent, .Settings, 15.0)
+    text(54.0, 24.0, 370.0, title, 18.0, t.text, BOLD)
+    fill(rect(454.0, 19.0, 30.0, 30.0), 15.0, t.control)
+    icon_button(mut ui, 454.0, 19.0, 30.0, "xmark", "Close", t.sub, .CloseTask, 12.0)
+}
+
+priv fn calendar_card(app: App) -> SettingsCard {
+    let p = app.planner
+    let on = p.options.connected
+    let alerting = on && (p.failed || p.separated)
+    SettingsCard {
+        symbol: "calendar", color: .Coral, title: "Calendar", action: .Plan(.Settings)
+        detail: if alerting { "Needs your review" } else if on { "Connected" } else { "Not connected" }
+        state: if alerting { .Alert } else if on { .On } else { .Off }
+    }
+}
+
+priv fn capture_card(app: App) -> SettingsCard {
+    let p = app.prefs
+    let on = flag(p.menu_bar) + flag(p.global_shortcut) + flag(p.edge_preview)
+    let blocked = p.global_shortcut && !app.capture.shortcut_ready
+    SettingsCard {
+        symbol: "menubar.rectangle", color: .Purple, title: "Menu Bar & Quick Add", action: .CaptureSettings
+        detail: if blocked { "Shortcut unavailable" } else if on == 3 { "On" } else if on == 0 { "Off" } else { "$on of 3 on" }
+        state: if blocked { .Alert } else if on == 0 { .Off } else { .On }
+    }
+}
+
+priv fn sync_card(app: App) -> SettingsCard needs { Mac } {
+    let off = app.sync.status == .Off
+    SettingsCard {
+        symbol: "arrow.triangle.2.circlepath", color: .Blue, title: "Folder Sync", action: .FolderSync
+        detail: if off { "Not set up" } else { sync_status_line(app) }
+        state: if off { .Off } else if sync_attention(app) { .Alert } else { .On }
+    }
+}
+
+priv fn settings_card(mut ui: UI, card: SettingsCard, x: f64, y: f64, w: f64) needs { Mac } {
+    let t = ui.theme
+    Mac.panel(rect(x, y, w, 64.0), .{ fill: t.control, radius: 15.0 })
+    symbol_tile(14.0, 14.0, 36.0, card.symbol, card.color)
+    text(62.0, 13.0, w - 96.0, card.title, 14.0, t.text, SEMI)
+    let dot = match card.state {
+        .Plain => 0u32
+        .On => tint(t, .Green)
+        .Off => t.faint
+        .Alert => tint(t, .Coral)
+    }
+    if dot != 0 { fill(rect(62.0, 40.0, 7.0, 7.0), 3.5, dot) }
+    let inset = if dot != 0 { 75.0 } else { 62.0 }
+    text(inset, 35.0, w - inset - 34.0, card.detail, 12.5, if card.state == .Alert { dot } else { t.sub }, MEDIUM)
+    icon(w - 32.0, 21.0, 22.0, "chevron.right", 11.0, t.faint, SEMI)
+    hit(mut ui, rect(0.0, 0.0, w, 64.0), card.title, card.action, 15.0)
+    Mac.end()
+}
+
+priv fn sketch_pane(x: f64, y: f64, w: f64, h: f64, dark: bool) needs { Mac } {
+    fill(rect(x, y, w, h), 5.0, if dark { 0x1c2742d9 } else { 0xffffffd9 })
+}
+
+priv fn sketch_line(x: f64, y: f64, w: f64, dark: bool) needs { Mac } {
+    fill(rect(x, y, w, 4.0), 2.0, if dark { 0xffffff66 } else { 0x14233b40 })
+}
+
+// A small workspace in front of the real backgrounds.
+priv fn appearance_choice(mut ui: UI, app: App, choice: Appearance, name: str, x: f64, y: f64) needs { Mac } {
+    let t = ui.theme
+    let w = 184.0
+    let h = 104.0
+    let current = app.prefs.appearance == choice
+    if current { Mac.panel(rect(x - 4.0, y - 4.0, w + 8.0, h + 8.0), .{ radius: 17.0, stroke: t.accent, line: 2.5 }); Mac.end() }
+    Mac.scene(rect(x, y, w, h), 13.0, match choice { .Light => 0, .Dark => 1, .System => 2 })
+    let left = choice == .Dark
+    let right = choice != .Light
+    // Four equal panes leave the middle free, where System changes from day to night.
+    let colors = [Color.Blue, .Orange, .Blue, .Purple]
+    for i in 0..4u64 {
+        let dark = if i < 2 { left } else { right }
+        let pane = x + 9.0 + 43.0 * i.to_f64()
+        sketch_pane(pane, y + 11.0, 37.0, h - 22.0, dark)
+        let color = tint(theme(dark), colors[i])
+        fill(rect(pane + 6.0, y + 18.0, if i == 0 { 7.0 } else { 17.0 }, if i == 0 { 7.0 } else { 4.0 }), 2.0, color)
+        for row in 0..4u64 {
+            let line = y + 32.0 + 14.0 * row.to_f64()
+            let short = row % 2 == 1
+            if i == 0 { sketch_line(pane + 6.0, line + 1.0, if short { 18.0 } else { 25.0 }, dark); continue }
+            fill(rect(pane + 6.0, line, 6.0, 6.0), 3.0, 0, if dark { 0xffffff80 } else { 0x14233b60 })
+            sketch_line(pane + 15.0, line + 1.0, if short { 11.0 } else { 16.0 }, dark)
+        }
+    }
+    text(x, y + h + 10.0, w, name, 13.0, if current { t.accent } else { t.text }, if current { SEMI } else { MEDIUM }, CENTER)
+    hit(mut ui, rect(x, y, w, h + 32.0), name, .Appearance(choice), 13.0)
+}
+
+priv fn data_row(mut ui: UI, x: f64, y: f64, w: f64, symbol: str, title: str, action: Intent) needs { Mac } {
+    let t = ui.theme
+    icon(x + 12.0, y + 9.0, 26.0, symbol, 15.0, t.accent, MEDIUM)
+    text(x + 48.0, y + 13.0, w - 58.0, title, 13.5, t.text, MEDIUM)
+    hit(mut ui, rect(x + 4.0, y + 4.0, w - 8.0, 36.0), title, action, 11.0)
+}
+
+// The body scrolls when the window is too short for all of it.
+priv fn settings_sheet(mut ui: UI, app: App) needs { Mac } {
+    let h = std.num.min(ui.h - 72.0, SETTINGS_BODY + 112.0)
+    Mac.sheet(SETTINGS_WIDTH, h)
+    settings_fields(mut ui, app, SETTINGS_WIDTH, h)
+    Mac.end()
+}
+
+priv fn settings_fields(mut ui: UI, app: App, w: f64, h: f64) needs { Mac } {
+    let t = ui.theme
+    sheet_header(mut ui, w, "Settings")
+    let _ = Mac.scroll(rect(0.0, 62.0, w, h - 112.0), SETTINGS_BODY)
+    let _ = Mac.scroll_height(SETTINGS_BODY)
+    let choices = [Appearance.System, .Light, .Dark]
+    let names = ["System", "Light", "Dark"]
+    for i in 0..choices.len() {
+        appearance_choice(mut ui, app, choices[i], names[i], 28.0 + 200.0 * i.to_f64(), 8.0)
+    }
+
+    let half = 286.0
+    text(29.0, 162.0, 300.0, "General", 13.5, t.sub, SEMI)
+    settings_card(mut ui, calendar_card(app), 28.0, 187.0, half)
+    settings_card(mut ui, sync_card(app), 326.0, 187.0, half)
+    settings_card(mut ui, capture_card(app), 28.0, 263.0, half)
+    settings_card(mut ui, .{ symbol: "arrow.down", color: .Green, title: "Updates",
+        detail: payload(Mac.version()), action: .Updates }, 326.0, 263.0, half)
+
+    text(29.0, 347.0, 300.0, "Your data", 13.5, t.sub, SEMI)
+    Mac.panel(rect(28.0, 372.0, w - 56.0, 140.0), .{ fill: t.control, radius: 15.0 })
+    data_row(mut ui, 0.0, 4.0, 292.0, "folder", "Open Markdown Archive", .ShowArchive)
+    data_row(mut ui, 0.0, 48.0, 292.0, "doc.text", "Export Markdown…", .Markdown)
+    data_row(mut ui, 0.0, 92.0, 292.0, "square.and.arrow.up", "Export Backup…", .Export)
+    data_row(mut ui, 292.0, 4.0, 292.0, "internaldrive", "Show Data in Finder", .Reveal)
+    data_row(mut ui, 292.0, 48.0, 292.0, "arrow.right.doc.on.clipboard", "Import from Swift App…", .ImportSwift)
+    data_row(mut ui, 292.0, 92.0, 292.0, "square.and.arrow.down", "Import Backup…", .Import)
+    fill(rect(291.5, 14.0, 1.0, 112.0), 0.5, t.rule)
+    Mac.end()
+    Mac.end()
+
+    fill(rect(0.0, h - 50.0, w, 1.0), 0.0, t.rule)
+    let count = app.store.archive.records.len()
+    let paused = app.store.archive_issue.is_some()
+    let status = if paused { "Archive paused. Click to retry." }
+        else if count == 1 { "1 Markdown file" } else { "$count Markdown files" }
+    let color = if paused { tint(t, .Coral) } else { t.sub }
+    icon(22.0, h - 37.0, 24.0, "arrow.clockwise", 12.5, color, SEMI)
+    text(48.0, h - 33.0, 225.0, status, 12.5, color, MEDIUM)
+    hit(mut ui, rect(20.0, h - 41.0, if paused { 245.0 } else { 160.0 }, 32.0), "Refresh Markdown Archive", .RefreshArchive, 16.0)
+    if app.store.board.tasks.any({ task => task.sample }) {
+        text(w - 228.0, h - 33.0, 200.0, "Remove Sample Tasks…", 12.5, t.accent, MEDIUM, RIGHT)
+        hit(mut ui, rect(w - 180.0, h - 41.0, 160.0, 32.0), "Remove Sample Tasks…", .ClearSamples, 16.0)
+    }
+}
+
+priv fn integration_row(mut ui: UI, y: f64, symbol: str, color: Color, title: str, detail: str,
+    option: CaptureOption, enabled: bool) needs { Mac } {
+    let t = ui.theme
+    symbol_tile(14.0, y + 17.0, 32.0, symbol, color)
+    text(60.0, y + 14.0, 313.0, title, 14.0, t.text, SEMI)
+    text(60.0, y + 38.0, 318.0, detail, 12.5, t.sub, 0.0, WRAP)
+    Mac.toggle(rect(393.0, y + 26.0, 44.0, 26.0), title, flag(enabled), bind(mut ui, .Integration(option)))
+}
+
+priv fn capture_settings_fields(mut ui: UI, app: App) needs { Mac } {
+    let t = ui.theme
+    settings_header(mut ui, "Menu Bar & Quick Add")
+    Mac.panel(rect(28.0, 70.0, 452.0, 252.0), .{ fill: t.control, radius: 16.0 })
+    integration_row(mut ui, 0.0, "menubar.rectangle", .Purple, "Show in menu bar",
+        "View and add Today tasks even after closing the main window.", .MenuBar, app.prefs.menu_bar)
+    fill(rect(60.0, 84.0, 377.0, 1.0), 0.5, t.rule)
+    let hint = if app.prefs.global_shortcut && !app.capture.shortcut_ready {
+        "Shortcut unavailable. Free it in the other app, then turn this switch off and on to retry."
+    } else { "Press Shift-Command-Minus in any app to add a task to Today." }
+    integration_row(mut ui, 84.0, "command", .Blue, "Global Quick Add shortcut", hint, .Shortcut, app.prefs.global_shortcut)
+    fill(rect(60.0, 168.0, 377.0, 1.0), 0.5, t.rule)
+    integration_row(mut ui, 168.0, "menubar.arrow.up.rectangle", .Teal, "Top-edge preview",
+        "Pause the pointer at the top center of the screen. Click the field to start typing.", .Edge, app.prefs.edge_preview)
+    Mac.end()
+    text(24.0, 343.0, 460.0, "Use ⌘Q to quit Today MD completely.", 12.5, t.sub, MEDIUM, CENTER)
+}
+
+priv fn capture_settings(mut ui: UI, app: App) needs { Mac } {
+    Mac.sheet(508.0, 383.0)
+    capture_settings_fields(mut ui, app)
+    Mac.end()
+}

@@ -52,15 +52,16 @@ static void emit(uint64_t token, uint64_t source, NSString *value);
 @property NSImage *image;
 @end
 
-@implementation Backdrop
-- (void)drawRect:(NSRect)dirty {
-    if (!_image) return;
-    NSSize size = _image.size;
-    CGFloat scale = MAX(self.bounds.size.width / size.width, self.bounds.size.height / size.height);
+static void drawCover(NSImage *image, NSRect bounds) {
+    if (!image) return;
+    NSSize size = image.size;
+    CGFloat scale = MAX(bounds.size.width / size.width, bounds.size.height / size.height);
     CGFloat width = ceil(size.width * scale), height = ceil(size.height * scale);
-    NSRect target = NSMakeRect((self.bounds.size.width - width) * .5, (self.bounds.size.height - height) * .18, width, height);
-    [_image drawInRect:target];
+    [image drawInRect:NSMakeRect((bounds.size.width - width) * .5, (bounds.size.height - height) * .18, width, height)];
 }
+
+@implementation Backdrop
+- (void)drawRect:(NSRect)dirty { drawCover(_image, self.bounds); }
 @end
 
 @interface Host : NSObject <NSApplicationDelegate, NSWindowDelegate, NSTextFieldDelegate, NSTextViewDelegate, NSMenuItemValidation>
@@ -1271,6 +1272,33 @@ void td_icon(const NSRect *frame, TEXT(value), const Ink *style) {
         v.contentTintColor = color(style->color);
         v.imageScaling = NSImageScaleProportionallyDown;
         [v setAccessibilityElement:NO];
+    }
+}
+
+// A small view of the app's backgrounds. 0 is day, 1 night and 2 half of each.
+@interface Scene : NSView
+@property(nonatomic) uint64_t time;
+@property(nonatomic) CGFloat radius;
+@end
+
+@implementation Scene
+- (void)drawRect:(NSRect)dirty {
+    [[NSBezierPath bezierPathWithRoundedRect:self.bounds xRadius:_radius yRadius:_radius] addClip];
+    NSGraphicsContext.currentContext.imageInterpolation = NSImageInterpolationHigh;
+    if (_time != 1) drawCover(host.day, self.bounds);
+    if (_time == 0) return;
+    if (_time == 2) NSRectClip(NSMakeRect(NSMidX(self.bounds), 0, self.bounds.size.width * .5, self.bounds.size.height));
+    drawCover(host.night, self.bounds);
+}
+@end
+
+void td_scene(const NSRect *frame, double radius, uint64_t time) {
+    @autoreleasepool {
+        Scene *v = (Scene *)node(Scene.class, *frame);
+        v.layerContentsRedrawPolicy = NSViewLayerContentsRedrawOnSetNeedsDisplay;
+        if (v.time != time || v.radius != radius) v.needsDisplay = YES;
+        v.time = time;
+        v.radius = radius;
     }
 }
 
