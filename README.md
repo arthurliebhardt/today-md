@@ -1,55 +1,42 @@
-# Today MD
+# today-md
 
-Today MD is a local task planner for macOS. The default development app is a
-new [Blood](https://blood-lang.org/) implementation with native Liquid Glass
-controls. The existing Swift edition still builds and ships independently.
+Monorepo for the native today-md macOS apps (the shipped Swift edition and the
+new [Blood](https://blood-lang.org/) edition) and the public landing page.
 
-![Today MD board in light mode](apps/blood/docs/board.png)
-
-[Dark mode](apps/blood/docs/board-dark.png) · [Markdown editor](apps/blood/docs/task.png) · [Calendar planner](apps/blood/docs/calendar-planner.png) · [Week view](apps/blood/docs/upcoming-week.png)
-
-| Package | Path | Purpose |
+| Package | Path | Stack |
 |---|---|---|
-| `@today-md/blood` | [apps/blood](apps/blood/README.md) | Blood planner with an AppKit bridge |
-| `@today-md/macos` | [apps/macos](apps/macos/README.md) | SwiftUI and SQLite release targets |
-| `@today-md/landingpage` | `apps/landingpage` | Public site built with React and Vite |
+| `@today-md/macos` | [`apps/macos`](apps/macos/README.md) | Swift 6, SwiftUI, SQLite |
+| `@today-md/blood` | [`apps/blood`](apps/blood/README.md) | Blood with an AppKit bridge |
+| `@today-md/landingpage` | `apps/landingpage` | React 18, Vite 5, Tailwind CSS |
 
-## Run the Blood app
+## Commands
 
-The app runs on Apple silicon and Intel Macs with macOS 14.4 or newer. Building
-it needs an Apple silicon Mac and the macOS 26 SDK or newer.
-From the repository root, run `pnpm dev:macos` to build and open the app.
-To build without opening a window, run `pnpm build:macos`.
-The build writes `Today MD.app` and `Today-MD-Blood.zip` to `apps/blood/dist/`.
-
-The first build uses Blood 0.0.25 or downloads the pinned compiler into
-`.build/toolchains` and verifies its SHA-256 checksum. No global installation
-or JavaScript dependencies are required for the native app.
-
-The Blood app has its own data folder. To bring over existing tasks, choose
-**File > Import from Swift App…**. See the [app guide](apps/blood/README.md) for what carries over.
-
-Today MD keeps a Markdown file for each task. Choose **File > Open Markdown
-Archive** to [edit those files in Obsidian](apps/blood/README.md#edit-tasks-in-obsidian).
-
-Press **⌘4** for [Workspace](apps/blood/README.md#plan-and-document-work-in-workspace),
-a daily list beside a page for each task.
-Press **⌘3** to [plan your week](apps/blood/README.md#plan-a-week), or
-**⇧⌘W** to show the next seven days beside the board. Time blocks stay
-local until you connect macOS Calendar and choose a destination calendar.
-
-## Workspace commands
-
-Run `pnpm install --frozen-lockfile` before using the workspace commands.
+Run these from the monorepo root after `pnpm install --frozen-lockfile`:
 
 ```sh
 pnpm dev:landingpage    # Vite at http://localhost:8080
-pnpm dev:swift          # Open the Swift edition
-pnpm build              # Build both desktop editions and the site
-pnpm test:macos         # Run Blood tests and offscreen AppKit checks
+pnpm dev:macos          # Build and open the Swift macOS app
+pnpm dev:blood          # Build and open the Blood macOS app
+pnpm build:macos        # Build the Swift app
+pnpm build:blood        # Build Today MD.app and Today-MD-Blood.zip in apps/blood/dist/
+pnpm test:blood         # Run Blood tests and offscreen AppKit checks
+pnpm build              # Build all packages through Turborepo
 pnpm test               # Run all three packages' test suites
-pnpm lint               # Check the Blood app and site
-pnpm type-check         # Check all three packages
+pnpm lint               # Lint the Blood app and landing page
+pnpm type-check         # Type-check all three packages
+```
+
+Building the Blood edition requires an Apple silicon Mac with the macOS 26 SDK
+or newer; the resulting universal app runs on Apple silicon and Intel Macs with
+macOS 14.4 or newer. The first Blood build uses Blood 0.0.25 or downloads and
+verifies the pinned compiler into `.build/toolchains`.
+
+App-specific commands can also be run with a workspace filter, for example:
+
+```sh
+pnpm --filter @today-md/landingpage test:watch
+pnpm --filter @today-md/macos test
+pnpm --filter @today-md/blood test
 ```
 
 ## Deployment
@@ -65,5 +52,6 @@ files. Before enabling it in a new GitHub repository, migrate the existing
 `KUBECONFIG_BASE64` and `DISCORD_WEBHOOK` secrets and grant the repository access
 to `ghcr.io/liebhardt-io/today-md-landingpage`.
 
-The Swift edition's development and release instructions remain in
-[`apps/macos/README.md`](apps/macos/README.md).
+Detailed development and release instructions live in
+[`apps/macos/README.md`](apps/macos/README.md) (Swift) and
+[`apps/blood/README.md`](apps/blood/README.md) (Blood).

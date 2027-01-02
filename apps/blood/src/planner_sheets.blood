@@ -88,7 +88,8 @@ priv fn schedule_sheet(mut ui: UI, app: App, draft: BlockDraft) needs { Mac } {
 priv fn calendar_settings_fields(mut ui: UI, app: App) needs { Mac } {
     let t = ui.theme
     let p = app.planner
-    sheet_header(mut ui, 508.0, "Calendar settings")
+    if p.back is .Settings { settings_header(mut ui, "Calendar") }
+    else { sheet_header(mut ui, 508.0, "Calendar settings") }
     let connected = p.options.connected
     let ready = connected && p.feed.status == "ready"
     let locked = connected && (p.feed.status == "denied" || p.feed.status == "restricted")

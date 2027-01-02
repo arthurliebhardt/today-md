@@ -22,7 +22,19 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  validate-publication-ref:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Reject publication from a non-tag ref
+        if: github.event_name == 'workflow_dispatch' && inputs.publish
+        run: |
+          if [[ "$GITHUB_REF_TYPE" != tag ]]; then
+            echo 'Publishing requires dispatching the workflow from an existing version tag.' >&2
+            exit 1
+          fi
+
   release:
+    needs: validate-publication-ref
     runs-on: macos-15
     timeout-minutes: 60
     environment: macos-release
@@ -47,6 +59,8 @@ jobs:
           bash apps/blood/scripts/blood.sh lint
           bash apps/blood/scripts/test.sh --release --guard
           python3 -m unittest discover -s apps/macos/scripts/tests -v
+          bash -n apps/blood/scripts/release.sh
+          bash -n apps/blood/scripts/publish.sh
 
       - name: Build, sign, notarize, and verify
         env:
@@ -68,5 +82,5 @@ jobs:
           retention-days: 30
 
       - name: Publish and update the Blood feed
-        if: github.event_name == 'push' || inputs.publish
+        if: github.ref_type == 'tag' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.publish))
         run: bash apps/blood/scripts/publish.sh

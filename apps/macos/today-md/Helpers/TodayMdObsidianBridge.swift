@@ -2,31 +2,20 @@ import CryptoKit
 import Foundation
 
 enum TodayMdObsidianBridge {
-    struct MergeResult {
-        let archive: TodayMdArchive
-        // Keep the JSON side when Markdown and JSON changed the same task.
-        let conflictingSnapshot: TodayMdArchive?
-    }
-
     static func mergedArchive(
         baseArchive: TodayMdArchive?,
         markdownDirectoryURL: URL,
         fileManager: FileManager = .default
     ) throws -> TodayMdArchive? {
-        try mergeResult(baseArchive: baseArchive, markdownDirectoryURL: markdownDirectoryURL, fileManager: fileManager)?.archive
-    }
-
-    static func mergeResult(
-        baseArchive: TodayMdArchive?,
-        markdownDirectoryURL: URL,
-        fileManager: FileManager = .default,
-        isCloudSync: Bool = false
-    ) throws -> MergeResult? {
         let documents = try loadDocuments(from: markdownDirectoryURL, fileManager: fileManager)
-        guard baseArchive != nil || !documents.isEmpty else { return nil }
-        let archive = baseArchive ?? TodayMdArchive(lists: [], unassignedTasks: [])
-        guard !documents.isEmpty else { return MergeResult(archive: archive, conflictingSnapshot: nil) }
-        return merge(documents: documents, into: archive, isCloudSync: isCloudSync)
+
+        guard let baseArchive else {
+            guard !documents.isEmpty else { return nil }
+            return merge(documents: documents, into: TodayMdArchive(lists: [], unassignedTasks: []))
+        }
+
+        guard !documents.isEmpty else { return baseArchive }
+        return merge(documents: documents, into: baseArchive)
     }
 
     static func contentRevisionID(for archive: TodayMdArchive) throws -> String {
@@ -40,15 +29,12 @@ enum TodayMdObsidianBridge {
 
     private static func merge(
         documents: [MarkdownTaskDocument],
-        into archive: TodayMdArchive,
-        isCloudSync: Bool
-    ) -> MergeResult {
+        into archive: TodayMdArchive
+    ) -> TodayMdArchive {
         let hydrated = archive.instantiate()
         var lists = hydrated.lists
         var unassignedTasks = hydrated.unassignedTasks
         let archiveUpdatedAt = archive.syncUpdatedAt
-        let deletedTaskIDs = Set(archive.syncDeletedTaskIDs ?? [])
-        var hasConflicts = false
 
         // A task keeps its identity as documents move it between lists.
         var tasksByID = Dictionary(
@@ -58,23 +44,10 @@ enum TodayMdObsidianBridge {
 
         for document in documents {
             let resolvedTaskID = document.taskID
-            guard !deletedTaskIDs.contains(resolvedTaskID) else { continue }
             let existingTask = tasksByID[resolvedTaskID]
-            let previousContent = existingTask.map { MarkdownTaskContent(task: $0).revisionID }
-            // Unchanged exports are mirrors, regardless of cloud delivery order or mtime.
-            if existingTask != nil, let baseline = document.baselineRevision,
-               baseline == document.contentRevision {
-                continue
-            }
-            // An atomic export can be newer than the note it mirrors. Do not
-            // turn that file time into a note edit when importing another task.
-            if !isCloudSync, document.baselineRevision == nil,
-               previousContent == document.contentRevision {
-                continue
-            }
-            if !isCloudSync, document.baselineRevision == nil, let existingTask,
+            if let existingTask,
                let documentUpdatedAt = document.updatedAt,
-               let existingUpdatedAt = existingReferenceDate(for: existingTask),
+               let existingUpdatedAt = archiveUpdatedAt ?? existingReferenceDate(for: existingTask),
                documentUpdatedAt.timeIntervalSince(existingUpdatedAt) <= 1 {
                 continue
             }
@@ -108,34 +81,20 @@ enum TodayMdObsidianBridge {
             task.list = targetList
             task.note = note(from: document, existing: task.note)
             task.reconcileSubtasksWithMarkdownChecklist()
-
-            if isCloudSync, let previousContent,
-               previousContent != MarkdownTaskContent(task: task).revisionID {
-                if let baseline = document.baselineRevision {
-                    hasConflicts = hasConflicts || previousContent != baseline
-                } else if let archiveUpdatedAt {
-                    // Legacy files have no baseline. Preserve ambiguous edits for an
-                    // explicit decision instead of discarding them by snapshot time.
-                    hasConflicts = hasConflicts || (document.updatedAt ?? .distantPast)
-                        .timeIntervalSince(archiveUpdatedAt) <= 1
-                }
-            }
         }
 
         normalizeListSortOrder(&lists)
         normalizeTaskSortOrder(in: &lists, unassignedTasks: &unassignedTasks)
 
-        let merged = TodayMdArchive(
+        return TodayMdArchive(
             lists: lists,
             unassignedTasks: unassignedTasks,
             exportedAt: archive.exportedAt,
             syncRevisionID: archive.syncRevisionID,
             syncUpdatedAt: archive.syncUpdatedAt,
             syncUpdatedByDeviceID: archive.syncUpdatedByDeviceID,
-            syncVersionVector: archive.syncVersionVector,
-            syncDeletedTaskIDs: archive.syncDeletedTaskIDs
+            syncVersionVector: archive.syncVersionVector
         )
-        return MergeResult(archive: merged, conflictingSnapshot: hasConflicts ? archive : nil)
     }
 
     private static func loadDocuments(
@@ -332,8 +291,6 @@ private func stableMarkdownID(for key: String) -> UUID {
 }
 
 private struct MarkdownTaskDocument {
-    let baselineRevision: String?
-    let contentRevision: String
     let taskID: UUID
     let listID: UUID?
     let listName: String?
@@ -368,12 +325,6 @@ private struct MarkdownTaskDocument {
         }
         self.body = body
         self.fallbackTitle = Self.fallbackTitle(from: fileURL, body: body)
-        self.baselineRevision = Self.stringValue(frontmatter["today_md_baseline"])
-        self.contentRevision = MarkdownTaskContent(
-            taskID: taskID, title: title, listID: listID, listName: listName,
-            block: block, isDone: isDone, schedulingState: schedulingState,
-            createdAt: createdAt, body: body
-        ).revisionID
     }
 
     func resolvedTitle(for existingTitle: String) -> String {
@@ -584,43 +535,5 @@ private struct ContentSnapshot: Codable {
             self.creationDate = archive.creationDate
             self.noteContent = archive.note?.content
         }
-    }
-}
-
-// Only exported task content participates; file times, note timestamps, and JSON
-// ordering are not edits. Dates use JSON's whole-second precision on every Mac.
-struct MarkdownTaskContent: Equatable {
-    let taskID: UUID
-    let title: String?
-    let listID: UUID?
-    let listName: String?
-    let block: TimeBlock?
-    let isDone: Bool?
-    let schedulingState: TaskSchedulingState?
-    let createdAt: Date?
-    let body: String
-
-    var revisionID: String {
-        let fields = [
-            taskID.uuidString, title ?? "", listID?.uuidString ?? "",
-            listName ?? "Unassigned", block?.rawValue ?? "",
-            isDone.map { $0 ? "true" : "false" } ?? "",
-            schedulingState?.rawValue ?? "",
-            createdAt.map { String(Int($0.timeIntervalSince1970)) } ?? "",
-            MarkdownInlineDisplay.canonicalMarkdown(from: body)
-        ]
-        let payload = fields.map { "\($0.utf8.count):\($0)" }.joined()
-        return SHA256.hash(data: Data(payload.utf8)).map { String(format: "%02x", $0) }.joined()
-    }
-}
-
-extension MarkdownTaskContent {
-    init(task: TaskItem) {
-        self.init(
-            taskID: task.id, title: task.title, listID: task.list?.id,
-            listName: task.list?.name ?? "Unassigned", block: task.block,
-            isDone: task.isDone, schedulingState: task.schedulingState,
-            createdAt: task.creationDate, body: task.note?.content ?? ""
-        )
     }
 }

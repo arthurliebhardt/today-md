@@ -196,7 +196,14 @@ priv fn act(mut app: App, action: Intent, source: u64, move value: str)
             let width = if source == 0 { 380u64 } else { source }
             change_prefs(mut app, Preferences { details_width: width, ..app.prefs })?
         }
-        .Settings => app.editor = .Settings
+        .Settings => {
+            if app.editor is .CalendarSettings {
+                app.planner.separated = false
+                app.planner.inspect_day = 0
+                app.planner.back = .Board
+            }
+            app.editor = .Settings
+        }
         .CaptureSettings => app.editor = .CaptureSettings
         .FolderSync => app.editor = .FolderSync
         .Updates => app.editor = .Updates
@@ -281,7 +288,14 @@ priv fn act(mut app: App, action: Intent, source: u64, move value: str)
                 dismiss(mut app)
             }
         }
-        .CloseTask => dismiss(mut app)
+        .CloseTask => {
+            if app.editor is .CalendarSettings {
+                app.planner.separated = false
+                app.planner.inspect_day = 0
+                app.planner.back = .Board
+            }
+            dismiss(mut app)
+        }
         .Discard => {
             if Mac.alert("Discard unsaved edits?", "The last saved version will stay on disk.", "Discard") != 0 {
                 dismiss(mut app)

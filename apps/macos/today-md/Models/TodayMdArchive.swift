@@ -7,13 +7,8 @@ struct TodayMdArchive: Codable {
     let syncUpdatedAt: Date?
     let syncUpdatedByDeviceID: String?
     let syncVersionVector: [String: Int]?
-    let syncDeletedTaskIDs: [UUID]?
     let lists: [ListArchive]
     let unassignedTasks: [TaskArchive]
-
-    var taskIDs: Set<UUID> {
-        Set(lists.flatMap(\.tasks).map(\.id) + unassignedTasks.map(\.id))
-    }
 
     var totalTaskCount: Int {
         unassignedTasks.count + lists.reduce(0) { $0 + $1.tasks.count }
@@ -26,7 +21,6 @@ struct TodayMdArchive: Codable {
         syncUpdatedAt: Date? = nil,
         syncUpdatedByDeviceID: String? = nil,
         syncVersionVector: [String: Int]? = nil,
-        syncDeletedTaskIDs: [UUID]? = nil,
         lists: [ListArchive],
         unassignedTasks: [TaskArchive]
     ) {
@@ -36,7 +30,6 @@ struct TodayMdArchive: Codable {
         self.syncUpdatedAt = syncUpdatedAt
         self.syncUpdatedByDeviceID = syncUpdatedByDeviceID
         self.syncVersionVector = syncVersionVector
-        self.syncDeletedTaskIDs = syncDeletedTaskIDs
         self.lists = lists
         self.unassignedTasks = unassignedTasks
     }
@@ -48,8 +41,7 @@ struct TodayMdArchive: Codable {
         syncRevisionID: String? = nil,
         syncUpdatedAt: Date? = nil,
         syncUpdatedByDeviceID: String? = nil,
-        syncVersionVector: [String: Int]? = nil,
-        syncDeletedTaskIDs: [UUID]? = nil
+        syncVersionVector: [String: Int]? = nil
     ) {
         self.version = 1
         self.exportedAt = exportedAt
@@ -57,7 +49,6 @@ struct TodayMdArchive: Codable {
         self.syncUpdatedAt = syncUpdatedAt
         self.syncUpdatedByDeviceID = syncUpdatedByDeviceID
         self.syncVersionVector = syncVersionVector
-        self.syncDeletedTaskIDs = syncDeletedTaskIDs
         self.lists = lists
             .sorted { $0.sortOrder < $1.sortOrder }
             .map { list in

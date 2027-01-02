@@ -312,3 +312,24 @@ test "plans, follow-ups and completion times sync, and an older Swift save doesn
         assert a.store.board.tasks.find({ t => t.title == "Child" }) is .Some(t) && t.plan.minutes == .Some(40) && plan_group(t) == .Inbox
     }
 }
+
+test "clearing the last Workspace plan syncs between Blood Macs" {
+    provide { Mac, std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/cloud")?
+        let a = blank_app("/a/workspace.json")?
+        let b = blank_app("/b/workspace.json")?
+        apply(mut a.store, .Capture([CaptureDraft { title: "Only planned", group: .Later, minutes: .Some(30) }]))?
+        connect_folder(mut a, "/cloud")
+        connect_folder(mut b, "/cloud")
+        assert b.store.board.tasks.len() == 1 && plan_group(b.store.board.tasks[0]) == .Later && b.store.board.tasks[0].plan.minutes == .Some(30)
+        // Moving the only Later task to Up next and removing its estimate leaves
+        // no task with a plan on the board. Another Blood Mac must still apply it.
+        let task = a.store.board.tasks[0].clone()
+        task.plan = TaskPlan {}
+        apply(mut a.store, .SaveTask(move task))?
+        sync_folder(mut a)
+        sync_folder(mut b)
+        assert b.sync.status == .Idle
+        assert plan_group(b.store.board.tasks[0]) == .Next && b.store.board.tasks[0].plan.minutes.is_none()
+    }
+}

@@ -8,12 +8,13 @@ To build it, use an Apple silicon Mac and Xcode or Command Line Tools with the
 macOS 26 SDK. Run these commands from the repository root.
 
 ```sh
-pnpm build:macos
-open "apps/blood/dist/Today MD.app"
+pnpm dev:blood
 ```
 
-Without pnpm, run `bash apps/blood/scripts/build.sh`. The build script signs
-the bundle locally and creates `apps/blood/dist/Today-MD-Blood.zip`.
+To build without opening a window, run `pnpm build:blood` (or
+`bash apps/blood/scripts/build.sh` without pnpm). The build script signs
+the bundle locally and writes `Today MD.app` and `Today-MD-Blood.zip` to
+`apps/blood/dist/`.
 Set `TODAY_MD_ARCHS=arm64` to build only for Apple silicon. See
 [Release the app](#release-the-app) for signed downloads.
 
@@ -57,14 +58,14 @@ list while you write.
 
 The work log is a `## Work log` section at the end of the Markdown note.
 
+![Workspace view with daily task list and task page](https://github.com/user-attachments/assets/d8000d54-0fdc-4e2f-8703-436342815736)
+
 ## Capture a task from another app
 
 Keep Today MD running and press **⇧⌘-** (Shift-Command-Minus) to open Quick
 Add. Type a title, optionally pick a list, and press **Return** to add it
 to Today. **Escape** cancels the draft. Click elsewhere to keep the draft
 for the next time you open Quick Add.
-
-![Quick Add with a task ready to save to Today](docs/quick-add.png)
 
 You can also pause the pointer at the top center of the screen. The panel
 previews there without taking keyboard focus. Click the field to type, or
@@ -73,8 +74,6 @@ move away to hide it.
 Click the **circled checkmark** in the menu bar to see up to six open Today
 tasks. Click a circle to finish a task or its title to open its details.
 Choose a list and press **Return** to add tasks in succession.
-
-![The Today menu with a new task assigned to Work](docs/menu-entry.png)
 
 **Settings > Menu Bar & Quick Add** controls the menu bar item, shortcut
 and top-edge preview separately. If another app has the shortcut, release
@@ -117,7 +116,7 @@ The first launch includes sample tasks. **Settings > Remove Sample Tasks…**
 keeps tasks you created or changed. Settings also lets you switch between
 system, light, and dark appearance.
 
-![A new task being typed directly in This Week](docs/inline-entry.png)
+![Today MD board in light mode](https://github.com/user-attachments/assets/b4b25303-8a75-40ab-87e6-1fa3bb6f6149)
 
 ## Focus on Today
 
@@ -127,8 +126,6 @@ on the board. Click a collapsed lane to expand it or drop tasks onto it
 while it stays closed. You can also collapse each lane separately with
 its double chevron. **Show all lanes** restores both columns. The board
 remembers which columns you collapsed. Search still includes those tasks.
-
-![Focus Today with This Week and Backlog ready to receive dragged tasks](docs/focus-today.png)
 
 ## Work with several tasks
 
@@ -147,8 +144,6 @@ task's checkmark to reopen it.
 - Press **Command-Shift-D** to finish the selection or **Delete** to request
   deletion. Each batch change takes one **Command-Z** to undo.
 
-![Four tasks selected across two lanes](docs/selection.png)
-
 ## Plan a week
 
 Press **⌘3** or click the calendar beside the board and list buttons.
@@ -158,7 +153,7 @@ has none. Drag the middle of a block to move it, or drag either edge
 to change its length. The grid snaps to 15 minutes. Press **Escape** during
 a block drag to cancel it. **⌘Z** and **⇧⌘Z** undo and redo a saved change.
 
-![A week of tasks with adjustable time blocks](docs/calendar-planner.png)
+![A week of tasks with adjustable time blocks](https://github.com/user-attachments/assets/2c6a62de-7722-4f5d-9c48-90fa88d7ae96)
 
 - Double-click an empty time, click a date, or choose **New time block** to
   create a scheduled task. Click an existing block to edit its exact date,
@@ -173,15 +168,13 @@ a block drag to cancel it. **⌘Z** and **⇧⌘Z** undo and redo a saved change
   agenda starts today. Drop a task on a day to find a free time there. On
   narrow windows a compact task list appears beside the agenda.
 
-![Upcoming week beside the task board](docs/upcoming-week.png)
+![Upcoming week beside the task board](https://github.com/user-attachments/assets/700e2676-d0f3-4ddc-af1a-34ab12fce768)
 
 Each task has one time block. Scheduling for today moves the task to
 **Today**. Tomorrow and other days this week use **This Week**. Later
 dates use **Backlog**. Open tasks move into Today when their date arrives.
 Moving a task to another lane by hand clears the block. **Remove block**
 keeps the task and its notes.
-
-![Choosing the exact start and duration of a time block](docs/schedule-editor.png)
 
 ### Connect macOS Calendar
 
@@ -218,8 +211,6 @@ removals, sync when you reconnect. **Refresh** checks for changes on demand.
 Click a card or list row to open its details. Click another task to switch.
 Today MD saves existing tasks when you pause typing and before you switch
 tasks, close the editor, or quit. Press **Command-S** to save immediately.
-
-![A selected task with notes and a checklist beside all three lanes](docs/task.png)
 
 - Drag the divider to resize the panel. Double-click it to reset the width to
   380 points. Today MD remembers the width when you reopen the app.
@@ -433,7 +424,7 @@ styles. [search.blood](src/search.blood) ranks tasks and builds previews.
 [AppKit](native/appkit.m) for windows, glass, text controls, and drag sessions.
 
 ```sh
-pnpm test:macos
+pnpm test:blood
 bash apps/blood/scripts/blood.sh check
 bash apps/blood/scripts/blood.sh lint
 bash apps/blood/scripts/blood.sh test --release --guard

@@ -1864,8 +1864,8 @@ func checkPages(_ folder: URL) throws {
             try s.resize(1320, height); try s.press("Settings")
             try waitFor("settings rows") { s.item("Calendar") != nil && s.item("Updates") != nil && s.item("Import from Swift App…") != nil }
             pump(0.4); try s.captureSnapshot(name, full: true)
-            try s.press("Calendar"); try waitFor("calendar settings") { s.item("Connect macOS Calendar") != nil }
-            try s.press("Close"); try waitFor("back in settings") { s.item("Updates") != nil }
+            try s.press("Calendar"); try waitFor("calendar settings") { s.item("Connect macOS Calendar") != nil && s.item("Back to Settings") != nil }
+            try s.press("Back to Settings"); try waitFor("back in settings") { s.item("Updates") != nil }
             try s.press("Updates"); try waitFor("updates") { s.item("Calendar") == nil && s.item("Close") != nil }
             try s.press("Close"); pump(0.4)
         }
@@ -1878,7 +1878,7 @@ func checkPages(_ folder: URL) throws {
                 (try? String(contentsOf: dir.appendingPathComponent("preferences.json"), encoding: .utf8))?.contains(#""\#(look)""#) == true
             }
             pump(0.4); try s.captureSnapshot("settings-\(look.lowercased())", full: true)
-            for page in ["Menu Bar & Quick Add", "Folder Sync", "Updates"] {
+            for page in ["Calendar", "Menu Bar & Quick Add", "Folder Sync", "Updates"] {
                 try s.press(page); try waitFor(page) { s.item("Back to Settings") != nil }
                 pump(0.3); try s.captureSnapshot("settings-\(look.lowercased())-\(page.prefix(4).lowercased())", full: true)
                 try s.press("Back to Settings"); try waitFor("back from \(page)") { s.item("Import Backup…") != nil }

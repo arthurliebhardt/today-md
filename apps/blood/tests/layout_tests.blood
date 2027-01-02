@@ -351,11 +351,14 @@ test "calendar settings, disconnection and time editor use detached AppKit contr
             app.planner.feed.calendars = [.{
                 id: "cal", title: "Work and deadlines", account: "On My Mac", writable: true, color: 0x3461edff
             }]
+            app.planner.back = if connect { .Settings } else { .Board }
             Probe.prepare(508.0, 484.0)
             let _ = Mac.begin(1, "calendar-settings")
-            calendar_settings_fields(mut ui, app)
+            let cal_ui = UI { w: 508.0, h: 484.0, theme: theme(false) }
+            calendar_settings_fields(mut cal_ui, app)
             Mac.finish(0,0,0,0,0)
             assert Probe.inspect() > 0
+            assert cal_ui.actions.contains(.Settings) == connect && cal_ui.actions.contains(.CloseTask) == connect
             let draft = BlockDraft { title: "Write", date: "2026-12-30", time: "09:30", duration: "60", destination: "" }
             Probe.prepare(508.0, 455.0)
             let _ = Mac.begin(1, "calendar-block")

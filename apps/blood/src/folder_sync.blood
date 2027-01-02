@@ -352,7 +352,7 @@ priv fn receive_board(a: SharedArchive, current: Board) -> Board fails { StoreEr
             if tasks.get_cloned(key) is .Some(j) {
                 let old = current.tasks[j]
                 next.sample = old.sample
-                if !planned {
+                if !planned && row.blood.is_none() {
                     next.plan = old.plan
                     if row.done != old.done { next.plan.completed = .None }
                     if next.plan.placement is .Some(p) && !fits_lane(p, lane) { next.plan.placement = .None }

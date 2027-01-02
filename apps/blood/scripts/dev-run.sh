@@ -1,6 +1,6 @@
 #!/bin/bash
 set -euo pipefail
-cd "$(dirname "$0")/../apps/blood"
+cd "$(dirname "$0")/.."
 app="$PWD/dist/Today MD.app"
 mode="${1:-run}"
 case "$mode" in
