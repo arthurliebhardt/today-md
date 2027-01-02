@@ -290,7 +290,9 @@ priv fn merge_backup(data: str, current: Board, known_ids: Vec<str> = []) -> Mer
         let rows = known.get_cloned(key) ?? []
         let match_at = rows.find_index { i =>
             let old = current.tasks[i]
-            (old.starred || !task.starred) && (task.block.is_none() || same_schedule(old.block, task.block))
+            old.plan.minutes == task.plan.minutes && old.plan.placement == task.plan.placement &&
+                old.plan.completed == task.plan.completed && (old.starred || !task.starred) &&
+                (task.block.is_none() || same_schedule(old.block, task.block))
         }
         if match_at is .Some(at) {
             if rows.try_remove(at) is .Some(i) { copies.insert(task.id.raw, current.tasks[i].id) }

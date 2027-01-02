@@ -100,7 +100,9 @@ priv fn load_snapshot(folder: str, mut file: str) -> Snapshot needs { std.sys.Fs
             // Another editor may still be naming a new note.
             if raw.trim_view().is_empty() { continue }
             let .Ok(info) = try std.sys.Fs.stat(path) else { fail .Read }
-            result.docs.push(parse_shared(entry.name, raw, info.modified.ns))
+            let doc = parse_shared(entry.name, raw, info.modified.ns)
+            if doc.owned && !doc.baseline.is_empty() && doc.invalid_plan { fail .Format }
+            result.docs.push(move doc)
         }
     }
     file = ""
@@ -464,14 +466,11 @@ priv fn finish_sync(store: Store, mut sync: FolderSync) needs { Mac, std.sys.Fs 
 
 priv fn push_board(store: Store, mut sync: FolderSync, remote: Snapshot)
     needs { Mac, std.sys.Fs } fails { StoreError, SyncError } {
-    let folder = sync.state.path.clone()
     let ids = identify(store.board, mut sync.state.ids)
     let empty = SharedArchive {}
     let base = if remote.archive is .Some(a) { clone_shared(a) } else { move empty }
     let next = share_board(store.board, ids, base, now_ns())
-    next.vector = joined_vector(sync.state.vector, base.vector)
-    let device = sync.state.device.clone()
-    next.vector.insert(device.clone(), (next.vector.get_cloned(device) ?? 0) + 1)
+    next.vector = base.vector.clone()
     // Keep deletions so a delayed Markdown file can't bring a task back.
     let live = Set.new<str>()
     for task in next.tasks { let _ = live.insert(task.row.id.clone()) }
@@ -479,6 +478,17 @@ priv fn push_board(store: Store, mut sync: FolderSync, remote: Snapshot)
     for id in base.deleted { if !live.contains(id) && gone.insert(id.clone()) { next.deleted.push(id.clone()) } }
     for task in base.tasks { if !live.contains(task.row.id) && gone.insert(task.row.id.clone()) { next.deleted.push(task.row.id.clone()) } }
     next.deleted.sort()
+    push_archive(store, mut sync, remote, move next)?
+}
+
+// Use the same write and recovery path for board changes and Markdown edits.
+// Keep the merged rows intact, including fields only Swift understands.
+priv fn push_archive(store: Store, mut sync: FolderSync, remote: Snapshot, move next: SharedArchive)
+    needs { Mac, std.sys.Fs } fails { StoreError, SyncError } {
+    let folder = sync.state.path.clone()
+    let device = sync.state.device.clone()
+    next.vector = joined_vector(sync.state.vector, next.vector)
+    next.vector.insert(device.clone(), (next.vector.get_cloned(device) ?? 0) + 1)
     let revision = shared_key_of(next)
     let local = local_key(store.board)
     sync.state.pending = .Some(PendingPush { revision: revision.clone(), local: local.clone(), vector: next.vector.clone() })
@@ -491,7 +501,13 @@ priv fn push_board(store: Store, mut sync: FolderSync, remote: Snapshot)
     if latest != remote.data { fail SyncError.Changed }
     let token = std.text.lower(new_uuid())
     write_shared(path, encode_shared(next, now_ns(), token, device))?
-    export_shared(folder, next, remote.docs, mut sync.file)?
+    finish_export(store, mut sync, next, remote.docs, move revision, move local)?
+}
+
+priv fn finish_export(store: Store, mut sync: FolderSync, next: SharedArchive, docs: Vec<SharedDoc>, move revision: str, move local: str)
+    needs { Mac, std.sys.Fs } fails { StoreError, SyncError } {
+    let folder = sync.state.path.clone()
+    export_shared(folder, next, docs, mut sync.file)?
     let check = load_snapshot(folder, mut sync.file)?
     let .Some(actual) = check.archive else { fail SyncError.Changed }
     if check.conflict || shared_key_of(actual) != revision || !covers(actual.vector, next.vector) || !covers(next.vector, actual.vector) {
@@ -504,20 +520,22 @@ priv fn push_board(store: Store, mut sync: FolderSync, remote: Snapshot)
     finish_sync(store, mut sync)?
 }
 
-priv fn accept_pending(mut state: FolderState, remote: Snapshot) {
+priv fn resume_pending(mut state: FolderState, remote: Snapshot) {
     if state.pending is .Some(p) && remote.original is .Some(a) && shared_key_of(a) == p.revision &&
         covers(a.vector, p.vector) && covers(p.vector, a.vector) {
         let done = p.clone()
         state.revision = done.revision.clone()
         state.vector = done.vector.clone()
         state.local = done.local.clone()
+        // The JSON is ours, but the Markdown export may still be incomplete.
+        return
     }
     state.pending = .None
 }
 
-priv fn exchange(mut store: Store, mut sync: FolderSync) -> bool needs { Mac, std.sys.Fs } fails { StoreError, SyncError } {
+priv fn exchange(mut store: Store, mut sync: FolderSync) needs { Mac, std.sys.Fs } fails { StoreError, SyncError } {
     let remote = load_snapshot(sync.state.path, mut sync.file)?
-    accept_pending(mut sync.state, remote)
+    resume_pending(mut sync.state, remote)
     let first = sync.state.revision.is_empty()
     let dirty = local_key(store.board) != sync.state.local
     if remote.archive is .Some(a) {
@@ -530,46 +548,50 @@ priv fn exchange(mut store: Store, mut sync: FolderSync) -> bool needs { Mac, st
             let descends = covers(a.vector, sync.state.vector)
             if remote.conflict || (!same && (dirty || !descends)) {
                 pause_for_conflict(mut sync, move remote)
-                return false
+                return
             }
             if !same { publish(mut store, move next, .Remote)? }
+            if remote.original is .Some(json) && shared_key_of(json) != key {
+                push_archive(store, mut sync, remote, clone_shared(a))?
+                return
+            }
             sync.state.revision = move key
             sync.state.vector = joined_vector(sync.state.vector, a.vector)
             sync.state.local = local_key(store.board)
             finish_sync(store, mut sync)?
-            return !same
+            return
+        }
+        if !dirty && sync.state.pending.is_some() {
+            finish_export(store, mut sync, a, remote.docs, move key, local_key(store.board))?
+            return
         }
     } else if first { dirty = true }
     if dirty { push_board(store, mut sync, remote)? }
     else { finish_sync(store, mut sync)? }
-    false
 }
 
 // The version that isn't chosen is written to Conflict Backups first. It can
 // be merged into the board later like any other backup.
-priv fn settle(mut store: Store, mut sync: FolderSync, use_folder: bool) -> bool
+priv fn settle(mut store: Store, mut sync: FolderSync, use_folder: bool)
     needs { Mac, std.sys.Fs } fails { StoreError, SyncError } {
     let folder = sync.state.path.clone()
     let latest = load_snapshot(folder, mut sync.file)?
-    let .Some(shown) = sync.conflict else { return false }
+    let .Some(shown) = sync.conflict else { return }
     if !same_snapshot(shown, latest) {
         pause_for_conflict(mut sync, move latest)
         sync.notice = "The folder changed again. Review it before choosing."
-        return false
+        return
     }
     let .Some(a) = latest.archive else { fail SyncError.Changed }
     let device = sync.state.device.clone()
     if latest.conflict && latest.original is .Some(json) { write_backup(folder, json, "cloud-json", device)? }
-    let changed = false
     if use_folder {
         let ids = identify(store.board, mut sync.state.ids)
         let next = receive_board(a, stamped(store.board, ids))?
         write_backup(folder, share_board(store.board, ids, a, now_ns()), "local", device)?
         if local_key(next) != local_key(store.board) {
             publish(mut store, move next, .Remote)?
-            changed = true
         }
     } else { write_backup(folder, a, "cloud", device)? }
     push_board(store, mut sync, latest)?
-    changed
 }

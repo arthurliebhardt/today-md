@@ -61,8 +61,17 @@ jobs:
           python3 -m unittest discover -s apps/macos/scripts/tests -v
           bash -n apps/blood/scripts/release.sh
           bash -n apps/blood/scripts/publish.sh
+          bash apps/blood/tests/publish.sh
+
+      - name: Check for an already published release
+        id: publication
+        if: github.ref_type == 'tag' && (github.event_name == 'push' || inputs.publish)
+        run: |
+          state=$(bash apps/blood/scripts/publish.sh --status)
+          echo "state=$state" >> "$GITHUB_OUTPUT"
 
       - name: Build, sign, notarize, and verify
+        if: steps.publication.outputs.state != 'published'
         env:
           MACOS_SIGNING_P12: ${{ secrets.MACOS_SIGNING_P12 }}
           MACOS_SIGNING_P12_PASSWORD: ${{ secrets.MACOS_SIGNING_P12_PASSWORD }}

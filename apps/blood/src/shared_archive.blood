@@ -396,6 +396,10 @@ priv fn merge_documents(mut a: SharedArchive, docs: Vec<SharedDoc>) -> bool {
             plan.source = p.source.clone()
             plan.placement = p.placement.clone()
             if next.done && p.completed.is_some() { plan.completed = p.completed.clone() }
+        } else if doc.owned && !doc.baseline.is_empty() {
+            // A tracked note lost its last plan property. Older Swift exports
+            // have no baseline and cannot signal a deliberate removal.
+            plan = WirePlan {}
         }
         if plan.placement is .Some(p) {
             let fits = parse_placement(p) is .Some(kind) && fits_lane(kind, archived_lane(next.lane))

@@ -327,10 +327,11 @@ cards within a lane leaves the files alone.
   until the next import. You can also undo the import during the session.
 
 A merge never changes or removes a task that is already on the board. Lists
-with the same name are combined. A task is skipped if the board already has
-one with the same title, list, lane, completion and note, so merging a
-backup twice adds nothing the second time. If either copy was edited, you
-keep both. Merged time blocks start as local blocks.
+with the same name are combined. Merge compares the title, list, lane,
+completion, note, Workspace group, estimate and completion time. It keeps
+both copies when those fields differ, so you can recover a different
+estimate from a conflict backup. Merging the same backup twice adds
+nothing the second time. Merged time blocks start as local blocks.
 
 Swift imports assign new local IDs. **Replace** also remembers the Swift
 IDs, so importing an updated Swift backup keeps the filenames of matching tasks. Native
@@ -360,6 +361,11 @@ and shows a warning in the toolbar. Open it and choose **Use Folder Version**
 or **Keep This Mac's Version**. The other version is saved in `Conflict
 Backups` first. To bring its tasks back, merge it with **Import Backup…**.
 
+- Sync saves edits from shared Markdown files to `today-md-sync.json`.
+  Removing the last `estimate_minutes` property from a tracked note clears
+  its estimate. An invalid estimate pauses sync until you correct the file.
+- If a Markdown export fails after the JSON saves, fix the folder and choose
+  **File > Sync Now**. The app resumes the export even after a restart.
 - Stars and time blocks sync between Blood apps. The Swift app doesn't have
   them and drops them from the file when it saves. Each Mac that already
   has the task keeps its own values.
@@ -480,6 +486,10 @@ Releases use the certificates, secrets and Sparkle key described in the
 The app updates from its own signed feed in the `blood-feed` release. Blood
 releases are never marked as latest, because installed Swift apps update from
 GitHub's latest release. Keep the `blood-feed` release in place.
+
+If the app is public but the feed update failed, rerun the release workflow
+for the same tag. It verifies the published files and resumes the feed update
+without rebuilding the app. It stops for an unfinished draft or a newer feed.
 
 To check packaging without credentials, run
 `TODAY_MD_REHEARSE=1 bash apps/blood/scripts/release.sh`.

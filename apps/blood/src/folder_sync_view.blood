@@ -50,10 +50,10 @@ priv fn sync_folder(mut app: App, choice: Option<bool> = .None) needs { Mac, std
         sync_failed(mut app, "Sync is paused until the local Markdown archive is repaired.")
         return
     }
+    let before = app.store.revision
     try {
-        let changed = if choice is .Some(use_folder) { settle(mut app.store, mut app.sync, use_folder)? }
-            else { exchange(mut app.store, mut app.sync)? }
-        after_sync(mut app, changed)
+        if choice is .Some(use_folder) { settle(mut app.store, mut app.sync, use_folder)? }
+        else { exchange(mut app.store, mut app.sync)? }
     } catch {
         SyncError.Folder => sync_failed(mut app, sync_message(.Folder, app.sync.file))
         SyncError.Download => sync_failed(mut app, sync_message(.Download, app.sync.file))
@@ -69,6 +69,9 @@ priv fn sync_folder(mut app: App, choice: Option<bool> = .None) needs { Mac, std
         StoreError.InvalidNote | StoreError.ArchiveChanged | StoreError.ArchiveIO =>
             sync_failed(mut app, "Couldn’t save the synced tasks on this Mac. Check free space and permissions.")
     }
+    // A remote edit can be durable locally even if the folder write failed.
+    let changed = app.store.revision != before
+    after_sync(mut app, changed)
 }
 
 priv fn sync_start(mut app: App) needs { Mac, std.sys.Fs } {

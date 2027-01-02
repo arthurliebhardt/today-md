@@ -156,6 +156,7 @@ priv struct SharedDoc {
     done: Option<bool> = .None
     scheduling: Option<str> = .None
     plan: Option<WirePlan> = .None
+    invalid_plan: bool = false
     created: Option<i64> = .None
     updated: i64 = 0
     baseline: str = ""
@@ -258,6 +259,11 @@ priv fn parse_shared(name: str, raw: str, modified: i64) -> SharedDoc {
         plan.completed = .Some(std.time.format_rfc3339(.{ ns: time - time % SECOND }))
     }
     if field.get_view("source_task_id") is .Some(value) { plan.source = shared_uuid(value) }
+    // Distinguish a deleted property from a value the editor hasn't finished.
+    doc.invalid_plan = (field.get_view("estimate_minutes") is .Some(v) && !v.is_empty() && plan.minutes.is_none()) ||
+        (field.get_view("workspace_group") is .Some(v) && !v.is_empty() && plan.placement.is_none()) ||
+        (field.get_view("completed_at") is .Some(v) && !v.is_empty() && plan.completed.is_none()) ||
+        (field.get_view("source_task_id") is .Some(v) && !v.is_empty() && plan.source.is_none())
     if !empty_plan(plan) { doc.plan = .Some(move plan) }
     if field.get_view("created_at") is .Some(value) { doc.created = shared_time(value) }
     if field.get_view("updated_at") is .Some(value) && shared_time(value) is .Some(time) {
